@@ -81,19 +81,15 @@ public class RouterActivity extends Activity {
 
 	/* ---------------- signing in ---------------- */
 
+	/* A random key, only written into the scripts that run in this router's
+	 * own pages: the bridge hands out a session or the password only to a
+	 * caller that knows it, never to another page opened in this view. */
+	private final String key = java.util.UUID.randomUUID().toString();
+	private volatile boolean warned;
+
 	private void signInAndLoad() {
-		String pw = store.password(id);
-		if (pw == null) { pageScripts(null); load(); return; }
-		new Thread(() -> {
-			String sid = login(pw);
-			runOnUiThread(() -> {
-				if (isFinishing() || isDestroyed()) return;
-				pageScripts(sid != null && !sid.isEmpty() ? sid : null);
-				if (sid != null && sid.isEmpty())
-					Toast.makeText(this, "The saved password didn't work. Sign in, then update it in the router list.", Toast.LENGTH_LONG).show();
-				load();
-			});
-		}).start();
+		pageScripts();
+		load();
 	}
 
 	private void load() {
@@ -101,20 +97,15 @@ public class RouterActivity extends Activity {
 		web.loadUrl(home);
 	}
 
-	/** ubus session login: the session id, "" if the router said no, null if it didn't answer. */
-	private String login(String pw) {
+	/** One ubus call: its "result" array, or null if the router didn't answer. */
+	private JSONArray ubus(String sid, String object, String method, JSONObject args) {
 		HttpURLConnection c = null;
 		try {
-			JSONObject p = new JSONObject();
-			p.put("username", user);
-			p.put("password", pw);
-			p.put("timeout", 3600);
 			JSONObject body = new JSONObject();
 			body.put("jsonrpc", "2.0");
 			body.put("id", 1);
 			body.put("method", "call");
-			body.put("params", new JSONArray().put("00000000000000000000000000000000").put("session").put("login").put(p));
-
+			body.put("params", new JSONArray().put(sid).put(object).put(method).put(args));
 			c = (HttpURLConnection) new URL("http://" + addr + "/ubus").openConnection();
 			c.setConnectTimeout(4000);
 			c.setReadTimeout(8000);
@@ -129,10 +120,10 @@ public class RouterActivity extends Activity {
 			try (InputStream in = c.getInputStream()) {
 				text = new String(readAll(in), StandardCharsets.UTF_8);
 			}
-			JSONArray res = new JSONObject(text).optJSONArray("result");
-			if (res == null) return null;
-			JSONObject data = res.optInt(0, -1) == 0 ? res.optJSONObject(1) : null;
-			return data != null ? data.optString("ubus_rpc_session", "") : "";
+			JSONObject r = new JSONObject(text);
+			JSONArray res = r.optJSONArray("result");
+			// an unknown or expired session is a JSON-RPC error, not a result
+			return res != null ? res : new JSONArray().put(r.has("error") ? 6 : -1);
 		} catch (Exception e) {
 			return null;
 		} finally {
@@ -140,23 +131,58 @@ public class RouterActivity extends Activity {
 		}
 	}
 
-	/* Scripts that run in Router Home's pages before their own scripts:
-	 * - signing out (Router Home ends its session with ubus session.destroy)
-	 *   goes back to the router list
-	 * - with a fresh session from the saved password, the page gets it in
-	 *   sessionStorage "home-sid", once: after signing out it isn't reused */
+	/** ubus session login: the session id, "" if the router said no, null if it didn't answer. */
+	private String login(String pw) {
+		try {
+			JSONObject p = new JSONObject();
+			p.put("username", user);
+			p.put("password", pw);
+			p.put("timeout", 3600);
+			JSONArray res = ubus("00000000000000000000000000000000", "session", "login", p);
+			if (res == null) return null;
+			JSONObject data = res.optInt(0, -1) == 0 ? res.optJSONObject(1) : null;
+			return data != null ? data.optString("ubus_rpc_session", "") : "";
+		} catch (Exception e) {
+			return null;
+		}
+	}
+
+	/** Whether a session is still good (it isn't after rpcd restarts or it times out). */
+	private boolean alive(String sid) {
+		JSONArray res = ubus(sid, "session", "access", new JSONObject());
+		return res != null && res.optInt(0, -1) == 0;
+	}
+
+	/* Scripts that run in this router's pages before their own scripts:
+	 * - Router Home (/home): signing out (ubus session.destroy) goes back to
+	 *   the router list; and with a saved password, every page load gets a
+	 *   good session: the page's own if it still works, else a fresh one. So
+	 *   coming back from LuCI, or after rpcd restarted, needs no sign-in.
+	 * - LuCI (/cgi-bin/luci), only if the router is set to: its sign-in form
+	 *   is filled in and sent with the saved password. Not after signing out
+	 *   of LuCI, and at most once every 30 seconds (a wrong password would
+	 *   otherwise loop). */
 	private static final String SIGNOUT_HOOK = "(function(){var f=window.fetch;window.fetch=function(u,o){"
 			+ "try{if(o&&typeof o.body==='string'&&o.body.indexOf('\"session\",\"destroy\"')>0&&window.RouterHomeApp)"
 			+ "setTimeout(function(){RouterHomeApp.signedOut()},300)}catch(e){}return f.apply(this,arguments)}})();";
 
-	private void pageScripts(String sid) {
+	private void pageScripts() {
 		if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) return;
 		if (pageScript != null) pageScript.remove();
-		String js = "if(location.pathname.indexOf('/home')===0){" + SIGNOUT_HOOK;
-		if (sid != null)
-			js += "try{if(!sessionStorage.getItem('app-sid')){sessionStorage.setItem('app-sid','1');"
-					+ "sessionStorage.setItem('home-sid'," + Web.js(sid) + ")}}catch(e){}";
-		js += "}";
+		String k = Web.js(key);
+		String js = "(function(){var K=" + k + ",p=location.pathname;if(!window.RouterHomeApp)return;"
+				+ "if(p.indexOf('/home')===0){" + SIGNOUT_HOOK
+				+ "try{var s=RouterHomeApp.session(K,sessionStorage.getItem('home-sid')||'');if(s)sessionStorage.setItem('home-sid',s)}catch(e){}"
+				+ "}else if(p.indexOf('/cgi-bin/luci')===0){"
+				+ "try{if(/\\/logout/.test(p)){sessionStorage.setItem('app-luci-out','1');return}}catch(e){}"
+				+ "document.addEventListener('DOMContentLoaded',function(){try{"
+				+ "var f=document.querySelector('input[name=luci_password]');if(!f||sessionStorage.getItem('app-luci-out'))return;"
+				+ "var t=+sessionStorage.getItem('app-luci-try')||0;if(Date.now()-t<30000)return;"
+				+ "var c=JSON.parse(RouterHomeApp.luci(K)||'null');if(!c)return;"
+				+ "sessionStorage.setItem('app-luci-try',String(Date.now()));"
+				+ "var u=document.querySelector('input[name=luci_username]');if(u)u.value=c.user;"
+				+ "f.value=c.pw;(f.form||document.forms[0]).submit()}catch(e){}})}"
+				+ "})();";
 		try {
 			pageScript = WebViewCompat.addDocumentStartJavaScript(web, js, Collections.singleton("http://" + addr));
 		} catch (IllegalArgumentException e) {
@@ -278,6 +304,36 @@ public class RouterActivity extends Activity {
 				return true;
 			} catch (Exception e) {
 				return false;
+			}
+		}
+
+		/** A working Router Home session for this router ("" if none can be had). */
+		@JavascriptInterface
+		public String session(String k, String current) {
+			if (!key.equals(k)) return "";
+			String pw = store.password(id);
+			if (pw == null) return "";
+			if (current != null && !current.isEmpty() && alive(current)) return current;
+			String sid = login(pw);
+			if (sid != null && sid.isEmpty() && !warned) {
+				warned = true;
+				runOnUiThread(() -> Toast.makeText(RouterActivity.this,
+						"The saved password didn't work. Sign in, then update it in the router list.", Toast.LENGTH_LONG).show());
+			}
+			return sid == null ? "" : sid;
+		}
+
+		/** {user, pw} for LuCI's sign-in, if this router is set to sign in to LuCI by itself. */
+		@JavascriptInterface
+		public String luci(String k) {
+			if (!key.equals(k)) return "";
+			JSONObject r = store.get(id);
+			String pw = store.password(id);
+			if (r == null || !r.optBoolean("luciAuto") || pw == null) return "";
+			try {
+				return new JSONObject().put("user", user).put("pw", pw).toString();
+			} catch (Exception e) {
+				return "";
 			}
 		}
 

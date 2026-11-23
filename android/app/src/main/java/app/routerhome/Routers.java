@@ -94,6 +94,8 @@ final class Routers {
 		r.put("addr", addr);
 		r.put("user", user.isEmpty() ? "root" : user);
 		r.put("sshPort", port);
+		// sign in to LuCI (expert settings) by itself with the saved password
+		r.put("luciAuto", in.optBoolean("luciAuto"));
 
 		JSONArray a = all(), next = new JSONArray();
 		boolean found = false;

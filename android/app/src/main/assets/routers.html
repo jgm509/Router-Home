@@ -36,8 +36,9 @@
 			<label class="field"><span>Password</span><input type="password" id="pw" autocomplete="off"></label>
 			<label class="check"><input type="checkbox" id="noPw"> This router has no password</label>
 			<label class="check" id="forgetRow" hidden><input type="checkbox" id="forget"> Forget the saved password</label>
+			<label class="check" id="luciRow" hidden><input type="checkbox" id="luciAuto"> Sign in to LuCI automatically</label>
 		</div>
-		<p class="hint">Saved encrypted on this phone, and used to sign in to Router Home and SSH.</p>
+		<p class="hint">Saved encrypted on this phone, and used to sign in to Router Home and SSH. LuCI (the expert settings) still asks for it, unless you tick the box above.</p>
 		<h2 class="section-title">SSH</h2>
 		<div class="group">
 			<label class="field"><span>Port</span><input type="number" id="port" min="1" max="65535" placeholder="22"></label>
@@ -130,6 +131,9 @@ function showForm(r) {
 	$('forget').checked = false;
 	$('forgetRow').hidden = adding || !r.hasPassword || r.noPassword;
 	$('noPw').checked = !adding && !!r.noPassword;
+	// only for a saved router with a saved password
+	$('luciRow').hidden = adding || !r.hasPassword;
+	$('luciAuto').checked = !adding && !!r.luciAuto;
 	noPwChanged();
 	$('port').value = adding || r.sshPort === 22 ? '' : r.sshPort;
 	$('keyRow').hidden = adding || !r.hostKey;
@@ -150,6 +154,7 @@ function save() {
 		id: editing.id || '', name: $('name').value.trim() || addr, addr,
 		user: $('user').value.trim() || 'root', sshPort: port,
 		password: $('noPw').checked ? '' : $('pw').value, noPassword: $('noPw').checked,
+		luciAuto: !$('luciRow').hidden && $('luciAuto').checked && !$('forget').checked,
 		// a newly typed password wins over "Forget"; unticking "no password"
 		// without typing one: nothing saved any more
 		forgetPassword: !$('noPw').checked && !$('pw').value && ($('forget').checked || !!editing.noPassword)
