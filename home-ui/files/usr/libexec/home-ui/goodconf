@@ -135,8 +135,18 @@ diffp() {
 	[ -n "$id" ] && [ -d "$G/$id" ] || return 0
 	for n in $(changed "$id"); do
 		echo "### $n"
-		diff -u "$G/$id/$n" "$CFG/$n" 2>/dev/null | sed -n '3,$p' | grep -E '^[-+]' |
-			sed -E "s/^([-+][[:space:]]*(option|list)[[:space:]]+(key|password|private_key|preshared_key|psk|secret|token|auth_key|sae_password)[[:space:]]+).*/\\1'••••••'/"
+		# 3.4.1: OpenWrt has no "diff": compare setting by setting (uci show of the saved copy and now)
+		{ [ -f "$G/$id/$n" ] && uci -q -c "$G/$id" show "$n"; echo "@@NOW@@"; [ -f "$CFG/$n" ] && uci -q show "$n"; } 2>/dev/null | awk '
+			function hide(k, v) { return (k ~ /\.(key|password|private_key|preshared_key|psk|secret|token|auth_key|sae_password|tg_token)$/) ? "••••••" : v }
+			/^@@NOW@@$/ { now = 1; next }
+			{ i = index($0, "="); k = substr($0, 1, i - 1); v = substr($0, i + 1); gsub(/^\047|\047$/, "", v)
+			  if (!now) { o[k] = v; ord[++no] = k } else { c[k] = v; ordc[++nc] = k } }
+			END {
+				for (j = 1; j <= no; j++) { k = ord[j]
+					if (!(k in c)) print "- " k " (removed, was " hide(k, o[k]) ")"
+					else if (c[k] != o[k]) print "~ " k ": " hide(k, o[k]) " → " hide(k, c[k]) }
+				for (j = 1; j <= nc; j++) { k = ordc[j]; if (!(k in o)) print "+ " k " = " hide(k, c[k]) }
+			}'
 	done
 }
 

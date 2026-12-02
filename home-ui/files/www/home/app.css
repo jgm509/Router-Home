@@ -552,3 +552,48 @@ a.card.tiles { display: grid; }
 /* a state that needs attention, in a label/value list */
 .kv dd.bad-text { color: var(--offline); font-weight: 600; }
 .kv dd.warn-text { color: var(--warn); font-weight: 600; }
+
+/* front light colour pickers */
+.pick { display: grid; gap: 4px; padding: 12px 0 0; }
+.pick-head { padding: 0 16px; }
+.pick + .pick { border-top: 1px solid var(--line); }
+.pick-head { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.pick-head .pick-name { color: var(--muted); }
+.swatches button[aria-pressed="true"] { outline: 3px solid var(--accent); outline-offset: 2px; }
+.swatches .swatch-off { background: transparent !important; border: 2px dashed var(--muted); }
+.swatches .swatch-custom { background: conic-gradient(red, yellow, lime, cyan, blue, magenta, red) !important; }
+.hue-row { padding: 4px 16px 12px; }
+.hue-slider { width: 100%; height: 22px; -webkit-appearance: none; appearance: none; border-radius: 11px; cursor: pointer;
+	background: linear-gradient(90deg, #f00, #ff0 17%, #0f0 33%, #0ff 50%, #00f 67%, #f0f 83%, #f00); }
+.hue-slider::-webkit-slider-thumb { -webkit-appearance: none; width: 26px; height: 26px; border-radius: 50%; background: #fff; border: 3px solid #222; }
+.hue-slider::-moz-range-thumb { width: 22px; height: 22px; border-radius: 50%; background: #fff; border: 3px solid #222; }
+
+/* clients map (3.2.5): the router on top, devices grouped by how they connect */
+.map-router { display: flex; align-items: center; gap: 12px; padding: 12px 14px; margin-bottom: 4px; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); }
+.map-router .ic { width: 40px; height: 40px; border-radius: 50%; display: grid; place-items: center; background: color-mix(in srgb, var(--accent) 15%, transparent); color: var(--accent); flex: none; }
+.map-router .ic svg { width: 22px; height: 22px; }
+.map-router .t { font-weight: 650; }
+.map-router .s { color: var(--muted); font-size: 13px; }
+.map-nodes { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; margin-bottom: 6px; }
+.map-node { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; padding: 10px 12px; text-align: left; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); cursor: pointer; color: inherit; font: inherit; }
+.map-node .ic { color: var(--accent); margin-bottom: 2px; }
+.map-node .ic svg { width: 22px; height: 22px; }
+.map-node .t { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
+.map-node .s { color: var(--muted); font-size: 12px; }
+
+/* data usage: last-24-hours bars */
+.hist { display: flex; align-items: flex-end; gap: 3px; height: 90px; padding: 4px 2px 0; }
+.hist-bar { flex: 1; min-width: 2px; background: var(--accent); border-radius: 2px 2px 0 0; }
+.hist-labels { display: flex; gap: 3px; }
+.hist-labels span { flex: 1; min-width: 2px; text-align: left; font-size: 11px; color: var(--muted); white-space: nowrap; overflow: visible; }
+
+/* 3.4.1: pull down to reload */
+html, body { overscroll-behavior-y: contain; }
+.ptr { position: fixed; top: calc(env(safe-area-inset-top, 0px) + 8px); left: 50%; z-index: 60; width: 38px; height: 38px;
+	margin-top: -40px; border-radius: 50%; display: grid; place-items: center; opacity: 0; pointer-events: none;
+	background: var(--surface); color: var(--muted, #999); box-shadow: 0 2px 10px rgba(0, 0, 0, .35); transform: translate(-50%, 0); }
+.ptr svg { width: 20px; height: 20px; }
+.ptr.ready { color: var(--accent, #f60); }
+.ptr.spin { opacity: 1 !important; transform: translate(-50%, 60px) !important; color: var(--accent, #f60); }
+.ptr.spin svg { animation: ptr-spin .8s linear infinite; }
+@keyframes ptr-spin { to { transform: rotate(360deg); } }

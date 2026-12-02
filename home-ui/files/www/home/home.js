@@ -72,7 +72,8 @@ App.register('home', {
 
 		/* app bar */
 		const barDot = h('span', { class: 'dot' });
-		const appbar = h('div', { class: 'appbar' }, h('button', { type: 'button', onclick: App.openQuick }, barDot, h('span', info.hostname || 'Router'), icon('chev', 'chev-d')));
+		const appbar = h('div', { class: 'appbar' }, h('button', { type: 'button', onclick: App.openQuick }, barDot, h('span', info.hostname || 'Router'), icon('chev', 'chev-d')),
+			h('button', { type: 'button', class: 'icon-btn', 'aria-label': 'Search', style: { position: 'absolute', right: '10px', top: '50%', transform: 'translateY(-50%)' }, onclick: () => App.openSearch() }, icon('search')));
 
 		const lamp = h('div', { class: 'lamp checking' });
 		const headline = h('h1', 'Checking your connection…');
@@ -118,6 +119,7 @@ App.register('home', {
 		const traffic = h('div', { class: 'card' },
 			h('div', { class: 'rates' }, h('span', { class: 'dl' }, icon('down'), dl), h('span', { class: 'ul' }, icon('up'), ul)),
 			chart.el);
+		const lastTest = h('p', { class: 'hint', style: { margin: '6px 2px 0' } }, '');
 
 		/* vitals */
 		const v = k => h('div', { class: 'v' }, '—');
@@ -140,15 +142,17 @@ App.register('home', {
 		clientsCard.lastChild.style.cssText = 'width:18px;height:18px;color:var(--muted)';
 
 		const radiosBox = h('div', { class: 'cards' }, h('div', { class: 'skeleton' }));
+		const talkersBox = h('div', h('div', { class: 'skeleton' }));
 		const extra = h('div');
 
 		page.append(
 			appbar, banner, updBanner,
 			h('div', { class: 'lamp-wrap' }, lamp, h('div', { class: 'lamp-text' }, headline, sub, fixLink)),
 			modelCard,
-			sectionTitle('Real-time network traffic', upName, 'chart'), traffic,
+			sectionTitle('Real-time network traffic', upName, 'chart'), traffic, lastTest,
 			sectionTitle('System vitals', null, 'gauge'), vitals,
 			sectionTitle('Connected clients', null, 'devices'), clientsCard,
+			sectionTitle('Top talkers right now', null, 'chart'), talkersBox,
 			sectionTitle('Wireless radios & SSIDs', null, 'wifi'), radiosBox,
 			extra
 		);
@@ -156,7 +160,13 @@ App.register('home', {
 		/* -------- connection state (matches the front light) -------- */
 		let upDev = null, upIface = null;
 		every(15000, async () => {
-			const [on, ifaces] = await Promise.all([call('home-ui', 'online'), Data.interfaces()]);
+			const [on, ifaces, st] = await Promise.all([call('home-ui', 'online'), Data.interfaces(), call('home-ui', 'speedtest_status', {}).catch(() => null)]);
+			const last = (st && st.history && st.history[0]) || (st && st.state === 'done' ? st : null);
+			if (last) {
+				lastTest.replaceChildren(
+					`Last speed test: ↓ ${fmt.rateText(+last.down_bps || 0)} · ↑ ${fmt.rateText(+last.up_bps || 0)} · ${Math.round(+last.ping_ms || 0)} ms · ${fmt.ago(Math.floor(Date.now() / 1000) - (+last.at || 0))} `,
+					h('a', { class: 'link', href: '#/more/tools' }, 'Run again'));
+			}
 			upIface = Data.uplink(ifaces);
 			upDev = upIface ? (upIface.l3_device || upIface.device) : (on && on.device) || null;
 			const viaModem = (on && on.via_modem) || (upIface && Data.isModemProto(upIface.proto));
@@ -225,6 +235,34 @@ App.register('home', {
 			}
 		});
 
+		/* -------- top talkers: who is using the internet right now --------
+		 * WiFi devices live from the WiFi driver (every 3 s), devices on a
+		 * cable from nlbwmon (same numbers as the Clients page) */
+		let talkClients = null, talkNlbw = null, talkWifi = null;
+		function drawTalkers() {
+			if (!talkClients) return;
+			const online = talkClients.filter(c => c.online);
+			Data.mergeRates(online, talkWifi, talkNlbw);
+			const ranked = online.filter(c => c.rateDown || c.rateUp)
+				.map(c => ({ c, total: c.rateDown + c.rateUp, down: c.rateDown, up: c.rateUp }))
+				.sort((a, b) => b.total - a.total).slice(0, 5);
+			const max = ranked.length ? ranked[0].total : 1;
+			const wifiOnly = online.every(c => c.wifi);
+			const ready = (talkWifi && talkWifi.ready) && (wifiOnly || (talkNlbw && talkNlbw.ready));
+			talkersBox.replaceChildren(
+				!ready && !ranked.length ? h('div', { class: 'card empty' }, 'Measuring…') :
+				!ranked.length ? h('div', { class: 'card empty' }, 'Nothing is using the internet right now.') :
+				h('div', { class: 'card' }, ...ranked.map(t =>
+					h('a', { class: 'citem', href: '#/devices' },
+						h('span', { class: 'bub' }, icon(t.c.kind)),
+						h('span', { class: 'main' },
+							h('div', { class: 't' }, t.c.label),
+							h('div', { class: 's' }, `↓ ${fmt.rateText(t.down)} · ↑ ${fmt.rateText(t.up)}`),
+							h('div', { style: { height: '4px', borderRadius: '2px', marginTop: '6px', background: 'var(--accent)', width: Math.max(2, Math.round(t.total / max * 100)) + '%' } })))),
+					talkNlbw && !talkNlbw.hasNlbw && !wifiOnly ? h('div', { class: 's', style: { padding: '8px 4px 0' } }, 'Devices on a cable show here with nlbwmon (System settings → Software).') : null));
+		}
+		every(3000, async () => { talkWifi = await Data.wifiRates(); drawTalkers(); });
+
 		/* -------- clients and radios -------- */
 		every(20000, async () => {
 			const radios = await Data.wireless();
@@ -251,6 +289,10 @@ App.register('home', {
 					h('span', { class: 'side' }, h('span', { class: 'pill acc' }, `${n} client${n === 1 ? '' : 's'}`))));
 			}
 			radiosBox.replaceChildren(...(items.length ? items : [h('div', { class: 'card empty' }, 'No WiFi networks')]));
+
+			talkClients = clients;
+			if (!talkNlbw || Date.now() - talkNlbw.at > 15000) { talkNlbw = await Data.liveRates(); talkNlbw.at = Date.now(); }
+			drawTalkers();
 
 			const rows = [];
 			if (nets.some(i => i.config.key || (i.config.encryption || 'none') === 'none'))

@@ -66,6 +66,8 @@ done
 [ -z "$R" ] && [ -x /usr/libexec/home-ui/sta160 ] && /usr/libexec/home-ui/sta160
 # add-ons made for this router model (for example its fan or light)
 [ -z "$R" ] && [ -x /usr/libexec/home-ui/addon ] && /usr/libexec/home-ui/addon autoinstall
+# 3.4: the cron job behind alerts, screen time, the WiFi schedule and usage history
+[ -z "$R" ] && [ -x /usr/libexec/home-ui/plus ] && /usr/libexec/home-ui/plus apply >/dev/null 2>&1
 
 rm -rf "$WORK" "$ARCHIVE"
 [ -z "$R" ] && logger -t home-ui "updated $OLD -> $NEW"

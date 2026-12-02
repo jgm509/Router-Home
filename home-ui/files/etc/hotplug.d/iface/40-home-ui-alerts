@@ -1,0 +1,5 @@
+# Router Home alerts: an internet connection went down or came back (any length, from 20 s).
+# The minute-by-minute check in /usr/libexec/home-ui/plus misses short drops; this does not.
+[ "$ACTION" = ifdown ] || [ "$ACTION" = ifup ] || exit 0
+[ -x /usr/libexec/home-ui/plus ] || exit 0
+/usr/libexec/home-ui/plus hotplug "$ACTION" "$INTERFACE" >/dev/null 2>&1 &

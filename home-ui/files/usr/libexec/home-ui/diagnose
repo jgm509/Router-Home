@@ -107,7 +107,7 @@ else
 	# routing: the default route should use the uplink
 	if [ -n "$def_dev" ] && [ "$def_dev" != "$up_dev" ]; then
 		case "$def_dev" in
-			*wg*|*proton*|*tun*|tailscale*) add warn route_vpn "Internet traffic goes into a VPN ($def_dev)" "If the VPN isn't connected, nothing gets through." proton_off "Turn off Proton VPN" ;;
+			*wg*|pv_*|*tun*|tailscale*) add warn route_vpn "Internet traffic goes into a VPN ($def_dev)" "If the VPN isn't connected, nothing gets through." vpn_off "Turn off the VPN services" ;;
 		esac
 	fi
 fi
@@ -210,13 +210,16 @@ fi
 [ "$(uci -q get dhcp.lan.ignore)" = 1 ] && add warn dhcp_off "The home network hands out no addresses" "DHCP is off on lan: new devices get no address unless set by hand."
 
 # ---------- VPNs ----------
-if [ "$(uci -q get protonvpn.main.enabled)" = 1 ]; then
-	hs="$(wg show protonvpn latest-handshakes 2>/dev/null | awk '{print $2; exit}')"
-	now="$(date +%s)"
+# burrow tunnels (Proton VPN, NordVPN, Mullvad, WireGuard files) that are on but get no answer
+now="$(date +%s)"
+for i in $(uci -q show burrow | sed -n "s/^burrow\.\([^.=]*\)=instance$/\1/p"); do
+	[ "$(uci -q get burrow.$i.enabled)" = 1 ] || continue
+	ifc="$(uci -q get burrow.$i.interface)"; ifc="${ifc:-pv_$i}"
+	hs="$(wg show "$ifc" latest-handshakes 2>/dev/null | awk '{print $2; exit}')"
 	if [ -z "$hs" ] || [ "$hs" = 0 ] || [ $((now - hs)) -gt 300 ]; then
-		add warn proton "Proton VPN is on but not connected" "With the kill switch or “all traffic through the VPN”, this blocks the internet. Sign in again on the VPN page, or turn it off." proton_off "Turn off Proton VPN"
+		add warn "vpn_$i" "The VPN tunnel “$i” is on but not connected" "With the kill switch or “every home device” on, this blocks the internet. Sign in again on the VPN page, or turn it off." vpn_off "Turn off the VPN services"
 	fi
-fi
+done
 
 # ---------- what changed since it last worked ----------
 if [ -x /usr/libexec/home-ui/goodconf ]; then

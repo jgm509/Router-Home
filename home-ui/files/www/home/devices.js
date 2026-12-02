@@ -3,14 +3,23 @@
 
 App.register('devices', {
 	async render(page) {
-		const { h, row, group, sectionTitle, icon, fmt, every, hint } = App;
-		let filter = 'all', query = '', list = [];
+		const { h, row, group, sectionTitle, icon, fmt, every, hint, seg } = App;
+		let filter = 'all', query = '', list = [], view = 'list', hasNlbw = false, nlbw = null, wifi = null, guestIfs = new Set();
 
 		const search = h('input', { class: 'search', type: 'search', placeholder: 'Search by name, address or MAC', 'aria-label': 'Search devices',
 			oninput: e => { query = e.target.value.toLowerCase(); draw(); } });
 		const chips = h('div', { class: 'chips', role: 'group', 'aria-label': 'Filter' });
+		const viewSeg = seg([['list', 'List'], ['map', 'Map']], view, v => { view = v; draw(); });
 		const body = h('div', h('div', { class: 'skeleton' }), h('div', { class: 'skeleton' }), h('div', { class: 'skeleton' }));
-		page.append(h('h1', { class: 'page-title' }, 'Clients'), search, chips, body);
+		page.append(h('h1', { class: 'page-title' }, 'Clients'), search, viewSeg, chips, body);
+
+		/* which WiFi interfaces are guest networks, for the map grouping */
+		Data.wireless().then(rs => {
+			for (const r of rs) for (const i of r.ifaces) {
+				if ([].concat(i.config.network || []).join(' ').includes('guest')) guestIfs.add(i.ifname);
+			}
+			draw();
+		}).catch(() => { });
 
 		function drawChips() {
 			const counts = { all: list.length, online: list.filter(d => d.online).length, paused: list.filter(d => d.paused).length };
@@ -18,36 +27,106 @@ App.register('devices', {
 				h('button', { type: 'button', class: 'chip', 'aria-pressed': filter === k ? 'true' : 'false', onclick: () => { filter = k; drawChips(); draw(); } }, `${l} ${counts[k]}`)));
 		}
 
+		function rateText(d) {
+			if (!d.online || (!d.rateDown && !d.rateUp)) return '';
+			return `↓ ${fmt.rateText(d.rateDown)} · ↑ ${fmt.rateText(d.rateUp)}`;
+		}
+
 		function draw() {
 			const shown = list.filter(d => (filter === 'all' || (filter === 'online' && d.online) || (filter === 'paused' && d.paused)) &&
 				(!query || [d.label, d.mac, ...d.ips].join(' ').toLowerCase().includes(query)));
+			if (view === 'map') { drawMap(shown); return; }
 			if (!shown.length) {
 				body.replaceChildren(h('div', { class: 'group' }, h('div', { class: 'empty' },
 					list.length ? 'No devices match.' : 'No devices yet. They show up here once they connect to your WiFi or a LAN port.')));
 				return;
 			}
 			const on = shown.filter(d => d.online), off = shown.filter(d => !d.online);
-			const mk = d => row({
-				icon: d.kind, iconColor: d.paused ? 'var(--offline)' : (d.online ? 'var(--online)' : null),
-				label: d.label,
-				sub: [Data.connText(d), d.ips[0]].filter(Boolean).join(' · '),
-				right: d.paused ? h('span', { class: 'badge paused' }, icon('pause'), 'Paused') :
+			const mk = d => {
+				/* the button only toggles this device's own pause rule; a pause
+				 * set by a person (see people.js) is left alone */
+				const devPaused = d.pause.some(r => (r.name || '').startsWith(Data.PAUSE_PREFIX) && !(r.start_time || r.weekdays) && r.enabled !== '0');
+				const pauseBtn = d.online ? h('span', {
+					class: 'icon-btn', role: 'button', tabindex: '0', 'aria-label': devPaused ? 'Resume internet' : 'Pause internet',
+					onclick: ev => { ev.stopPropagation(); toggleRowPause(d, devPaused, load); },
+					onkeydown: ev => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); ev.stopPropagation(); toggleRowPause(d, devPaused, load); } }
+				}, icon(devPaused ? 'play' : 'pause')) : null;
+				const rightNow = d.paused ? h('span', { class: 'badge paused' }, icon('pause'), 'Paused') :
 					d.scheduled ? h('span', { class: 'badge' }, icon('clock'), 'Schedule') :
-					d.wifi ? Data.signalBars(d.wifi.signal) : null,
-				onClick: () => openDevice(d, load)
-			});
+					d.wifi ? Data.signalBars(d.wifi.signal) : null;
+				return row({
+					icon: d.kind, iconColor: d.paused ? 'var(--offline)' : (d.online ? 'var(--online)' : null),
+					label: d.label,
+					sub: [[Data.connText(d), d.ips[0]].filter(Boolean).join(' · '), h('span', { 'data-rate': d.mac, 'data-sep': '1' }, rateText(d) ? ' · ' + rateText(d) : '')],
+					right: pauseBtn ? h('span', { style: { display: 'flex', alignItems: 'center', gap: '2px' } }, pauseBtn, rightNow) : rightNow,
+					onClick: () => openDevice(d, load)
+				});
+			};
 			body.replaceChildren(
 				on.length ? sectionTitle(`Connected now`) : null, on.length ? group(...on.map(mk)) : null,
 				off.length ? sectionTitle('Seen before') : null, off.length ? group(...off.map(mk)) : null,
-				hint('Tap a device to rename it, give it a fixed address or pause its internet.')
+				hint('Tap a device to rename it, give it a fixed address or pause its internet.'),
+				hasNlbw || !on.some(d => !d.wifi) ? null : hint('Live speeds of devices on a cable need nlbwmon: install it from System settings → Software, or run apk add nlbwmon. Monthly totals per device are on Interfaces → Data usage.')
 			);
 		}
 
+		/* the network as a picture: the router at the top, devices grouped by
+		 * how they connect (WiFi band and network, cable, seen before) */
+		function drawMap(shown) {
+			const on = shown.filter(d => d.online), off = shown.filter(d => !d.online);
+			const node = d => h('button', { type: 'button', class: 'map-node', onclick: () => openDevice(d, load) },
+				h('span', { class: 'ic' }, icon(d.kind)),
+				h('span', { class: 't' }, d.label),
+				h('span', { class: 's', 'data-rate': d.mac, 'data-idle': d.online ? (d.wifi ? `WiFi · ${d.wifi.signal} dBm` : 'Cable') : 'Not connected' }, rateText(d) || (d.online ? (d.wifi ? `WiFi · ${d.wifi.signal} dBm` : 'Cable') : 'Not connected')));
+			const kids = [h('div', { class: 'map-router' },
+				h('span', { class: 'ic' }, icon('interfaces')),
+				h('div', h('div', { class: 't' }, App.info.hostname || 'Router'),
+					h('div', { class: 's' }, `${on.length} device${on.length === 1 ? '' : 's'} connected`)))];
+			const wifiGroups = {};
+			for (const d of on) if (d.wifi) {
+				const key = (guestIfs.has(d.wifi.ifname) ? 'Guest · ' : '') + d.wifi.bandName + ' WiFi' + (d.wifi.ssid ? ' · ' + d.wifi.ssid : '');
+				(wifiGroups[key] || (wifiGroups[key] = [])).push(d);
+			}
+			for (const key of Object.keys(wifiGroups).sort()) {
+				kids.push(sectionTitle(`${key} (${wifiGroups[key].length})`));
+				kids.push(h('div', { class: 'map-nodes' }, ...wifiGroups[key].map(node)));
+			}
+			const cable = on.filter(d => !d.wifi);
+			if (cable.length) {
+				kids.push(sectionTitle(`Cable (${cable.length})`));
+				kids.push(h('div', { class: 'map-nodes' }, ...cable.map(node)));
+			}
+			if (off.length) {
+				kids.push(sectionTitle('Seen before'));
+				kids.push(h('div', { class: 'map-nodes' }, ...off.map(node)));
+			}
+			if (!shown.length) kids.push(h('div', { class: 'group' }, h('div', { class: 'empty' }, 'No devices match.')));
+			if (!hasNlbw && on.some(d => !d.wifi)) kids.push(hint('Live speeds of devices on a cable need nlbwmon: install it from System settings → Software, or run apk add nlbwmon.'));
+			body.replaceChildren(...kids);
+		}
+
 		async function load() {
-			list = await Data.clients();
+			const [clients, lr] = await Promise.all([Data.clients(), Data.liveRates()]);
+			list = clients;
+			nlbw = lr; hasNlbw = lr.hasNlbw;
+			Data.mergeRates(list, wifi, nlbw);
 			drawChips(); draw();
 		}
 		every(20000, load);
+
+		/* live speeds every 2 s: only the speed texts change, so a tap on a
+		 * row isn't lost to a redraw */
+		every(2000, async () => {
+			wifi = await Data.wifiRates();
+			if (!list.length) return;
+			Data.mergeRates(list, wifi, nlbw);
+			const by = {}; for (const d of list) by[d.mac] = d;
+			for (const el of body.querySelectorAll('[data-rate]')) {
+				const d = by[el.dataset.rate]; if (!d) continue;
+				const t = rateText(d);
+				el.textContent = el.dataset.sep ? (t ? ' · ' + t : '') : (t || el.dataset.idle || '');
+			}
+		});
 	}
 });
 
@@ -61,8 +140,11 @@ const DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
 function openDevice(d, reload) {
 	const { h, row, group, field, input, toggle, btn, busy, uci, rpc, call, sheet, fmt, confirm, toast, sectionTitle, hint, icon } = App;
 
-	const sched = d.pause.filter(r => r.start_time || r.weekdays);
-	const now = d.pause.filter(r => !(r.start_time || r.weekdays));
+	/* only this device's own rules — a pause set by a person (see people.js)
+	 * is named "Pause person: <name>" and is left alone here */
+	const devPause = d.pause.filter(r => (r.name || '').startsWith(Data.PAUSE_PREFIX));
+	const sched = devPause.filter(r => r.start_time || r.weekdays);
+	const now = devPause.filter(r => !(r.start_time || r.weekdays));
 	const firstSched = sched[0] || {};
 	/* an overnight schedule is stored as two rules: start..23:59 and 00:00..stop */
 	const schedStop = (sched.find(r => r.start_time === '00:00:00') || firstSched).stop_time;
@@ -118,7 +200,7 @@ function openDevice(d, reload) {
 			}
 
 			/* pause rules */
-			for (const r of d.pause) await uci.remove('firewall', r['.name']);
+			for (const r of devPause) await uci.remove('firewall', r['.name']);
 			const base = { src: 'lan', dest: '*', src_mac: [d.mac], proto: 'all', target: 'REJECT', family: 'any' };
 			if (pauseNow.checked) await uci.add('firewall', 'rule', Object.assign({ name: `${Data.PAUSE_PREFIX}: ${label}` }, base));
 			if (schedOn.checked) {
@@ -146,11 +228,15 @@ function openDevice(d, reload) {
 			h('div', { class: 'group' }, field('Device name', name)),
 			hint('Letters, numbers and dashes. Spaces become dashes. Other devices can reach it as name.lan.'),
 			sectionTitle('Internet access'),
+			d.person ? group(row({ icon: 'user', label: `Part of ${d.person}`,
+				sub: d.personPause.length ? 'Paused by this person — change it on the People page' : 'Pause and bedtime are set for the whole person',
+				href: '#/network/people' })) : null,
 			group(
 				row({ icon: 'pause', label: 'Pause internet', sub: 'Blocks internet for this device until you turn it back on', right: pauseNow }),
 				row({ icon: 'clock', label: 'Bedtime schedule', sub: 'Pause automatically at set times', right: schedOn }),
 				schedBox),
 			hint('The device stays connected to your WiFi and can still reach other devices at home.'),
+			!d.online ? group(row({ icon: 'power', label: 'Wake up', sub: 'Send a wake-on-LAN packet to start this device', onClick: () => wakeDevice(d) })) : null,
 			sectionTitle(['Address', App.explain('Fixed address',
 				'The router normally hands out addresses as devices join, and a device can get a different one later.',
 				'A fixed address keeps it the same, which printers, cameras, servers and port forwarding need.',
@@ -164,10 +250,62 @@ function openDevice(d, reload) {
 					if (!await confirm('Forget this device?', 'Its name, fixed address and pause rules will be removed. It can still connect.', 'Forget', true)) return;
 					await busy(null, async () => {
 						if (d.host) await uci.remove('dhcp', d.host['.name']);
-						for (const r of d.pause) await uci.remove('firewall', r['.name']);
+						for (const r of devPause) await uci.remove('firewall', r['.name']);
 						if (await uci.apply()) { close(); reload(); }
 					});
 				}, 'secondary small')) : null
 		);
 	});
+}
+
+/* one-tap pause/resume from the Clients list: only this device's own rule.
+ * A pause set by a person is left alone (change it on the People page). */
+async function toggleRowPause(d, wasPaused, reload) {
+	const { uci, call, toast } = App;
+	const fw = await uci.load('firewall');
+	for (const r of uci.sections(fw, 'rule')) {
+		if (!(r.name || '').startsWith(Data.PAUSE_PREFIX)) continue;
+		if (r.start_time || r.weekdays) continue;
+		if (![].concat(r.src_mac || []).map(m => String(m).toLowerCase()).includes(d.mac)) continue;
+		await uci.remove('firewall', r['.name']);
+	}
+	if (!wasPaused) {
+		await uci.add('firewall', 'rule', {
+			name: `${Data.PAUSE_PREFIX}: ${d.name || d.label}`,
+			src: 'lan', dest: '*', src_mac: [d.mac], proto: 'all', target: 'REJECT', family: 'any'
+		});
+	}
+	if (await uci.apply()) {
+		if (!wasPaused) for (const a of d.ips) await call('home-ui', 'flush_device', { ip: a });
+		toast(wasPaused ? `Internet back on for ${d.label}` : `Internet paused for ${d.label}`);
+		reload();
+	}
+}
+
+/* Wake-on-LAN: send the magic packet from the router. The router needs the
+ * etherwake app for it; if it is missing, offer to install it first. */
+async function wakeDevice(d) {
+	const { call, toast, confirm, sleep } = App;
+	const r = await call('home-ui', 'wol', { mac: d.mac }).catch(() => null);
+	if (r && r.ok) { toast('Wake-up packet sent. The device should start in a few seconds.'); return; }
+	if (r && r.error === 'missing') {
+		if (!await confirm('Wake-on-LAN needs the etherwake app', 'It is a small package from the OpenWrt feeds. Install it now?', 'Install')) return;
+		const s = await call('home-ui', 'sysx', { action: 'pkg', trigger: 'install', names: 'etherwake' }).catch(() => null);
+		if (s && s.error) { toast(s.error === 'busy' ? 'Another package job is running' : s.error, { bad: true }); return; }
+		for (let i = 0; i < 120; i++) {
+			await sleep(1500);
+			const st = await call('home-ui', 'sysx', { action: 'pkg-status' }).catch(() => null);
+			if (!st) continue;
+			if (st.state === 'done' || st.state === 'failed') {
+				if (st.state === 'done') {
+					const r2 = await call('home-ui', 'wol', { mac: d.mac }).catch(() => null);
+					if (r2 && r2.ok) toast('Wake-up packet sent. The device should start in a few seconds.');
+					else toast('Installed, but the wake-up packet did not send. Try again.', { bad: true });
+				} else toast(st.message || 'The install did not work.', { bad: true });
+				return;
+			}
+		}
+		return;
+	}
+	toast((r && r.error) || 'The wake-up packet did not send.', { bad: true });
 }

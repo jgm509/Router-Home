@@ -1,0 +1,43 @@
+#!/bin/sh
+# Router Home: drop per-device Boost rules whose time ran out.
+# A Boost is a firewall DSCP rule (see rpcd/home-ui: sqm_boost) plus a
+# `home-ui` boost section holding its end time. Runs every 5 minutes from
+# cron while a timed boost exists; removes its own cron line when the last
+# timed boost is gone.
+#   sqm-boost expire
+
+CRON=/etc/crontabs/root
+RUN=/tmp/home-ui
+mkdir -p "$RUN" 2>/dev/null
+now="$(date +%s)"
+changed=0
+
+for s in $(uci -q show home-ui 2>/dev/null | sed -n "s/^home-ui\.\([^.]*\)=boost$/\1/p"); do
+	until="$(uci -q get home-ui.$s.until 2>/dev/null)"
+	mac="$(uci -q get home-ui.$s.mac 2>/dev/null)"
+	[ -n "$until" ] && [ "$until" -gt 0 ] 2>/dev/null && [ "$until" -le "$now" ] || continue
+	for r in $(uci -q show firewall 2>/dev/null | sed -n "s/^firewall\.\([^.]*\)\.name='Boost: .*'$/\1/p"); do
+		[ "$(uci -q get firewall.$r.src_mac 2>/dev/null)" = "$mac" ] && uci -q delete firewall.$r
+	done
+	uci -q delete home-ui.$s
+	changed=1
+done
+
+if [ "$changed" = 1 ]; then
+	uci -q commit firewall
+	uci -q commit home-ui
+	/etc/init.d/firewall reload >/dev/null 2>&1
+	logger -t home-ui "boost expired"
+fi
+
+# no timed boosts left: this check is no longer needed
+left=0
+for s in $(uci -q show home-ui 2>/dev/null | sed -n "s/^home-ui\.\([^.]*\)=boost$/\1/p"); do
+	until="$(uci -q get home-ui.$s.until 2>/dev/null)"
+	[ -n "$until" ] && [ "$until" -gt 0 ] 2>/dev/null && left=1
+done
+if [ "$left" = 0 ] && [ -f "$CRON" ] && grep -q 'sqm-boost expire' "$CRON"; then
+	grep -v 'sqm-boost expire' "$CRON" > "$RUN/cron.new" && cp "$RUN/cron.new" "$CRON"
+	rm -f "$RUN/cron.new"
+	/etc/init.d/cron restart >/dev/null 2>&1
+fi

@@ -239,7 +239,8 @@ const App = (() => {
 		gauge: 'M12 13l4-4M4 18a9 9 0 1 1 16 0',
 		up: 'M12 19V5M6 11l6-6 6 6',
 		check: 'M5 12.5l4.5 4.5L19 7.5',
-		down: 'M12 5v14M6 13l6 6 6-6'
+		down: 'M12 5v14M6 13l6 6 6-6',
+		map: 'M12 4.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5zM4.5 17a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5zM19.5 17a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5zM10.8 8.5L7 15M13.2 8.5L17 15M7 19.5h10',
 	};
 	function icon(name, cls) {
 		const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
@@ -353,13 +354,33 @@ const App = (() => {
 		if (!(o && o.sticky)) toastTimer = setTimeout(() => { t.className = ''; }, o && o.bad ? 6000 : 2600);
 	}
 
+	/* The phone's Back button (and the browser's) closes the open sheet
+	 * instead of leaving the page: each sheet adds a history entry with the
+	 * same address, {rhSheet: id}. Back lands on an older entry and every
+	 * sheet newer than it closes. Closing a sheet any other way takes its
+	 * entry back off, unless something else (a page change, another sheet)
+	 * was put on top meanwhile; an entry left behind is stepped over. */
+	const sheetStack = [];
+	let sheetSeq = 0, skipPops = 0;
+	window.addEventListener('popstate', e => {
+		if (skipPops > 0) { skipPops--; return; }
+		const cur = (e.state && e.state.rhSheet) || 0;
+		let closedAny = false;
+		for (const r of sheetStack.slice().reverse()) if (r.id > cur) { r.fromBack = true; r.close(); closedAny = true; }
+		if (!closedAny && cur && !sheetStack.some(r => r.id === cur)) history.back();
+	});
+
 	/* bottom sheet / dialog. content: Node or (close) => Node */
 	function sheet(title, content, o) {
 		const root = $('#sheet-root');
 		const prevFocus = document.activeElement;
 		let closed = false;
+		const rec = { id: ++sheetSeq, close: () => close(), fromBack: false };
 		const close = () => {
 			if (closed) return; closed = true;
+			const i = sheetStack.indexOf(rec);
+			if (i >= 0) sheetStack.splice(i, 1);
+			if (!rec.fromBack) setTimeout(() => { if (history.state && history.state.rhSheet === rec.id) { skipPops++; history.back(); } }, 0);
 			bd.remove();
 			if (!root.children.length) document.body.classList.remove('sheet-open');
 			document.removeEventListener('keydown', onKey);
@@ -377,10 +398,18 @@ const App = (() => {
 		const bd = h('div', { class: 'sheet-backdrop', onclick: e => { if (e.target === bd && !(o && o.modal)) close(); } }, box);
 		append(body, [ typeof content === 'function' ? content(close, body) : content ]);
 		root.appendChild(bd);
+		sheetStack.push(rec);
+		try { history.pushState({ rhSheet: rec.id }, ''); } catch (e) { }
 		/* the page behind doesn't scroll while a sheet is open */
 		document.body.classList.add('sheet-open');
 		document.addEventListener('keydown', onKey);
-		setTimeout(() => { const f = box.querySelector('input:not([type=checkbox]),select,textarea'); (f || box.querySelector('.sheet-head button')).focus({ preventScroll: true }); }, 50);
+		/* with a mouse and keyboard, start in the first field; on a phone that
+		 * would pop up the keyboard as if editing, so focus the sheet's close
+		 * button instead (screen readers still land in the sheet).
+		 * o.autofocus: always start in the first field (a sheet that only asks
+		 * for one thing to type) */
+		const typing = (o && o.autofocus) || matchMedia('(hover: hover) and (pointer: fine)').matches;
+		setTimeout(() => { const f = typing && box.querySelector('input:not([type=checkbox]),select,textarea'); (f || box.querySelector('.sheet-head button')).focus({ preventScroll: true }); }, 50);
 		return { close, body, box };
 	}
 
@@ -472,13 +501,37 @@ const App = (() => {
 
 	function go(path) { location.hash = '#/' + path; }
 
+	/* 3.4.1: where each page was scrolled to, so going back lands where you left it.
+	   trail is the pages walked through; arriving at the one before the last is "back". */
+	const scrollAt = {}, trail = [];
+	let restoreY = null;
+	function noteNav() {
+		const hsh = location.hash || '#/home';
+		if (lastHash) scrollAt[lastHash || '#/home'] = window.scrollY;
+		if (!trail.length) trail.push(hsh);
+		if (hsh === (lastHash || '#/home')) { restoreY = window.scrollY; return; }	/* reload of the same page */
+		if (trail.length > 1 && trail[trail.length - 2] === hsh) { trail.pop(); restoreY = scrollAt[hsh] || 0; }
+		else { trail.push(hsh); if (trail.length > 50) trail.shift(); restoreY = 0; }
+	}
+	/* pages fill in after their data arrives: keep trying until the page is tall enough (max 2 s) */
+	function restoreScroll(y) {
+		if (!y) { window.scrollTo(0, 0); return; }
+		const t0 = Date.now();
+		const tryIt = () => {
+			window.scrollTo(0, y);
+			if (Math.abs(window.scrollY - y) > 2 && Date.now() - t0 < 2000) requestAnimationFrame(tryIt);
+		};
+		tryIt();
+	}
+
 	async function route() {
 		if (!sid) return showLogin();
 		const parts = location.hash.replace(/^#\/?/, '').split('/');
 		const name = views[parts[0]] ? parts[0] : 'home';
+		noteNav();
 		if (location.hash !== lastHash) { prevHash = lastHash; lastHash = location.hash; }
 		timers.forEach(s => s()); timers = [];
-		$('#sheet-root').replaceChildren(); document.body.classList.remove('sheet-open');
+		$('#sheet-root').replaceChildren(); sheetStack.length = 0; document.body.classList.remove('sheet-open');
 		document.body.classList.remove('login-mode');
 		$('#app').classList.remove('booting', 'login-mode');
 		const tab = tabFor(name, parts[1]);
@@ -490,14 +543,55 @@ const App = (() => {
 		const page = h('div', { class: 'page' });
 		view.replaceChildren(page);
 		current = name;
-		if (parts[0] !== name || parts.length === 1) window.scrollTo(0, 0);
+		const y = restoreY; restoreY = null;
+		if (!y) window.scrollTo(0, 0);
 		try {
-			await views[name].render(page, parts.slice(1));
+			const r = views[name].render(page, parts.slice(1));
+			if (y) restoreScroll(y);
+			await r;
 		} catch (e) {
 			console.error(e);
 			if (current === name && sid) page.replaceChildren(h('h1', { class: 'page-title' }, 'Something went wrong'), note(e.message || String(e), 'bad'),
 				h('div', { class: 'btn-row' }, btn('Try again', () => route())));
 		}
+	}
+
+	/* 3.4.1: pull down at the top of any page to load it again (the page is drawn anew
+	   with fresh data from the router; nothing else is reloaded) */
+	function pullToReload() {
+		const ind = h('div', { class: 'ptr' }, icon('refresh'));
+		document.body.append(ind);
+		let y0 = null, x0 = 0, dy = 0, busyR = false;
+		const reset = () => { y0 = null; dy = 0; ind.style.transform = ''; ind.style.opacity = '0'; ind.classList.remove('ready'); };
+		const blocked = el => {
+			if (document.body.classList.contains('sheet-open') || document.body.classList.contains('login-mode')) return true;
+			for (let e = el; e && e !== document.body; e = e.parentElement) {
+				if (e.matches && e.matches('input, textarea, select, canvas, .map, .no-ptr')) return true;
+				if (e.scrollTop > 0) return true;	/* inside a box that is scrolled: let it scroll */
+			}
+			return false;
+		};
+		document.addEventListener('touchstart', e => {
+			if (busyR || e.touches.length !== 1 || window.scrollY > 0 || blocked(e.target)) { y0 = null; return; }
+			y0 = e.touches[0].clientY; x0 = e.touches[0].clientX; dy = 0;
+		}, { passive: true });
+		document.addEventListener('touchmove', e => {
+			if (y0 == null) return;
+			dy = e.touches[0].clientY - y0;
+			if (dy <= 0 || Math.abs(e.touches[0].clientX - x0) > dy || window.scrollY > 0) { if (dy < 0) reset(); return; }
+			const d = Math.min(dy * 0.5, 90);
+			ind.style.opacity = String(Math.min(1, d / 60));
+			ind.style.transform = `translate(-50%, ${d}px) rotate(${d * 4}deg)`;
+			ind.classList.toggle('ready', d >= 60);
+		}, { passive: true });
+		document.addEventListener('touchend', async () => {
+			if (y0 == null) return;
+			const go = dy * 0.5 >= 60; y0 = null;
+			if (!go) { reset(); return; }
+			busyR = true; ind.classList.add('spin');
+			try { await route(); } finally { busyR = false; ind.classList.remove('spin'); reset(); }
+		}, { passive: true });
+		document.addEventListener('touchcancel', reset, { passive: true });
 	}
 
 	function buildTabs() {
@@ -514,6 +608,7 @@ const App = (() => {
 	function openQuick() {
 		sheet(info.hostname || 'Router', close => h('div',
 			group(
+				row({ icon: 'search', label: 'Search', sub: 'Find a page or setting', onClick: () => { close(); openSearch(); } }),
 				row({ icon: 'system', label: 'System settings', sub: 'Name, password, updates, backup', onClick: () => { close(); go('system'); } }),
 				row({ icon: 'palette', label: 'Appearance', value: Theme.name(), onClick: () => { close(); go('more/appearance'); } }),
 				row({ icon: 'power', label: 'Restart router', onClick: async () => {
@@ -521,6 +616,65 @@ const App = (() => {
 					await call('system', 'reboot'); toast('Restarting…'); close();
 				} }),
 				row({ icon: 'user', label: 'Sign out', onClick: () => logout() }))));
+	}
+	/* search every page by name or by what it does */
+	const SEARCH_INDEX = [
+		['Dashboard', 'Your connection, traffic and clients', 'home', 'dashboard home overview status'],
+		['Clients', 'Every device, pause, rename, wake up', 'devices', 'clients devices pause wifi rename'],
+		['People', 'Pause a whole person\'s devices at once', 'network/people', 'people kids family parental bedtime'],
+		['Internet speed', 'Shaping, gaming priority, boost a device', 'network/qos', 'qos speed sqm gaming boost latency bufferbloat'],
+		['Dynamic DNS', 'A name that follows your address', 'network/ddns', 'ddns dynamic dns domain name'],
+		['Data usage', 'Monthly totals, top sites, last 24 hours', 'network/usage', 'data usage traffic top sites monthly'],
+		['Security check', 'Find risky settings and fix them', 'network/security', 'security check firewall risk'],
+		['Firewall', 'Port forwarding, rules, zones, UPnP', 'network/firewall', 'firewall ports forward upnp rules'],
+		['Networks', 'Guest and smart-home networks', 'network/lans', 'networks guest iot vlan lan'],
+		['DNS', 'Choose who answers website name lookups', 'network/dns', 'dns nameserver'],
+		['VPN', 'Proton VPN, NordVPN, Mullvad, WireGuard, Tailscale', 'network/vpn', 'vpn wireguard tailscale proton nord nordvpn mullvad burrow'],
+		['Mobile & eSIM', 'Signal, carrier, APN, eSIM profiles', 'network/mobile', 'mobile esim modem 5g sim apn'],
+		['Connection check', 'Find out why the internet doesn\'t work', 'network/check', 'diagnose connection check offline fix'],
+		['AdGuard Home', 'Block ads, sites and services', 'network/adguard', 'adguard ads block dns filter'],
+		['WiFi', 'Networks, passwords, channels', 'wifi', 'wifi wireless ssid password channel'],
+		['System settings', 'Name, time zone, password, updates, backup', 'system', 'system settings name password update backup reset'],
+		['Appearance', 'Theme and accent color', 'more/appearance', 'appearance theme dark light color'],
+		['System monitoring', 'CPU, memory, load, temperatures', 'more/monitor', 'monitoring cpu memory temperature load'],
+		['Storage', 'Space used, mount points', 'more/storage', 'storage disk space'],
+		['Realtime charts', 'Live traffic, CPU and memory graphs', 'more/charts', 'charts realtime graphs'],
+		['Network tools', 'Ping, traceroute, DNS lookup, speed test', 'more/tools', 'tools ping traceroute dns speed test'],
+		['Services & schedules', 'Start, stop, run at boot, scheduled tasks', 'more/services', 'services cron schedule tasks'],
+		['Packages', 'Installed apps, find and install', 'more/packages', 'packages install apps opkg apk'],
+		['Lights', 'Every LED, night mode', 'more/lights', 'lights led night'],
+		['Smart home', 'Thread, Bluetooth and Zigbee', 'more/iot', 'iot thread bluetooth zigbee matter'],
+		['Alerts', 'Messages on your phone', 'plus/alerts', 'alerts notifications ntfy telegram new device'],
+		['WiFi schedule', 'WiFi off at night', 'plus/wifisched', 'wifi schedule night off timer'],
+		['Screen time', 'Daily internet allowance per device', 'plus/screentime', 'screen time limit kids allowance parental'],
+		['Mesh WiFi', 'Create or join a mesh', 'plus/mesh', 'mesh 802.11s extender access point repeater'],
+		['Routers on this network', 'Access points and mesh nodes', 'plus/routers', 'access points routers mesh nodes'],
+		['Two internet connections', 'Backup or load balancing', 'plus/wan2', 'dual wan failover load balancing mwan3 backup'],
+		['Block countries', 'Country blocking with banIP', 'plus/geo', 'block country geoip banip'],
+		['USB drive sharing', 'Share a drive at home', 'plus/usb', 'usb drive share samba smb nas'],
+		['Live connections', 'What devices talk to', 'plus/conns', 'connections conntrack live'],
+		['Usage history', 'Hour by hour per device', 'plus/bwhist', 'usage history bandwidth graph'],
+		['Speed to the router', 'Find weak WiFi spots', 'plus/lanspeed', 'speed test lan wifi'],
+		['Check for a new OpenWrt version', 'Attended sysupgrade', 'system', 'firmware update upgrade attended sysupgrade asu new version']
+	];
+	function openSearch() {
+		const q = input({ type: 'search', placeholder: 'Search settings…', 'aria-label': 'Search settings' });
+		const results = h('div');
+		let close;
+		function draw() {
+			const s = q.value.trim().toLowerCase();
+			const idx = SEARCH_INDEX.filter(([, , path]) => !(path === 'plus/usb' && info.usb === false));	/* no USB port: no USB sharing */
+			const hits = s ? idx.filter(([t, sub, , k]) => (t + ' ' + sub + ' ' + k).toLowerCase().includes(s)) : idx.slice(0, 8);
+			results.replaceChildren(
+				hits.length ? group(...hits.map(([t, sub, hash]) => row({ icon: 'search', label: t, sub, onClick: () => { close(); go(hash); } }))) :
+					h('div', { class: 'group' }, h('div', { class: 'empty' }, 'No match — try “wifi”, “speed” or “guest”.'))
+			);
+		}
+		q.oninput = draw;
+		sheet('Search', c => { close = c; draw(); return h('div', h('div', { class: 'group' }, field('Find a page', q)), results); });
+		/* the keyboard only pops up on its own where a keyboard is attached;
+		 * on a phone the field is right there to tap */
+		if (window.matchMedia && window.matchMedia('(pointer: fine)').matches) setTimeout(() => q.focus(), 60);
 	}
 	function setBadge(tab, n) {
 		const b = $('#tabs').querySelector(`a[data-tab="${tab}"] .tab-badge`);
@@ -604,6 +758,7 @@ const App = (() => {
 		if ('serviceWorker' in navigator && window.isSecureContext)
 			navigator.serviceWorker.register('sw.js', { scope: './' }).catch(e => console.warn('service worker', e));
 		window.addEventListener('hashchange', route);
+		pullToReload();
 		if (sid) {
 			rpc('session', 'access', { scope: 'ubus', object: 'uci', function: 'get' }, { noLogin: true, allowFail: true })
 				.then(r => (r && r.access) ? boot() : logout(true))
@@ -613,7 +768,7 @@ const App = (() => {
 
 	return {
 		start, rpc, call, uci, h, $, icon, row, group, sectionTitle, explain, hint, note, field, input, password, select, toggle, seg, btn, busy,
-		toast, sheet, confirm: confirmBox, qrSvg, fmt, register, every, go, route, info, sleep, logout, RpcError, pwa, setBadge, backTo, openQuick, restartWait,
+		toast, sheet, confirm: confirmBox, qrSvg, fmt, register, every, go, route, info, sleep, logout, RpcError, pwa, setBadge, backTo, openQuick, openSearch, restartWait,
 		get sid() { return sid; }
 	};
 })();

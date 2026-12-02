@@ -17,6 +17,11 @@
 					"wifi_info",
 					"restore_status",
 					"data_usage",
+					"rates",
+					"stations",
+					"speedtest_status",
+					"sqm_status",
+					"ddns_status",
 					"led_info",
 					"addon_list",
 					"security_info",
@@ -65,16 +70,20 @@
 					"stat",
 					"read"
 				],
-				"protonvpn": [
+				"burrow": [
 					"status",
 					"instances",
+					"providers",
+					"accounts",
 					"session_state",
 					"locations",
 					"servers",
 					"external_ip",
 					"refresh_status",
 					"apply_status",
-					"account"
+					"account",
+					"devices",
+					"provider_rpc"
 				]
 			},
 			"uci": [
@@ -104,6 +113,9 @@
 				],
 				"/tmp/home-ui-addon.tar.gz": [
 					"read"
+				],
+				"/tmp/home-ui-speed-dl.bin": [
+					"read"
 				]
 			},
 			"cgi-io": [
@@ -121,6 +133,10 @@
 					"wg_keys",
 					"flush_device",
 					"restart_service",
+					"wol",
+					"speedtest",
+					"sqm_set",
+					"sqm_boost",
 					"fan_set",
 					"self_update",
 					"full_backup",
@@ -140,7 +156,9 @@
 					"sysx",
 					"iot",
 					"update_install",
-					"update_set"
+					"update_set",
+					"asu",
+					"plus"
 				],
 				"luci": [
 					"setPassword",
@@ -166,16 +184,22 @@
 					"remove",
 					"write"
 				],
-				"protonvpn": [
-					"auth_info",
-					"auth_finish",
-					"set_totp",
+				"burrow": [
+					"login",
+					"refresh_session",
 					"logout",
+					"remove_device",
+					"provider_rpc_write",
+					"key_renew",
 					"apply_start",
 					"disconnect",
 					"refresh_locations",
 					"rotate_now",
-					"certificate_renew"
+					"create_instance",
+					"delete_instance",
+					"create_account",
+					"rename_account",
+					"delete_account"
 				]
 			},
 			"uci": [
@@ -198,6 +222,9 @@
 					"write"
 				],
 				"/tmp/home-ui-gps.tar.gz": [
+					"write"
+				],
+				"/tmp/home-ui-speed.bin": [
 					"write"
 				]
 			},

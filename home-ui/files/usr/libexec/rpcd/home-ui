@@ -80,13 +80,55 @@ job_start() {	# $1 = job name, rest = command
 
 # vnstat's monthly totals as JSON in VJ, or null (never anything else: an
 # error message there would break the whole reply). VNS: none|starting|ok
+# vnStat 2 only counts interfaces in its database, and OpenWrt's package
+# starts with none ("Database is empty"): add the device of every network
+# that's up (internet connections, the home network, VPNs) when it's missing,
+# also to /etc/config/vnstat so the init script adds them back after a restart
+vnstat_add_ifaces() {
+	local have_db d added=
+	have_db=" $(vnstat --dbiflist 1 2>/dev/null | tr '\n' ' ') "
+	for d in $(ubus call network.interface dump 2>/dev/null | jsonfilter -e '@.interface[@.up=true].l3_device' 2>/dev/null | sort -u); do
+		case "$d" in lo|ifb*) continue ;; esac
+		case "$have_db" in *" $d "*) continue ;; esac
+		vnstat --add -i "$d" >/dev/null 2>&1 || continue
+		uci -q del_list vnstat.@vnstat[0].interface="$d"
+		uci -q add_list vnstat.@vnstat[0].interface="$d"
+		added=1
+	done
+	[ -n "$added" ] || return
+	uci -q commit vnstat
+	[ -x /etc/init.d/vnstat ] && { /etc/init.d/vnstat enable >/dev/null 2>&1; ( /etc/init.d/vnstat restart >/dev/null 2>&1 & ) }
+}
+
+# OpenWrt's vnStat keeps its database in /var/lib/vnstat, which is in memory:
+# every restart would start the totals over. Unless DatabaseDir was set by
+# hand, move it to /etc/vnstat (kept by firmware updates, see keep.d) and
+# save every 15 minutes instead of 5 to spare the flash.
+vnstat_persist() {
+	local c=/etc/vnstat.conf
+	[ -f "$c" ] || return
+	grep -q '^[[:space:]]*DatabaseDir' "$c" && return
+	mkdir -p /etc/vnstat || return
+	[ -x /etc/init.d/vnstat ] && /etc/init.d/vnstat stop >/dev/null 2>&1
+	[ -s /etc/vnstat/vnstat.db ] || cp -p /var/lib/vnstat/vnstat.db /etc/vnstat/ 2>/dev/null
+	printf '\n# set by Router Home: keep the history across restarts\nDatabaseDir "/etc/vnstat"\n' >> "$c"
+	grep -q '^[[:space:]]*SaveInterval' "$c" || echo 'SaveInterval 15' >> "$c"
+	[ -x /etc/init.d/vnstat ] && /etc/init.d/vnstat start >/dev/null 2>&1
+}
+
 vnstat_json() {
-	VNS=none; VJ=null
+	VNS=none; VJ=null; VJH=null
 	have vnstat || return
 	local v
+	vnstat_persist
+	vnstat_add_ifaces
 	v="$(vnstat --json m 3 2>/dev/null)" || v=""
 	case "$v" in
-	\{*\}) VNS=ok; VJ="$v" ;;
+	\{*\}) VNS=ok; VJ="$v"
+		# hourly buckets for the last-24-hours chart (a second call: the
+		# monthly one above must stay exactly as the app reads it)
+		VJH="$(vnstat --json h 24 2>/dev/null)"
+		case "$VJH" in \{*\}) ;; *) VJH=null ;; esac ;;
 	*)
 		VNS=starting
 		# just installed: make sure the collector runs and knows the interfaces
@@ -103,7 +145,7 @@ list)
 		"info": {},
 		"online": {},
 		"led_test": { "color": "str" },
-		"led_set": { "enabled": true, "brightness": 96 },
+		"led_set": { "enabled": true, "brightness": 96, "color_wan": "str", "color_mobile": "str" },
 		"modem_status": {},
 		"modem_list": {},
 		"esim": { "action": "str", "iccid": "str", "code": "str", "confirm": "str", "name": "str" },
@@ -132,6 +174,15 @@ list)
 		"addon_remove": { "id": "str" },
 		"wifi_scan": { "radio": "str" },
 		"data_usage": { "period": "str" },
+		"rates": {},
+		"stations": {},
+		"wol": { "mac": "str" },
+		"speedtest": {},
+		"speedtest_status": {},
+		"sqm_status": {},
+		"sqm_set": { "enabled": true, "interface": "str", "download": 0, "upload": 0, "preset": "str" },
+		"sqm_boost": { "mac": "str", "label": "str", "minutes": 0, "on": true },
+		"ddns_status": {},
 		"fan_set": { "mode": "str", "speed": 50 },
 		"security_info": {},
 		"upnp_status": {},
@@ -146,6 +197,8 @@ list)
 		"agh": { "action": "str", "method": "str", "path": "str", "body": "str", "user": "str", "pass": "str" },
 		"modem_extra": { "action": "str", "bands": "str", "number": "str", "text": "str", "index": 0, "slot": 0 },
 		"iot": { "action": "str", "name": "str", "dataset": "str", "on": true, "enabled": true, "ble": true, "zigbee": true, "firmware": "str" },
+		"asu": { "action": "str", "version": "str" },
+		"plus": { "action": "str", "a": "str", "b": "str", "c": "str", "d": "str", "e": "str" },
 		"sysx": { "action": "str", "name": "str", "tool": "str", "target": "str", "count": 4, "six": true, "text": "str", "names": "str", "trigger": "str", "brightness": 0, "persist": true, "enabled": true, "off": "str", "on": "str" }
 	}
 	EOF
@@ -166,12 +219,18 @@ call)
 		json_add_boolean lpac "$([ -n "$(lpac_bin)" ] && echo 1 || echo 0)"
 		json_add_boolean tailscale "$(have tailscale && echo 1 || echo 0)"
 		json_add_boolean wireguard "$(have wg && echo 1 || echo 0)"
-		json_add_boolean protonvpn "$([ -f /usr/share/rpcd/ucode/protonvpn.uc ] && echo 1 || echo 0)"
-		json_add_boolean protonvpn_login "$([ -f /www/luci-static/resources/view/protonvpn/srp.js ] && echo 1 || echo 0)"
+		json_add_boolean burrow "$([ -f /usr/share/rpcd/ucode/burrow.uc ] && echo 1 || echo 0)"
 		json_add_boolean modemmanager "$([ -x /etc/init.d/modemmanager ] && echo 1 || echo 0)"
 		json_add_boolean doh "$([ -x /etc/init.d/https-dns-proxy ] && echo 1 || echo 0)"
 		json_add_boolean adguard "$( { [ -x /etc/init.d/adguardhome ] || [ -x /etc/init.d/AdGuardHome ] || pidof AdGuardHome >/dev/null; } && echo 1 || echo 0)"
 		case "$(board)" in askey,sbe1v1k|askey,ebe1v1k|askey,cbe1v1k) json_add_boolean iot 1 ;; *) json_add_boolean iot 0 ;; esac
+		# 3.4.4: a USB port: a USB controller is there (usb1, usb2… in sysfs), and the model is not one
+		# known to keep its controller for something inside (no port on the case; the SBE and CBE have
+		# unsoldered USB pads on the board). Soldered one on: touch /etc/home-ui/usb-port
+		case "$(board)" in
+		spectrum,sax1v1k|askey,sbe1v1k|askey,cbe1v1k) json_add_boolean usb "$([ -f /etc/home-ui/usb-port ] && echo 1 || echo 0)" ;;
+		*) json_add_boolean usb "$(ls -d /sys/bus/usb/devices/usb[0-9]* >/dev/null 2>&1 && echo 1 || echo 0)" ;;
+		esac
 		# the full LuCI (its pages and a theme), not just luci-base, which Router Home itself needs
 		json_add_boolean luci "$([ -f /usr/share/luci/menu.d/luci-mod-status.json ] || [ -f /usr/share/luci/menu.d/luci-mod-network.json ] && echo 1 || echo 0)"
 		json_add_string version "$(cat /usr/share/home-ui/version 2>/dev/null)"
@@ -236,7 +295,7 @@ call)
 		json_get_var color color
 		case "$(led_kind)" in
 		addon)
-			addon_call "$(addon_for led)" led test "{\"color\":\"$(echo "$color" | tr -cd 'a-z0-9_-')\"}"; exit 0
+			addon_call "$(addon_for led)" led test "{\"color\":\"$(echo "$color" | tr 'A-F' 'a-f' | tr -cd 'a-z0-9_#-')\"}"; exit 0
 			;;
 		cbe)
 			case "$color" in white|red|green|blue|yellow|cyan|magenta|breath|off) ;; *) color=white ;; esac
@@ -279,7 +338,9 @@ call)
 		case "$kind" in
 		addon)
 			b=null; [ "$brightness" -ge 0 ] 2>/dev/null && b="$brightness"
-			addon_call "$(addon_for led)" led set "{\"enabled\":$([ "$enabled" = 1 ] && echo true || echo false),\"brightness\":$b}"; exit 0
+			json_get_var cw color_wan; json_get_var cm color_mobile
+			cw="$(echo "$cw" | tr 'A-F' 'a-f' | tr -cd 'a-z0-9#')"; cm="$(echo "$cm" | tr 'A-F' 'a-f' | tr -cd 'a-z0-9#')"
+			addon_call "$(addon_for led)" led set "{\"enabled\":$([ "$enabled" = 1 ] && echo true || echo false),\"brightness\":$b,\"color_wan\":\"$cw\",\"color_mobile\":\"$cm\"}"; exit 0
 			;;
 		generic)
 			uci -q set home-ui-light.main=light
@@ -556,10 +617,216 @@ $(brctl showmacs "${br##*/}" 2>/dev/null | awk -v ports="$ports" 'NR>1 && $3=="n
 			per="$(nlbw -c list 2>/dev/null | awk 'BEGIN{printf "["} /^[0-9]{4}-[0-9]{2}-[0-9]{2}/{printf "%s\"%s\"", (n++?",":""), $1} END{printf "]"}')"
 			dev="$(nlbw -c json -g mac ${period:+-t "$period"} 2>/dev/null)"
 			case "$dev" in \{*) ;; *) dev=null ;; esac
-			printf '{"nlbw":true,"uptime":%s,"periods":%s,"devices":%s,"ifaces":[%s],"vnstat":%s,"vnstat_state":"%s"}\n' "$up" "${per:-[]}" "$dev" "${ifs%,}" "$VJ" "$VNS"
+			printf '{"nlbw":true,"uptime":%s,"periods":%s,"devices":%s,"ifaces":[%s],"vnstat":%s,"vnstat_hours":%s,"vnstat_state":"%s"}\n' "$up" "${per:-[]}" "$dev" "${ifs%,}" "$VJ" "$VJH" "$VNS"
 		else
-			printf '{"nlbw":false,"uptime":%s,"ifaces":[%s],"vnstat":%s,"vnstat_state":"%s"}\n' "$up" "${ifs%,}" "$VJ" "$VNS"
+			printf '{"nlbw":false,"uptime":%s,"ifaces":[%s],"vnstat":%s,"vnstat_hours":%s,"vnstat_state":"%s"}\n' "$up" "${ifs%,}" "$VJ" "$VJH" "$VNS"
 		fi
+		;;
+
+	rates)
+		# live per-device rates (the app works them out from these counters):
+		# nlbwmon's current totals per device, without data_usage's vnstat work
+		if have nlbw; then
+			dev="$(nlbw -c json -g mac 2>/dev/null)"
+			case "$dev" in \{*) ;; *) dev=null ;; esac
+			printf '{"nlbw":true,"devices":%s}\n' "$dev"
+		else
+			echo '{"nlbw":false}'
+		fi
+		;;
+
+	stations)
+		# bytes each WiFi device has received and sent, straight from the WiFi
+		# driver: up to date at every call, unlike nlbwmon's 30 s snapshots.
+		# "mac": [rx, tx] as the router sees it (rx = the device's upload)
+		st=""
+		for i in $(iw dev 2>/dev/null | awk '$1=="Interface"{n=$2} $1=="type"&&$2=="AP"{print n}'); do
+			st="$st$(iw dev "$i" station dump 2>/dev/null | awk '$1=="Station"{m=tolower($2);r=""} $1=="rx"&&$2=="bytes:"{r=$3} $1=="tx"&&$2=="bytes:"&&r!=""{printf "\"%s\":[%s,%s],", m, r, $3}')"
+		done
+		printf '{"stations":{%s}}\n' "${st%,}"
+		;;
+
+	wol)
+		# Wake-on-LAN: send the magic packet from the router's LAN side.
+		json_get_var mac mac
+		case "$mac" in
+		[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]) ;;
+		*) echo '{"error":"bad address"}'; exit 0 ;;
+		esac
+		have etherwake || { echo '{"error":"missing"}'; exit 0; }
+		# on every bridge (home, guest, the networks Router Home adds), so it
+		# reaches the device whichever network it was on
+		sent=0
+		for b in $(ip -o link show type bridge 2>/dev/null | awk -F': ' '{sub(/@.*/, "", $2); print $2}'); do
+			etherwake -i "$b" "$mac" >/dev/null 2>&1 && sent=1
+		done
+		[ "$sent" = 1 ] || etherwake "$mac" >/dev/null 2>&1
+		echo '{"ok":true}'
+		;;
+
+	speedtest)
+		job_start speedtest "$JOBS/speedtest"
+		;;
+	speedtest_status)
+		s="$(job_state speedtest)"
+		hist="[]"
+		if [ -s /etc/home-ui/speedtest-history.json ]; then
+			# newest first; BusyBox often has neither tac nor paste
+			hist="[$(sed -n '/^{.*}$/p' /etc/home-ui/speedtest-history.json 2>/dev/null | sed '1!G;h;$!d' | tr '\n' ',' | sed 's/,$//')]"
+		fi
+		# merge the history into the job's own JSON object
+		printf '%s\n' "$(echo "$s" | tr -d '\n' | sed "s/}$/,\"history\":$hist}/")"
+		;;
+
+	# ---------- internet speed (SQM) and per-device Boost ----------
+	# A Boost marks one device's traffic DSCP CS5 (a firewall mangle rule:
+	# target DSCP + set_dscp). It cannot block anything, so it needs no
+	# rollback net: the worst a bad rule does is nothing at all.
+	sqm_status)
+		json_init
+		json_add_boolean installed "$([ -x /etc/init.d/sqm ] && echo 1 || echo 0)"
+		# the first queue section's name (sqm-scripts ships one called "eth1");
+		# `uci get sqm.@queue[0]` would only print its type
+		sec="$(uci -q show sqm 2>/dev/null | sed -n "s/^sqm\.\([^.=]*\)=queue$/\1/p" | head -n 1)"
+		iface="$(uci -q get sqm.$sec.interface 2>/dev/null)"
+		json_add_boolean enabled "$([ "$(uci -q get sqm.$sec.enabled 2>/dev/null)" = 1 ] && echo 1 || echo 0)"
+		json_add_string interface "$iface"
+		json_add_int download "$(uci -q get sqm.$sec.download 2>/dev/null || echo 0)"
+		json_add_int upload "$(uci -q get sqm.$sec.upload 2>/dev/null || echo 0)"
+		json_add_string script "$(uci -q get sqm.$sec.script 2>/dev/null)"
+		json_add_string qdisc "$(uci -q get sqm.$sec.qdisc 2>/dev/null)"
+		# the queue is really shaping when the interface carries a cake/fq_codel qdisc
+		run=0
+		[ -n "$iface" ] && have tc && tc qdisc show dev "$iface" 2>/dev/null | grep -qE 'cake|fq_codel' && run=1
+		json_add_boolean running "$run"
+		json_add_array boosts
+		for s in $(uci -q show home-ui 2>/dev/null | sed -n "s/^home-ui\.\([^.]*\)=boost$/\1/p"); do
+			json_add_object
+			json_add_string mac "$(uci -q get home-ui.$s.mac 2>/dev/null)"
+			json_add_string label "$(uci -q get home-ui.$s.label 2>/dev/null)"
+			json_add_int until "$(uci -q get home-ui.$s.until 2>/dev/null || echo 0)"
+			json_close_object
+		done
+		json_close_array
+		json_dump
+		;;
+
+	sqm_set)
+		json_get_var en enabled
+		json_get_var iface interface
+		json_get_var dl download
+		json_get_var ul upload
+		json_get_var pr preset
+		[ -x /etc/init.d/sqm ] || { echo '{"error":"sqm-scripts is not installed"}'; exit 0; }
+		case "$pr" in gaming|streaming|work|surfing|'') ;; *) echo '{"error":"unknown preset"}'; exit 0 ;; esac
+		case "$dl" in ''|*[!0-9]*) dl=0 ;; esac
+		case "$ul" in ''|*[!0-9]*) ul=0 ;; esac
+		# the first queue section's name (sqm-scripts ships one called "eth1");
+		# `uci get sqm.@queue[0]` would only print its type
+		sec="$(uci -q show sqm 2>/dev/null | sed -n "s/^sqm\.\([^.=]*\)=queue$/\1/p" | head -n 1)"
+		if [ -z "$sec" ]; then sec="$(uci add sqm queue 2>/dev/null)"; fi
+		[ -n "$sec" ] || { echo '{"error":"could not create the SQM settings"}'; exit 0; }
+		[ -n "$iface" ] || iface="$(uci -q get sqm.$sec.interface 2>/dev/null)"
+		[ -n "$iface" ] || iface=wan
+		uci -q set sqm.$sec.interface="$iface"
+		uci -q set sqm.$sec.enabled="$([ "$en" = 1 ] || [ "$en" = true ] && echo 1 || echo 0)"
+		[ "$dl" -gt 0 ] 2>/dev/null && uci -q set sqm.$sec.download="$dl"
+		[ "$ul" -gt 0 ] 2>/dev/null && uci -q set sqm.$sec.upload="$ul"
+		# one-tap use cases (sqm-scripts scripts; speeds are kbit/s)
+		case "$pr" in
+		gaming|work)
+			uci -q set sqm.$sec.qdisc=cake; uci -q set sqm.$sec.script=layer_cake.qos
+			uci -q set sqm.$sec.linklayer=ethernet; uci -q set sqm.$sec.overhead=44
+			uci -q set sqm.$sec.squash_dscp=0; uci -q set sqm.$sec.squash_ingress=0 ;;
+		streaming)
+			uci -q set sqm.$sec.qdisc=cake; uci -q set sqm.$sec.script=piece_of_cake.qos
+			uci -q set sqm.$sec.linklayer=ethernet; uci -q set sqm.$sec.overhead=44
+			uci -q set sqm.$sec.squash_dscp=1; uci -q set sqm.$sec.squash_ingress=1 ;;
+		surfing)
+			uci -q set sqm.$sec.qdisc=fq_codel; uci -q set sqm.$sec.script=simple.qos
+			uci -q set sqm.$sec.linklayer=ethernet; uci -q set sqm.$sec.overhead=44
+			uci -q set sqm.$sec.squash_dscp=1; uci -q set sqm.$sec.squash_ingress=1 ;;
+		esac
+		uci -q commit sqm
+		/etc/init.d/sqm restart >/dev/null 2>&1
+		echo '{"ok":true}'
+		;;
+
+	sqm_boost)
+		json_get_var mac mac
+		json_get_var label label
+		json_get_var min minutes
+		json_get_var on on
+		case "$mac" in
+		[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]) ;;
+		*) echo '{"error":"bad address"}'; exit 0 ;;
+		esac
+		mac="$(echo "$mac" | tr 'A-F' 'a-f')"
+		case "$min" in ''|*[!0-9]*) min=0 ;; esac
+		# drop any boost this device already has (rule + stored section)
+		for r in $(uci -q show firewall 2>/dev/null | sed -n "s/^firewall\.\([^.]*\)\.name='Boost: .*'$/\1/p"); do
+			[ "$(uci -q get firewall.$r.src_mac 2>/dev/null)" = "$mac" ] && uci -q delete firewall.$r
+		done
+		for s in $(uci -q show home-ui 2>/dev/null | sed -n "s/^home-ui\.\([^.]*\)=boost$/\1/p"); do
+			[ "$(uci -q get home-ui.$s.mac 2>/dev/null)" = "$mac" ] && uci -q delete home-ui.$s
+		done
+		until=0
+		if [ "$on" = 1 ] || [ "$on" = true ]; then
+			[ "$min" -gt 0 ] 2>/dev/null && until=$(( $(date +%s) + min * 60 ))
+			[ -n "$label" ] || label="$mac"
+			sec="$(uci add firewall rule 2>/dev/null)"
+			uci -q set firewall.$sec.name="Boost: $label"
+			uci -q set firewall.$sec.src=lan
+			uci -q set firewall.$sec.dest=wan
+			uci -q set firewall.$sec.src_mac="$mac"
+			uci -q set firewall.$sec.proto=all
+			uci -q set firewall.$sec.target=DSCP
+			uci -q set firewall.$sec.set_dscp=CS5
+			uci -q set firewall.$sec.family=any
+			bs="$(uci add home-ui boost 2>/dev/null)"
+			uci -q set home-ui.$bs.mac="$mac"
+			uci -q set home-ui.$bs.label="$label"
+			uci -q set home-ui.$bs.until="$until"
+			# a timed boost needs the 5-minute expiry check
+			if [ "$until" -gt 0 ] 2>/dev/null; then
+				CRON=/etc/crontabs/root
+				mkdir -p "${CRON%/*}"; touch "$CRON"
+				grep -q 'sqm-boost expire' "$CRON" || echo "*/5 * * * * /usr/libexec/home-ui/sqm-boost expire # Router Home: boost expiry" >> "$CRON"
+				/etc/init.d/cron enable >/dev/null 2>&1; /etc/init.d/cron restart >/dev/null 2>&1
+			fi
+		fi
+		uci -q commit firewall
+		uci -q commit home-ui
+		/etc/init.d/firewall reload >/dev/null 2>&1
+		json_init; json_add_boolean ok 1; json_add_int until "$until"; json_dump
+		;;
+
+	ddns_status)
+		json_init
+		json_add_boolean installed "$([ -x /etc/init.d/ddns ] && echo 1 || echo 0)"
+		wan_ip="$(ubus call network.interface.wan status 2>/dev/null | jsonfilter -e '@["ipv4-address"][0].address' 2>/dev/null)"
+		json_add_string wan_ip "$wan_ip"
+		json_add_array services
+		for s in $(uci -q show ddns 2>/dev/null | sed -n "s/^ddns\.\([^.]*\)=service$/\1/p"); do
+			json_add_object
+			json_add_string name "$s"
+			json_add_string service "$(uci -q get ddns.$s.service_name 2>/dev/null)"
+			json_add_string domain "$(uci -q get ddns.$s.domain 2>/dev/null)"
+			json_add_boolean enabled "$([ "$(uci -q get ddns.$s.enabled 2>/dev/null)" = 1 ] && echo 1 || echo 0)"
+			# ddns-scripts writes one status file per section; the keys vary
+			# by version, so read what is there and fall back to the log
+			st=""
+			for f in /var/run/ddns/$s.json /tmp/run/ddns/$s.json; do [ -f "$f" ] && st="$f" && break; done
+			if [ -n "$st" ]; then
+				json_add_string last_update "$(jsonfilter -i "$st" -e '@.last_update' 2>/dev/null)"
+				json_add_string update_status "$(jsonfilter -i "$st" -e '@.update_status' 2>/dev/null)"
+				json_add_string ip "$(jsonfilter -i "$st" -e '@.ip' 2>/dev/null)"
+			fi
+			json_add_string log "$(logread 2>/dev/null | grep -i "ddns.*$s" | tail -n 3 | tr '\n' '|')"
+			json_close_object
+		done
+		json_close_array
+		json_dump
 		;;
 
 	restore_retry)
@@ -752,7 +1019,8 @@ $(brctl showmacs "${br##*/}" 2>/dev/null | awk -v ports="$ports" 'NR>1 && $3=="n
 		json_get_var name name
 		case "$name" in
 			upnp) set -- miniupnpd-nftables luci-app-upnp ;;
-			gpiod-tools|nlbwmon|luci-app-nlbwmon|vnstat2|luci-app-upnp|miniupnpd-nftables|curl|adguardhome) set -- "$name" ;;
+			gpiod-tools|nlbwmon|luci-app-nlbwmon|vnstat2|luci-app-upnp|miniupnpd-nftables|curl|adguardhome|sqm-scripts|ddns-scripts|mwan3|banip|conntrack) set -- "$name" ;;
+			usb) set -- kmod-usb-storage kmod-usb-storage-uas block-mount kmod-fs-ext4 kmod-fs-exfat kmod-fs-ntfs3 ksmbd-server ksmbd-utils ;;
 			*) echo '{"error":"not allowed"}'; exit 0 ;;
 		esac
 		job_start pkg "$JOBS/pkg-install" "$@"
@@ -909,6 +1177,36 @@ $(brctl showmacs "${br##*/}" 2>/dev/null | awk -v ports="$ports" 'NR>1 && $3=="n
 		esac
 		;;
 
+	asu)
+		json_get_var action action
+		case "$action" in
+		check) "$JOBS/asu" check ;;
+		build)
+			json_get_var v version
+			case "$v" in ''|*[!0-9A-Za-z.-]*) echo '{"error":"invalid version"}'; exit 0 ;; esac
+			job_start asu "$JOBS/asu" build "$v" ;;
+		status) job_state asu ;;
+		*) echo '{"error":"unknown action"}' ;;
+		esac
+		;;
+	plus)
+		json_get_var action action
+		json_get_var a a; json_get_var b b; json_get_var c c; json_get_var d d; json_get_var e e
+		case "$action" in
+		apply|alert-test|screentime|conns|bwhist|speed-prep|speed-clean|aps|mwan-status|mwan-off|geo-status|geo-off|usb-status|mesh-status|mesh-leave)
+			"$JOBS/plus" "$action" ;;
+		mwan-apply) "$JOBS/plus" mwan-apply "$a" "$b" "$c" "$d" "$e" ;;
+		geo-apply) "$JOBS/plus" geo-apply "$a" "$b" ;;
+		usb-share) "$JOBS/plus" usb-share "$a" "$b" "$c" "$d" ;;
+		usb-user) "$JOBS/plus" usb-user "$a" "$b" ;;
+		mesh-create) "$JOBS/plus" mesh-create "$a" "$b" "$c" ;;
+		mesh-join) "$JOBS/plus" mesh-join "$a" "$b" "$c" "$d" ;;
+		# swapping the WiFi daemon takes a while: in the background, like other installs
+		mesh-wpad) job_start pluswpad sh -c "$JOBS/plus mesh-wpad > $RUN/pluswpad.json" ;;
+		job) case "$a" in pluswpad) job_state "$a" ;; *) echo '{"error":"unknown job"}' ;; esac ;;
+		*) echo '{"error":"unknown action"}' ;;
+		esac
+		;;
 	sysx)
 		json_get_var action action
 		X="$JOBS/sysx"
@@ -948,7 +1246,7 @@ $(brctl showmacs "${br##*/}" 2>/dev/null | awk -v ports="$ports" 'NR>1 && $3=="n
 	restart_service)
 		json_get_var name name
 		case "$name" in
-			modemmanager|network|firewall|dnsmasq|tailscale|https-dns-proxy|cbe-led|sbe-led|status-led|miniupnpd|dropbear|uhttpd|adguardhome) ;;
+			modemmanager|network|firewall|dnsmasq|tailscale|https-dns-proxy|cbe-led|sbe-led|status-led|miniupnpd|dropbear|uhttpd|adguardhome|sqm|ddns) ;;
 			*) echo '{"error":"not allowed"}'; exit 0 ;;
 		esac
 		[ -x "/etc/init.d/$name" ] || { echo '{"error":"not installed"}'; exit 0; }

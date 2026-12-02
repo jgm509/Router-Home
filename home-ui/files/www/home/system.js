@@ -38,7 +38,8 @@ App.register('system', {
 			info.led ? [sectionTitle('Front light'), group(row({ icon: 'light', label: 'Status light', sub: 'Shows whether the internet works', onClick: openLed }))] : null,
 			sectionTitle('Software'),
 			group(
-				row({ icon: 'upload', label: 'Update firmware', sub: rel.description || 'OpenWrt', onClick: () => openUpgrade() }),
+				row({ icon: 'refresh', label: 'Check for a new OpenWrt version', sub: `${rel.description || 'OpenWrt'} · built for this router with your apps`, onClick: () => openAsu() }),
+				row({ icon: 'upload', label: 'Update firmware from a file', sub: 'A sysupgrade file you downloaded', onClick: () => openUpgrade() }),
 				updRow,
 				row({ icon: 'plus', label: 'Add-ons', sub: 'Support for this router\'s light, fan or modem', onClick: openAddons }),
 				row({ icon: 'download', label: 'Back up', sub: 'Settings, apps and sign-ins in one file', onClick: openBackup }),
@@ -116,21 +117,80 @@ function openLed() {
 		const hasBr = li.brightness != null;
 		const br = h('input', { type: 'range', min: 8, max: 255, step: 1, value: li.brightness || 96, 'aria-label': 'Brightness' });
 		const colors = li.colors || [];
+		/* css for a colour name (from the add-on's own list), #rrggbb, or off */
+		const NAMES = { blue: 'Blue', white: 'White', green: 'Green', cyan: 'Cyan', magenta: 'Magenta', yellow: 'Yellow', red: 'Red', off: 'Off' };
+		const cssOf = c => /^#[0-9a-f]{6}$/i.test(c) ? c : c === 'off' ? 'transparent'
+			: ((colors.find(x => x.id === c) || {}).css || ({ blue: '#3b7cff', white: '#f2f5f8', green: '#2fbf71', cyan: '#2ad4e0', magenta: '#d24dff', yellow: '#f0b429', red: '#ff4d55' })[c] || '#888');
+		const nameOf = c => NAMES[c] || (/^#/.test(c) ? 'Custom' : c);
+		const states = li.states || [];
+		const chosen = Object.fromEntries(states.map(st => [st.id, st.color]));
+		const preview = c => rpc('home-ui', 'led_test', { color: c }).catch(e => toast(e.message, { bad: true }));
+		const legendDot = {};
+
+		/* one picker per "online" state: the add-on's colours, plus any colour where the light can mix */
+		function picker(st) {
+			let hueRow = null;
+			const cur = h('span', { class: 'pick-name' }, nameOf(chosen[st.id]));
+			const sw = h('div', { class: 'swatches' });
+			const mark = () => sw.querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', (b.dataset.c === '#' ? /^#/.test(chosen[st.id]) : b.dataset.c === chosen[st.id]) ? 'true' : 'false'));
+			const pick = c => { chosen[st.id] = c; cur.textContent = nameOf(c); mark(); preview(c); if (legendDot[st.id]) legendDot[st.id].style.background = cssOf(c); if (hueRow && !/^#/.test(c)) hueRow.hidden = true; };
+			for (const c of li.palette || []) {
+				const b = h('button', { type: 'button', title: nameOf(c), 'aria-label': `${st.label}: ${nameOf(c)}`, 'data-c': c,
+					class: c === 'off' ? 'swatch-off' : null, style: { background: cssOf(c) }, onclick: () => pick(c) });
+				sw.append(b);
+			}
+			/* any colour: a hue slider inside the page (the browser's own colour
+			   picker is a separate window that stays open over other tabs) */
+			if (li.custom) {
+				const hexOf = hue => { const f = n => { const k = (n + hue / 60) % 6; return Math.round(255 * (1 - Math.max(0, Math.min(k, 4 - k, 1)))); };
+					return '#' + [f(5), f(3), f(1)].map(v => v.toString(16).padStart(2, '0')).join(''); };
+				const hueOf = c => { if (!/^#[0-9a-f]{6}$/i.test(c)) return 30; const [r, g, b] = [1, 3, 5].map(i => parseInt(c.slice(i, i + 2), 16) / 255);
+					const mx = Math.max(r, g, b), d = mx - Math.min(r, g, b); if (!d) return 30;
+					const hh = mx === r ? ((g - b) / d) % 6 : mx === g ? (b - r) / d + 2 : (r - g) / d + 4; return Math.round((hh * 60 + 360) % 360); };
+				const slider = h('input', { type: 'range', min: 0, max: 359, step: 1, value: hueOf(chosen[st.id]), id: `led-${st.id}-hue`,
+					class: 'hue-slider', 'aria-label': `${st.label}: any colour` });
+				let tmr = null;
+				slider.addEventListener('input', () => { const c = hexOf(+slider.value); chosen[st.id] = c; cur.textContent = nameOf(c); mark();
+					if (legendDot[st.id]) legendDot[st.id].style.background = c;
+					clearTimeout(tmr); tmr = setTimeout(() => preview(c), 250); });
+				hueRow = h('div', { class: 'hue-row', hidden: !/^#/.test(chosen[st.id]) }, slider);
+				sw.append(h('button', { type: 'button', class: 'swatch-custom', title: 'Any colour', 'aria-label': `${st.label}: any colour`, 'data-c': '#',
+					onclick: () => { hueRow.hidden = false; slider.dispatchEvent(new Event('input')); } }));
+			}
+			mark();
+			return h('div', { class: 'pick' }, h('div', { class: 'pick-head' }, h('span', states.length === 1 ? 'Color' : st.label), cur), sw, hueRow);
+		}
+
 		sheet('Front light', close => {
 			const save = btn('Save', () => busy(save, async () => {
-				await rpc('home-ui', 'led_set', { enabled: en.checked, brightness: hasBr ? +br.value : -1 });
+				const r = await rpc('home-ui', 'led_set', { enabled: en.checked, brightness: hasBr ? +br.value : -1,
+					color_wan: chosen.wan || '', color_mobile: chosen.mobile || '' });
+				if (r && r.error) throw new Error(r.error);
 				toast('Saved'); close();
 			}));
+			/* what the colours mean, with the owner's choices for "online" */
+			const legend = states.length
+				? [...states.map(st => ({ id: st.id, label: states.length === 1 ? 'Online' : st.id === 'wan' ? 'Online (WAN)' : 'Online (mobile)', css: cssOf(chosen[st.id]) })),
+					...colors.filter(c => c.id === 'yellow' || c.id === 'red')]
+				: colors;
 			return h('div',
+				li.note ? note(li.note, 'warn') : null,
 				group(row({ icon: 'light', label: 'Show internet status on the light',
 					sub: li.kind === 'generic' ? 'Off: the light works the normal OpenWrt way' : 'Turn off for a dark bedroom', right: en }),
 					hasBr ? h('div', { class: 'field' }, h('span', 'Brightness'), br) : null),
+				states.length ? [
+					sectionTitle('Color when the internet works'),
+					h('div', { class: 'group' }, states.map(picker)),
+					hint(`Tap a color to see it on the router. Problems keep their own colors so they stay easy to spot: ${colors.filter(c => c.id === 'yellow' || c.id === 'red').map(c => `${c.id} = ${c.label.toLowerCase()}`).join(', ')}.`)
+				] : null,
 				sectionTitle('What the colors mean'),
-				h('div', { class: 'group' }, h('div', { class: 'legend' }, colors.map(c => h('div', h('i', { style: { background: c.css } }), c.label)))),
-				sectionTitle('Try a color'),
-				h('div', { class: 'group' }, h('div', { class: 'swatches' }, colors.map(c =>
-					h('button', { type: 'button', title: c.label, 'aria-label': `Show ${c.label}`, style: { background: c.css }, onclick: () => rpc('home-ui', 'led_test', { color: c.id }).then(() => toast('Showing for 4 seconds')).catch(e => toast(e.message, { bad: true })) })))),
-				hint('The light goes back to showing the real status after a few seconds.'),
+				h('div', { class: 'group' }, h('div', { class: 'legend' }, legend.map(c => { const dot = h('i', { style: { background: c.css } }); if (c.id) legendDot[c.id] = dot; return h('div', dot, c.label); }))),
+				states.length ? null : [
+					sectionTitle('Try a color'),
+					h('div', { class: 'group' }, h('div', { class: 'swatches' }, colors.map(c =>
+						h('button', { type: 'button', title: c.label, 'aria-label': `Show ${c.label}`, style: { background: c.css }, onclick: () => preview(c.id).then(() => toast('Showing for 4 seconds')) })))),
+					hint('The light goes back to showing the real status after a few seconds.')
+				],
 				li.kind === 'generic' ? hint(`Found automatically: ${li.leds}. If these are the wrong lights, an add-on for this router can drive them instead (System → Add-ons).`) : null,
 				h('div', { class: 'actions' }, btn('Cancel', close, 'secondary'), save));
 		});
@@ -242,6 +302,66 @@ function blockingSheet(title, text) {
 	return msg;
 }
 
+/* 3.4: firmware built for this router by OpenWrt's Attended Sysupgrade server
+ * (sysupgrade.openwrt.org, the service luci-app-attendedsysupgrade and owut use),
+ * with the apps installed now; then installed like a file (keep settings and apps). */
+function openAsu() {
+	const { h, row, group, toggle, btn, busy, rpc, sheet, hint, note, fmt, confirm, sleep } = App;
+	sheet('Check for a new OpenWrt version', close => {
+		const body = h('div', h('div', { class: 'skeleton' }));
+		const keepApps = toggle(true, null, 'Keep apps');
+		const bar = h('div', { class: 'hint' });
+		async function build(v) {
+			if (!await confirm(`Get OpenWrt ${v}?`, 'The update server builds the firmware for this router with your apps (a few minutes), then the router downloads it. Nothing is installed until you confirm once more.', 'Get it')) return;
+			const r = await rpc('home-ui', 'asu', { action: 'build', version: v }, { raw: true });
+			if (r.error && r.error !== 'busy') throw new Error(r.error);
+			let st;
+			for (;;) {
+				await sleep(3000);
+				st = await rpc('home-ui', 'asu', { action: 'status' }, { raw: true });
+				if (st.state === 'running') { bar.textContent = st.step || 'Working…'; continue; }
+				break;
+			}
+			if (st.state !== 'done') throw new Error(st.error || 'The firmware could not be built');
+			bar.textContent = `${st.file} · ${fmt.bytes(st.size)} · checksum OK`;
+			const v2 = await rpc('system', 'validate_firmware_image', { path: '/tmp/firmware.bin' }, { allowFail: true }).catch(() => null);
+			if (v2 && v2.valid === false) throw new Error('The router says this firmware is not valid for it. Nothing was installed.');
+			const apps = st.with_apps ? 'Your apps are already in it.' : 'Some of your apps are not on OpenWrt\'s server, so the firmware comes without them; “Keep apps” puts them back after the update.';
+			if (!await confirm(`Install OpenWrt ${st.version}?`, `${apps} Your settings are kept. The router restarts; this takes about 3 minutes. Do not unplug it.`, 'Install')) return;
+			if (keepApps.checked) {
+				try { await runFullBackup('snapshot', m => { bar.textContent = m; }); }
+				catch (e) { if (!await confirm('Apps could not be saved', `${e.message}. Install anyway? Settings are kept; apps not in the firmware would have to be reinstalled by hand.`, 'Install anyway', true)) return; }
+			}
+			rpc('file', 'exec', { command: '/sbin/sysupgrade', params: ['/tmp/firmware.bin'] }, { allowFail: true }).catch(() => {});
+			close();
+			waitForReboot(blockingSheet('Installing update', 'Do not unplug the router. This page reloads when it\'s back.'), 480);
+		}
+		rpc('home-ui', 'asu', { action: 'check' }, { raw: true }).then(c => {
+			if (!c || c.error) { body.replaceChildren(note((c && c.error) || 'The update server could not be reached. Check that the router is online.', 'warn')); return; }
+			const kids = [group(
+				row({ icon: 'system', label: 'Installed', value: c.current }),
+				row({ icon: 'box', label: 'Router model', value: c.profile }))];
+			const choices = [];
+			if (c.snapshot) choices.push([c.current, 'Rebuild the latest development snapshot']);
+			if (c.newer) choices.push([c.newer, `Update in the same series (${c.newer})`]);
+			if (c.newer_branch) choices.push([c.newer_branch, c.snapshot ? `Move to the stable release ${c.newer_branch}` : `Move to the new release ${c.newer_branch}`]);
+			/* 3.4.1: a firmware built on your own computer ("r38259+1-…": extra commits) is replaced by the official one */
+			if (/\+\d+/.test(c.revision || '')) kids.push(note(`This firmware was built on your own computer (${c.revision}). The update server builds the official OpenWrt instead: changes you made in your build tree are not in it. To keep them, build the new version yourself and use Update firmware from a file.`, 'warn'));
+			if (c.snapshot && c.newer_branch) kids.push(hint(`A stable release is older than the snapshot you run. Going back can need settings to be reset: turn off Keep settings if the router misbehaves afterwards.`));
+			if (!choices.length) kids.push(note(`OpenWrt ${c.current} is the newest version for this router.`, 'ok'));
+			for (const [v, label] of choices) {
+				const b = btn(label, () => busy(b, () => build(v)));
+				kids.push(h('div', { class: 'btn-row' }, b));
+			}
+			if (c.newer_branch) kids.push(hint('A new release series (for example 24.10 → 25.12) can change how some settings work. Updating within your series is the safe choice; read the release notes before moving to a new one.'));
+			kids.push(group(h('div', { class: 'row' }, h('span', { class: 'main' }, h('div', { class: 'label' }, 'Keep apps'), h('div', { class: 'sub' }, 'Put back apps that are not in the new firmware (needs internet)')), keepApps)),
+				bar, hint(`${c.packages} app(s) you installed are sent to the server so they are built in. Server: ${c.server}`));
+			body.replaceChildren(...kids);
+		});
+		return body;
+	});
+}
+
 function openUpgrade() {
 	const { h, row, group, field, toggle, btn, busy, rpc, sheet, hint, note, fmt, confirm } = App;
 	sheet('Update firmware', close => {
@@ -340,7 +460,7 @@ function openBackup() {
 				group(
 					row({ icon: 'download', label: 'Apps from OpenWrt', sub: feed.length ? feed.join(', ') : 'None added', value: String(feed.length) }),
 					row({ icon: 'box', label: 'Apps saved in the backup', sub: own.length ? own.join(', ') + ' (not in the OpenWrt feeds)' : 'None', value: String(own.length) }),
-					row({ icon: 'edit', label: 'Your files and sign-ins', sub: 'Router Home, Proton and Tailscale sign-ins, scripts you added', value: String(st.extra_files || 0) })),
+					row({ icon: 'edit', label: 'Your files and sign-ins', sub: 'Router Home, VPN and Tailscale sign-ins, scripts you added', value: String(st.extra_files || 0) })),
 				skipped ? note('Left out: ' + skipped, 'warn') : null,
 				hint('Restoring this file puts your settings back, then the router reinstalls the OpenWrt apps (latest versions) once it is online and restarts one more time. Saved apps are only put back when they are newer than what the new firmware already has.'),
 				h('div', { class: 'actions' }, btn('Done', close)));
@@ -348,9 +468,9 @@ function openBackup() {
 		const only = btn('Settings only', () => busy(only, backupSettingsOnly), 'secondary');
 		body.replaceChildren(
 			group(
-				row({ icon: 'box', label: 'Everything (recommended)', sub: 'Settings, the apps you installed, Router Home, sign-ins (Proton, Tailscale) and files you added. Needs internet to check which apps OpenWrt still has.' }),
+				row({ icon: 'box', label: 'Everything (recommended)', sub: 'Settings, the apps you installed, Router Home, sign-ins (VPN services, Tailscale) and files you added. Needs internet to check which apps OpenWrt still has.' }),
 				row({ icon: 'download', label: 'Settings only', sub: 'The standard OpenWrt backup. Apps you installed have to be reinstalled by hand.' })),
-			note('Keep the file private, like a password: it holds your WiFi passwords and VPN keys, and a full backup also holds your Proton and Tailscale sign-ins. Anyone with it can use them.', 'warn'),
+			note('Keep the file private, like a password: it holds your WiFi passwords and VPN keys, and a full backup also holds your VPN service and Tailscale sign-ins. Anyone with it can use them.', 'warn'),
 			status,
 			h('div', { class: 'actions' }, only, full));
 		return body;
@@ -586,8 +706,8 @@ function openSelfUpdate() {
 		const status = h('div', { class: 'hint' });
 		const go = btn('Upload and install', () => busy(go, async () => {
 			const f = file.files[0];
-			if (!f) throw new Error('Pick the home-ui.tar.gz file first');
-			if (!/\.(tar\.gz|tgz|tar)$/i.test(f.name)) throw new Error('Use the home-ui.tar.gz file (a .tar.gz, .tgz or .tar archive)');
+			if (!f) throw new Error('Pick the Router Home file first (home-ui.tar.gz or home-ui-x.y.z.tar.gz)');
+			if (!/\.(tar\.gz|tgz|tar)$/i.test(f.name)) throw new Error('Use the Router Home file: home-ui.tar.gz or home-ui-x.y.z.tar.gz (a .tar.gz, .tgz or .tar archive)');
 			if (f.size > 8 * 1024 * 1024) throw new Error('That file is too big for a Router Home update');
 			await upload(f, '/tmp/home-ui-update.tar.gz', p => { status.textContent = `Uploading… ${Math.round(p * 100)}%`; });
 			status.textContent = 'Checking and installing…';
@@ -693,7 +813,7 @@ function openSoftReset() {
 		return h('div',
 			note(h('div', h('strong', 'Use this when the internet stopped working and you don\'t know why.'), h('div', 'It is like a factory reset for the network only, without losing WiFi access.'))),
 			h('h2', { class: 'section-title' }, h('span', 'What goes back to defaults', explain('Reset settings',
-				'Reset: the home network (address 192.168.1.1), DHCP and name lookups (DNS), the firewall (zones, port forwards, rules), separate networks (guest, smart home), VPN interfaces, SSH and web server settings. Apps that take over name lookups or traffic (AdGuard Home, encrypted DNS, Proton VPN, UPnP) are switched off.',
+				'Reset: the home network (address 192.168.1.1), DHCP and name lookups (DNS), the firewall (zones, port forwards, rules), separate networks (guest, smart home), VPN interfaces, SSH and web server settings. Apps that take over name lookups or traffic (AdGuard Home, encrypted DNS, VPN services, UPnP) are switched off.',
 				'Kept: your WiFi names and passwords, the admin password, the router name and time zone, installed apps (and their own settings), Router Home, and device names on the Devices page (fixed addresses only when they fit the 192.168.1.x range).',
 				'Before resetting, the current settings are saved. Internet → Connection check → Undo puts them back.',
 				{ rec: 'Try Internet → Connection check first: it often finds the exact problem. Use this when that doesn\'t help.' }))),

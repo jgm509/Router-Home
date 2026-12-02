@@ -67,6 +67,9 @@ App.register('network', {
 		if (sub === 'adguard') return Agh.render(page, args);
 		if (sub === 'firewall') return Firewall.render(page);
 		if (sub === 'security') return Firewall.renderSecurity(page);
+		if (sub === 'people') return People.render(page);
+		if (sub === 'qos') return Qos.render(page);
+		if (sub === 'ddns') return Ddns.render(page);
 		return renderOverview(page);
 	}
 });
@@ -85,9 +88,12 @@ async function renderOverview(page) {
 		info.modem ? row({ icon: 'sim', label: 'Mobile & eSIM', sub: 'Signal, carrier, APN and eSIM profiles', href: '#/network/mobile' }) : null,
 		row({ icon: 'refresh', label: 'Connection check', sub: 'Find out why the internet doesn\'t work; go back to working settings', href: '#/network/check' }),
 		row({ icon: 'download', label: 'Data usage', sub: 'Per connection and per device', href: '#/network/usage' }),
+		row({ icon: 'user', label: 'People', sub: 'Pause a whole person\'s devices at once', href: '#/network/people' }),
+		row({ icon: 'gauge', label: 'Internet speed', sub: 'Shaping, gaming priority, boost a device', href: '#/network/qos' }),
+		row({ icon: 'globe', label: 'Dynamic DNS', sub: 'A name that follows your address', href: '#/network/ddns' }),
 		info.adguard ? row({ icon: 'shield', label: 'AdGuard Home', sub: 'Block ads, sites and services; log, lists, per-device rules', href: '#/network/adguard' }) : null,
 		row({ icon: 'dns', label: 'DNS', sub: 'Choose who answers website name lookups', href: '#/network/dns' }),
-		row({ icon: 'vpn', label: 'VPN', sub: App.info.protonvpn ? 'Proton VPN, WireGuard and Tailscale' : 'WireGuard and Tailscale', href: '#/network/vpn' }),
+		row({ icon: 'vpn', label: 'VPN', sub: App.info.burrow ? 'Proton VPN, NordVPN, Mullvad, WireGuard and Tailscale' : 'WireGuard and Tailscale', href: '#/network/vpn' }),
 		row({ icon: 'wifi', label: 'Networks', sub: 'Guest and smart-home networks with their own WiFi', href: '#/network/lans' }),
 		row({ icon: 'shield', label: 'Firewall', sub: 'Port forwarding, rules, zones and UPnP', href: '#/network/firewall' }),
 		row({ icon: 'lock', label: 'Security check', sub: 'Find risky settings and fix them', href: '#/network/security' })
@@ -396,7 +402,7 @@ async function openWifiUplink(reload, existing) {
 /* ======================= data usage ======================= */
 
 async function renderUsage(page) {
-	const { h, row, group, sectionTitle, hint, note, call, fmt, uci, select, every } = App;
+	const { h, row, group, sectionTitle, hint, note, call, rpc, fmt, uci, select, every, info } = App;
 	const body = h('div', h('div', { class: 'skeleton' }), h('div', { class: 'skeleton' }));
 	page.append(backLink(), h('h1', { class: 'page-title' }, 'Data usage'), body);
 	let period = '';
@@ -416,7 +422,10 @@ async function renderUsage(page) {
 		for (const vi of (u.vnstat && u.vnstat.interfaces) || []) {
 			const months = (vi.traffic && (vi.traffic.month || vi.traffic.months)) || [];
 			const last = months[months.length - 1];
-			if (last) vn[vi.name || vi.id] = { rx: last.rx * (u.vnstat.jsonversion === '1' ? 1024 : 1), tx: last.tx * (u.vnstat.jsonversion === '1' ? 1024 : 1) };
+			/* vnStat started counting this connection during this month: say since when */
+			const c = vi.created && vi.created.date, ld = last && last.date, since = c && ld && c.year === ld.year && c.month === ld.month
+				? 'Since ' + new Date(c.year, c.month - 1, c.day).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) : 'This month';
+			if (last) vn[vi.name || vi.id] = { since, rx: last.rx * (u.vnstat.jsonversion === '1' ? 1024 : 1), tx: last.tx * (u.vnstat.jsonversion === '1' ? 1024 : 1) };
 		}
 		const shown = ifaces.filter(i => i.interface !== 'loopback' && !(i.interface || '').endsWith('_6') && !(i.interface || '').endsWith('_4') && (i.l3_device || i.device));
 		const seenDev = {};
@@ -431,11 +440,87 @@ async function renderUsage(page) {
 			const month = vn[dev];
 			rows.push(row({ icon: lan ? 'home' : i.proto === 'wireguard' ? 'vpn' : Data.isModemProto(i.proto) ? 'antenna' : /^wwan/.test(i.interface) ? 'wifi' : 'globe',
 				label: Net.friendly(i, netcfg[i.interface]),
-				sub: month ? `This month ${both(lan ? month.tx : month.rx, lan ? month.rx : month.tx)}` : both(down, up),
+				sub: month ? `${month.since} ${both(lan ? month.tx : month.rx, lan ? month.rx : month.tx)}` : both(down, up),
 				value: fmt.bytes((month ? month.rx + month.tx : down + up)) }));
 		}
 		kids.push(sectionTitle('Connections'), rows.length ? group(...rows) : h('div', { class: 'group' }, h('div', { class: 'empty' }, 'No counters yet.')),
-			hint(Object.keys(vn).length ? 'Monthly totals from vnstat.' : u.vnstat_state === 'starting' ? `Since the router started ${fmt.duration(u.uptime)} ago. vnStat is installed and has started counting; its monthly totals show here after about 5 minutes.` : `Since the router started ${fmt.duration(u.uptime)} ago. Install vnstat to keep monthly totals across restarts.`));
+			hint(Object.keys(vn).length ? 'Monthly totals from vnstat.' : (u.vnstat_state === 'starting' || u.vnstat_state === 'ok') ? `Since the router started ${fmt.duration(u.uptime)} ago. vnStat is installed and counting; its monthly totals show here within 15 minutes.` : `Since the router started ${fmt.duration(u.uptime)} ago. Install vnstat to keep monthly totals across restarts.`));
+
+		/* ---- last 24 hours (vnstat hourly buckets, uplink only) ---- */
+		const upIf = Data.uplink(ifaces);
+		const upDev = upIf && (upIf.l3_device || upIf.device);
+		const vhis = ((u.vnstat_hours && u.vnstat_hours.interfaces) || []);
+		const vi = vhis.find(x => (x.name || x.id) === upDev) || vhis[0];
+		const hmult = u.vnstat_hours && u.vnstat_hours.jsonversion === '1' ? 1024 : 1;
+		/* 24 slots, one per hour up to now; vnStat only lists hours that had
+		 * traffic. An entry: {date: {year, month, day}, time: {hour}, rx, tx} */
+		const raw = (vi && vi.traffic && (vi.traffic.hour || vi.traffic.hours)) || [];
+		const byKey = {};
+		const keyOf = (y, mo, d, hr) => `${y}-${mo}-${d}-${hr}`;
+		for (const e of raw) {
+			const dt = e.date || {}, hr = e.time ? e.time.hour : e.hour;
+			if (dt.year == null || hr == null) continue;
+			byKey[keyOf(dt.year, dt.month, dt.day, hr)] = e;
+		}
+		const now = new Date();
+		const hours = [];
+		for (let k = 23; k >= 0; k--) {
+			const t = new Date(now.getFullYear(), now.getMonth(), now.getDate(), now.getHours() - k);
+			const e = byKey[keyOf(t.getFullYear(), t.getMonth() + 1, t.getDate(), t.getHours())];
+			hours.push({ hour: t.getHours(), rx: e ? (+e.rx || 0) * hmult : 0, tx: e ? (+e.tx || 0) * hmult : 0, has: !!e });
+		}
+		if (hours.some(x => x.has)) {
+			const totals = hours.map(x => x.rx + x.tx);
+			const maxH = Math.max(...totals, 1);
+			const label = x => `${String(x.hour).padStart(2, '0')}:00–${String((x.hour + 1) % 24).padStart(2, '0')}:00`;
+			kids.push(sectionTitle('Last 24 hours'));
+			kids.push(h('div', { class: 'card' },
+				h('div', { class: 'hist' }, ...hours.map((x, i) =>
+					h('div', { class: 'hist-bar', role: 'button', tabindex: '0',
+						style: { height: (totals[i] ? Math.max(3, Math.round(totals[i] / maxH * 100)) : 0) + '%' },
+						title: `${label(x)} · ↓ ${fmt.bytes(x.rx)} · ↑ ${fmt.bytes(x.tx)}`,
+						onclick: () => App.toast(`${label(x)}: ↓ ${fmt.bytes(x.rx)} · ↑ ${fmt.bytes(x.tx)}`) }))),
+				h('div', { class: 'hist-labels' }, ...hours.map((x, i) => h('span', i % 6 === 0 || i === hours.length - 1 ? `${x.hour}h` : '')))));
+			kids.push(hint('Hour by hour on the internet connection, from vnStat. Tap a bar for its numbers.'));
+		}
+
+		/* ---- insights: last speed test + top sites today ---- */
+		const [st, ql] = await Promise.all([
+			call('home-ui', 'speedtest_status', {}).catch(() => null),
+			info.adguard ? rpc('home-ui', 'agh', { action: 'call', method: 'GET', path: '/control/querylog?limit=500&response_status=all' }).catch(() => null) : null
+		]);
+		const lastTest = (st && st.history && st.history[0]) || (st && st.state === 'done' ? st : null);
+		let topSites = [];
+		if (ql && !ql.error && ql.data && Array.isArray(ql.data.data)) {
+			const today = new Date().toDateString();
+			const counts = {};
+			for (const e of ql.data.data) {
+				if (!e.time || new Date(e.time).toDateString() !== today) continue;
+				const name = (e.question && e.question.name || '').toLowerCase().replace(/\.$/, '');
+				if (!name) continue;
+				counts[name] = (counts[name] || 0) + 1;
+			}
+			topSites = Object.entries(counts).sort((a, b) => b[1] - a[1]).slice(0, 5);
+		}
+		if (lastTest || topSites.length) {
+			kids.push(sectionTitle('Insights'));
+			if (lastTest) {
+				kids.push(group(row({
+					icon: 'gauge', label: 'Last speed test',
+					sub: `↓ ${fmt.rateText(+lastTest.down_bps || 0)} · ↑ ${fmt.rateText(+lastTest.up_bps || 0)} · ${Math.round(+lastTest.ping_ms || 0)} ms · ${new Date((+lastTest.at || 0) * 1000).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}`,
+					href: '#/more/tools'
+				})));
+			}
+			if (topSites.length) {
+				const maxC = topSites[0][1];
+				kids.push(group(...topSites.map(([name, n]) => {
+					const r = row({ icon: 'globe', label: name, sub: `${n} lookups today`, value: String(n) });
+					r.querySelector('.main').appendChild(bar(n, maxC));
+					return r;
+				})));
+				kids.push(hint('Most looked-up website names today, from AdGuard Home. It is the closest the router gets to "which apps are busy" — OpenWrt does not watch app traffic itself.'));
+			}
+		}
 
 		/* ---- devices ---- */
 		kids.push(sectionTitle('Devices'));
@@ -759,9 +844,12 @@ async function renderVpn(page) {
 	const { h, row, group, sectionTitle, hint, note, btn, busy, uci, call, every, info, fmt } = App;
 	const wgBox = h('div', h('div', { class: 'skeleton' }));
 	const tsBox = h('div');
-	const pvBox = h('div', h('div', { class: 'skeleton' }));
+	const pvBox = h('div', h('div', { class: 'skeleton' }));   /* VPN services (burrow) */
 	page.append(backLink(), h('h1', { class: 'page-title' }, 'VPN'),
-		info.protonvpn ? [sectionTitle('Proton VPN'), pvBox] : null,
+		info.burrow ? [sectionTitle(['VPN services', App.explain('VPN services',
+				'Connect the router to Proton VPN, NordVPN, Mullvad or any WireGuard file through burrow. Sign in once per account, then add a tunnel and choose where it connects.',
+				'Each tunnel can carry every home device, with a kill switch that blocks the internet while the VPN is down.',
+				{ rec: 'One tunnel with “Every home device” on is the simple setup.' })]), pvBox] : null,
 		sectionTitle(['WireGuard', App.explain('WireGuard',
 				'WireGuard connects the router to a VPN service, or lets you reach your home from outside with your own VPN server.',
 				'To connect to a VPN provider, get a WireGuard configuration file from them and add it here.',
@@ -771,18 +859,18 @@ async function renderVpn(page) {
 				'As an exit node, the router can carry your phone\'s traffic when you are away, as if you were at home.',
 				'Sharing your home network (subnet routes) lets every Tailscale device reach your home devices; approve the route in the Tailscale admin page afterwards.',
 				{ rec: 'Use Tailscale instead of port forwarding to manage the router or reach home devices from outside.' })]), tsBox);
-	const loadPv = () => info.protonvpn ? Proton.render(pvBox, loadPv) : null;
+	const loadPv = () => info.burrow ? Burrow.render(pvBox, loadPv) : null;
 
 	async function loadWg() {
 		if (!info.wireguard) {
 			wgBox.replaceChildren(note('WireGuard isn\'t installed. Add wireguard-tools and kmod-wireguard (and luci-proto-wireguard for the advanced settings) to your firmware build.', 'warn'));
 			return;
 		}
-		const [netcfg, st, ifs, pvcfg] = await Promise.all([uci.load('network'), call('home-ui', 'wg_status'), Data.interfaces(), info.protonvpn ? uci.load('protonvpn') : {}]);
+		const [netcfg, st, ifs, pvcfg] = await Promise.all([uci.load('network'), call('home-ui', 'wg_status'), Data.interfaces(), info.burrow ? uci.load('burrow') : {}]);
 		const dump = parseWg(st && st.dump);
-		/* tunnels managed by the Proton VPN service are shown in their own section */
-		const proton = new Set(info.protonvpn ? Proton.managedInterfaces(pvcfg) : []);
-		const wgs = uci.sections(netcfg, 'interface').filter(s => s.proto === 'wireguard' && !proton.has(s['.name']) && !Object.keys(s).some(k => k.startsWith('protonvpn_')));
+		/* tunnels managed by burrow are shown in the VPN services section */
+		const managed = new Set(info.burrow ? Burrow.managedInterfaces(pvcfg) : []);
+		const wgs = uci.sections(netcfg, 'interface').filter(s => s.proto === 'wireguard' && !managed.has(s['.name']) && s.vpn_type !== 'burrow' && !Object.keys(s).some(k => k.startsWith('burrow_')));
 		if (!wgs.length) {
 			wgBox.replaceChildren(h('div', { class: 'group' }, h('div', { class: 'empty' }, 'No WireGuard VPN yet.')),
 				h('div', { class: 'btn-row' }, btn('Add VPN', () => openAddVpn(loadWg), 'small')));

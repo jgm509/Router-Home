@@ -61,11 +61,14 @@ fw_uplink)
 	uci commit firewall; /etc/init.d/firewall reload >/dev/null 2>&1
 	log "internet zone repaired"
 	say true "The internet zone is set up again." ;;
-proton_off)
-	/etc/init.d/protonvpn stop >/dev/null 2>&1
-	uci -q set protonvpn.main.enabled=0; uci -q commit protonvpn
+vpn_off|proton_off)
+	# every burrow tunnel that is on: disconnect takes it down, turns it off and releases its routing and kill switch
+	for i in $(uci -q show burrow | sed -n "s/^burrow\.\([^.=]*\)=instance$/\1/p"); do
+		[ "$(uci -q get burrow.$i.enabled)" = 1 ] || continue
+		ubus -t 60 call burrow disconnect "{\"instance\":\"$i\"}" >/dev/null 2>&1 || { uci -q set burrow.$i.enabled=0; uci -q commit burrow; }
+	done
 	fw4 reload >/dev/null 2>&1
-	say true "Proton VPN is off. Turn it back on from the VPN page after signing in." ;;
+	say true "The VPN tunnels are off. Turn them back on from the VPN page after signing in." ;;
 goback)
 	/usr/libexec/home-ui/goodconf restore >/dev/null 2>&1 && say true "The last working settings are back." || say false "There are no saved working settings yet." ;;
 newip:*)

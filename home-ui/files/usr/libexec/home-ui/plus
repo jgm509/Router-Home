@@ -1,0 +1,881 @@
+#!/bin/sh
+# Router Home 3.4: alerts, Wi-Fi schedule, screen time, live connections, bandwidth history,
+# home-network speed test, other routers on the network, two internet connections (mwan3),
+# country blocking (banIP), USB sharing (ksmbd) and mesh WiFi (802.11s).
+#
+# Settings live in /etc/config/home-ui (the page writes them with uci); this script turns them
+# into cron jobs and services, and answers the pages:
+#   plus apply                 rewrite Router Home's cron jobs from the settings
+#   plus watch                 run every minute by cron: alerts, screen time, bandwidth history
+#   plus alert-test            send a test message
+#   plus screentime            today's minutes per limited device
+#   plus wifi <off|on>         the WiFi schedule's action (cron)
+#   plus conns                 live connections (conntrack)
+#   plus bwhist                hourly use per device (last 7 days, since the last restart)
+#   plus speed-prep | speed-clean
+#   plus aps                   other OpenWrt routers and mesh nodes on the home network
+#   plus mwan-status | mwan-apply <primary> <backup> <failover|balance> <w1> <w2> | mwan-off
+#   plus geo-status | geo-apply "<cc cc …>" <both 0|1> | geo-off
+#   plus usb-status | usb-share <path> <name> <on 0|1> <guest 0|1> | usb-user <name> <password>
+#   plus mesh-status | mesh-create <radio> <id> <key> | mesh-join <code> <radio> <ap 0|1> | mesh-leave | mesh-wpad
+
+. /usr/share/libubox/jshn.sh
+RUN=/tmp/home-ui
+mkdir -p "$RUN"
+CRON=${CRON:-/etc/crontabs/root}
+SELF=/usr/libexec/home-ui/plus
+VER="$(cat /usr/share/home-ui/version 2>/dev/null)"
+
+have() { command -v "$1" >/dev/null 2>&1; }
+cfg() { uci -q get "home-ui.$1"; }
+err() { printf '{"error":"%s"}\n' "$1"; exit 0; }
+ok() { echo '{"ok":true}'; exit 0; }
+log() { logger -t home-ui "$*"; }
+hm_ok() { echo "$1" | grep -qE '^([01][0-9]|2[0-3]):[0-5][0-9]$'; }
+pkgs_installed() { if have apk; then apk info 2>/dev/null; else opkg list-installed 2>/dev/null | cut -d' ' -f1; fi; }
+pkg_add() { if have apk; then apk update >/dev/null 2>&1; apk add "$@" >/dev/null 2>&1; else opkg update >/dev/null 2>&1; opkg install "$@" >/dev/null 2>&1; fi; }
+name_of_mac() {	# the name Router Home or DHCP knows for a MAC
+	local m="$1" n
+	n="$(uci -q show dhcp | grep -i "mac='$m'" | head -n1 | sed 's/^dhcp\.\([^.]*\)\..*/\1/')"
+	[ -n "$n" ] && n="$(uci -q get dhcp.$n.name)"
+	[ -n "$n" ] || n="$(awk -v m="$m" 'tolower($2)==tolower(m){print $4; exit}' /tmp/dhcp.leases 2>/dev/null)"
+	[ "$n" = "*" ] && n=""
+	echo "${n:-$m}"
+}
+
+# ---------------- alerts ----------------
+send() {	# send <title> <text>
+	[ "$(cfg alerts.enabled)" = 1 ] || return 0
+	have curl || return 1
+	local srv topic tok chat
+	srv="$(cfg alerts.ntfy_server)"; srv="${srv:-https://ntfy.sh}"; topic="$(cfg alerts.ntfy_topic)"
+	tok="$(cfg alerts.tg_token)"; chat="$(cfg alerts.tg_chat)"
+	host="$(uci -q get system.@system[0].hostname)"
+	[ -n "$topic" ] && curl -sS -m 20 -H "Title: ${host:-Router}: $1" -H "Tags: house" -d "$2" "$srv/$topic" >/dev/null 2>&1
+	[ -n "$tok" ] && [ -n "$chat" ] && curl -sS -m 20 "https://api.telegram.org/bot$tok/sendMessage" \
+		--data-urlencode "chat_id=$chat" --data-urlencode "text=${host:-Router}: $1
+$2" >/dev/null 2>&1
+	return 0
+}
+
+watch_devices() {
+	local known=/etc/home-ui/known-devices seen="$RUN/devices.now"
+	mkdir -p /etc/home-ui
+	{ awk '{print tolower($2)}' /tmp/dhcp.leases 2>/dev/null
+	  ip neigh show 2>/dev/null | awk '/lladdr/ && !/FAILED|INCOMPLETE/ {for (i=1;i<=NF;i++) if ($i=="lladdr") print tolower($(i+1))}'
+	} | grep -E '^([0-9a-f]{2}:){5}[0-9a-f]{2}$' | sort -u > "$seen"
+	if [ ! -s "$known" ]; then cp "$seen" "$known"; return; fi	# first run: everything here now is known
+	new="$(grep -vxFf "$known" "$seen")"
+	[ -n "$new" ] || return
+	for m in $new; do
+		ip="$(awk -v m="$m" 'tolower($2)==m{print $3; exit}' /tmp/dhcp.leases 2>/dev/null)"
+		send "New device on the network" "$(name_of_mac "$m") ($m${ip:+, $ip}) just joined. If you don't know it, pause it in Router Home → Clients."
+	done
+	sort -u "$known" "$seen" > "$known.new" && mv "$known.new" "$known"
+}
+
+watch_internet() {
+	local st="$RUN/inet.state" down_since
+	if ping -c1 -W2 1.1.1.1 >/dev/null 2>&1 || ping -c1 -W2 8.8.8.8 >/dev/null 2>&1 || ping -c1 -W2 9.9.9.9 >/dev/null 2>&1; then
+		if [ -f "$st" ]; then
+			down_since="$(cat "$st")"; rm -f "$st"
+			mins=$(( ($(date +%s) - down_since) / 60 ))
+			[ $mins -ge 2 ] && send "Internet is back" "It was down for about $mins minutes (since $(date -d "@$down_since" +%H:%M 2>/dev/null || echo "$down_since"))."
+		fi
+	else
+		[ -f "$st" ] || date +%s > "$st"
+	fi
+}
+
+# 3.4.7: the join code: mesh1|name|password|channel|band|width. Mesh routers only link when both
+# use the same channel AND the same width; the width was missing, so a router joining at 80 MHz
+# never linked with a main router at 160 MHz.
+width_of() { echo "$(uci -q get wireless.$1.htmode)" | sed -n 's/^[A-Z]*\([0-9][0-9]*\).*/\1/p'; }
+# 3.4.8: fields 6-8 are the home WiFi's name, password and security, so a joining router can use
+# the same and phones move between the routers without reconnecting. | and % are written %7C/%25.
+esc() { printf '%s' "$1" | sed 's/%/%25/g; s/|/%7C/g'; }
+unesc() { printf '%s' "$1" | sed 's/%7C/|/g; s/%25/%/g'; }
+home_ap() {	# the home WiFi: an access point on the LAN, preferably on radio $1
+	local i best=""
+	for i in $(uci -q show wireless | sed -n "s/^wireless\.\([^.=]*\)=wifi-iface$/\1/p"); do
+		[ "$(uci -q get wireless.$i.mode)" = ap ] && [ "$(uci -q get wireless.$i.disabled)" != 1 ] || continue
+		echo " $(uci -q get wireless.$i.network) " | grep -q " lan " || continue
+		[ -z "$best" ] && best="$i"
+		[ "$(uci -q get wireless.$i.device)" = "$1" ] && { best="$i"; break; }
+	done
+	echo "$best"
+}
+mesh_code() {
+	local r ap; r="$(uci -q get wireless.$1.device)"; ap="$(home_ap "$r")"
+	printf 'mesh1|%s|%s|%s|%s|%s' "$(uci -q get wireless.$1.mesh_id)" "$(uci -q get wireless.$1.key)" \
+		"$(uci -q get wireless.$r.channel)" "$(uci -q get wireless.$r.band)" "$(width_of "$r")"
+	[ -n "$ap" ] && printf '|%s|%s|%s' "$(esc "$(uci -q get wireless.$ap.ssid)")" "$(esc "$(uci -q get wireless.$ap.key)")" "$(uci -q get wireless.$ap.encryption)"
+}
+
+# 3.4.8: every router in the mesh: this one, its direct neighbours and the ones further away
+# (the mesh's own routing table), with name, address, and which is the main router (the one that
+# hands out the addresses: the gateway of a joined router, or this one when it made the mesh)
+mesh_members() {
+	local myrole gw d s ifn m nh n ip name sig pl mid
+	myrole="$(uci -q get home-ui.mesh.role)"; [ "$myrole" = node ] || myrole=main
+	gw="$(ip -4 route show default 2>/dev/null | awk '{print $3; exit}')"
+	: > "$RUN/meshm"; : > "$RUN/meshs"
+	for s in $(uci -q show wireless | sed -n "s/^wireless\.\([^.=]*\)=wifi-iface$/\1/p"); do
+		[ "$(uci -q get wireless.$s.mode)" = mesh ] || continue
+		d="$(uci -q get wireless.$s.device)"
+		ifn="$(ubus call network.wireless status 2>/dev/null | jsonfilter -e "@.$d.interfaces[@.section='$s'].ifname" 2>/dev/null | head -n1)"
+		[ -n "$ifn" ] || continue
+		iw dev "$ifn" station dump 2>/dev/null | awk '/^Station/{if(m)print m, s, p; m=$2; s=""; p=""} /^[ \t]*signal:/{s=$2} /mesh plink:/{p=$3} END{if(m)print m, s, p}' >> "$RUN/meshs"
+		awk '{print $1}' "$RUN/meshs" >> "$RUN/meshm"
+		iw dev "$ifn" mpath dump 2>/dev/null | awk '$1 ~ /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/ && $1 != "00:00:00:00:00:00" {print $1}' >> "$RUN/meshm"
+	done
+	json_add_array members
+	json_add_object ""; json_add_boolean me 1; json_add_string role "$myrole"
+	json_add_string name "$(uci -q get system.@system[0].hostname)"
+	json_add_string ip "$(ip -4 addr show br-lan 2>/dev/null | awk '/inet /{sub(/\/.*/,"",$2); print $2; exit}')"
+	json_close_object
+	for m in $(sort -u "$RUN/meshm"); do
+		mid="$(echo "$m" | cut -d: -f2-5)"
+		set -- $(awk -v k="$mid" 'substr($2,4,11)==k{print $3, $4; exit}' /tmp/dhcp.leases 2>/dev/null); ip="${1:-}"; name="${2:-}"; [ "$name" = "*" ] && name=""
+		[ -n "$ip" ] || ip="$(ip -4 neigh 2>/dev/null | awk -v k="$mid" '{for(i=1;i<NF;i++) if($i=="lladdr" && substr($(i+1),4,11)==k){print $1; exit}}')"
+		[ -z "$name" ] && [ -n "$ip" ] && name="$(nslookup "$ip" 2>/dev/null | sed -n 's/.*name = \([^.]*\).*/\1/p' | head -n1)"
+		set -- $(awk -v k="$m" '$1==k{print $2, $3; exit}' "$RUN/meshs"); sig="${1:-}"; pl="${2:-}"
+		json_add_object ""; json_add_string mac "$m"; json_add_string ip "$ip"; json_add_string name "$name"
+		if [ "$myrole" = node ] && [ -n "$ip" ] && [ "$ip" = "$gw" ]; then json_add_string role main; else json_add_string role node; fi
+		json_add_boolean direct "$([ -n "$pl" ] && echo 1 || echo 0)"
+		[ -n "$sig" ] && json_add_int signal "$sig"; json_add_string link "$pl"
+		json_close_object
+	done
+	json_close_array
+}
+
+# is radio $1 also a WiFi client (wwan: the internet comes in over WiFi)? from the settings,
+# connected or not
+sta_cfg() {
+	local i
+	for i in $(uci -q show wireless | sed -n "s/^wireless\.\([^.=]*\)=wifi-iface$/\1/p"); do
+		[ "$(uci -q get wireless.$i.device)" = "$1" ] && [ "$(uci -q get wireless.$i.mode)" = sta ] && [ "$(uci -q get wireless.$i.disabled)" != 1 ] && return 0
+	done
+	return 1
+}
+# 3.4.2: a mesh on a radio that is also a WiFi client cuts the internet: while the mesh runs, the
+# radio refuses the scans the client needs to find its router again (seen on ath11k: SCAN-FAILED
+# ret=-16, busy), so the client never reconnects. Refused, with the radio to use instead.
+no_mesh_on_uplink() {
+	sta_cfg "$1" || return 0
+	local o b others=""
+	for o in $(uci -q show wireless | sed -n "s/^wireless\.\([^.=]*\)=wifi-device$/\1/p"); do
+		[ "$o" = "$1" ] && continue; sta_cfg "$o" && continue
+		case "$(uci -q get wireless.$o.band)" in 5g) b="5 GHz" ;; 6g) b="6 GHz" ;; *) b="2.4 GHz" ;; esac
+		others="${others:+$others or }the $b radio ($o)"
+	done
+	err "This radio brings this router's internet in over WiFi (wwan). A mesh on the same radio stops that connection: while the mesh runs, the radio can't search for your internet router again. Use ${others:-a radio without a WiFi uplink} for the mesh (both mesh routers must use the same band), or connect the internet with a cable."
+}
+
+# the WiFi client interface (wwan) on radio $1, when there is one that is turned on
+sta_on() {
+	local i
+	for i in $(uci -q show wireless | sed -n "s/^wireless\.\([^.=]*\)=wifi-iface$/\1/p"); do
+		[ "$(uci -q get wireless.$i.device)" = "$1" ] && [ "$(uci -q get wireless.$i.mode)" = sta ] && [ "$(uci -q get wireless.$i.disabled)" != 1 ] || continue
+		ubus call network.wireless status 2>/dev/null | jsonfilter -e "@.$1.interfaces[@.section='$i'].ifname" 2>/dev/null | head -n1
+		return
+	done
+}
+
+# 3.4.1: an internet connection (an interface of the wan zone) went down / came back
+hotplug_alert() {	# hotplug ifdown|ifup <interface>
+	[ "$(cfg alerts.enabled)" = 1 ] && [ "$(cfg alerts.internet)" != 0 ] || return 0
+	local act="$1" ifc="$2" f="$RUN/ifdown.$2" z secs
+	local nets=""
+	for z in $(uci -q show firewall | sed -n "s/^firewall\.\([^.]*\)\.name='wan'$/\1/p"); do nets="$nets $(uci -q get "firewall.$z.network")"; done
+	echo " $nets " | grep -q " $ifc " || return 0
+	case "$ifc" in *6) return 0 ;; esac          # wan6 follows wan
+	if [ "$act" = ifdown ]; then [ -f "$f" ] || date +%s > "$f"; return 0; fi
+	[ -f "$f" ] || return 0
+	secs=$(( $(date +%s) - $(cat "$f") )); rm -f "$f"
+	[ "$secs" -ge 20 ] || return 0
+	sleep 8                                       # let DNS and routes settle before sending
+	rm -f "$RUN/inet.state"                       # the minute check must not send it again
+	local dur; if [ $secs -ge 120 ]; then dur="about $((secs / 60)) minutes"; else dur="$secs seconds"; fi
+	send "Internet is back" "The connection “$ifc” was down for $dur (since $(date -d "@$(( $(date +%s) - secs ))" +%H:%M 2>/dev/null))."
+}
+
+watch_vpn() {
+	local now i ifc hs f
+	now="$(date +%s)"
+	for i in $(uci -q show burrow | sed -n "s/^burrow\.\([^.=]*\)=instance$/\1/p"); do
+		f="$RUN/vpn.$i.down"
+		[ "$(uci -q get burrow.$i.enabled)" = 1 ] || { rm -f "$f"; continue; }
+		ifc="$(uci -q get burrow.$i.interface)"; ifc="${ifc:-pv_$i}"
+		hs="$(wg show "$ifc" latest-handshakes 2>/dev/null | awk '{print $2; exit}')"
+		if [ -n "$hs" ] && [ "$hs" != 0 ] && [ $((now - hs)) -lt 300 ]; then
+			[ -f "$f" ] && { rm -f "$f"; send "VPN back" "The VPN tunnel “$i” is connected again."; }
+		elif [ ! -f "$f" ]; then
+			: > "$f"
+			send "VPN dropped" "The VPN tunnel “$i” has had no answer from its server for 5 minutes. Devices behind its kill switch are offline."
+		fi
+	done
+}
+
+watch_firmware() {
+	local r v last=/etc/home-ui/firmware-told
+	r="$(/usr/libexec/home-ui/asu check 2>/dev/null)"
+	v="$(echo "$r" | jsonfilter -e '@.newer' 2>/dev/null)"
+	[ -n "$v" ] || v="$(echo "$r" | jsonfilter -e '@.newer_branch' 2>/dev/null)"
+	[ -n "$v" ] || return
+	[ "$(cat "$last" 2>/dev/null)" = "$v" ] && return
+	mkdir -p /etc/home-ui; echo "$v" > "$last"
+	send "Firmware update available" "OpenWrt $v is available for this router. Install it from Router Home → System → Update firmware → Check for updates."
+}
+
+# ---------------- screen time ----------------
+# limits: list home-ui.screentime.limit 'mac,minutes'; use today in /tmp/home-ui/st/<mac> ("YYYYMMDD minutes")
+TIME_PREFIX='Time limit'
+st_block() {	# st_block <mac> <1|0>
+	local m="$1" s found=""
+	for s in $(uci -q show firewall | sed -n "s/^firewall\.\([^.=]*\)=rule$/\1/p"); do
+		case "$(uci -q get firewall.$s.name)" in "$TIME_PREFIX"*) ;; *) continue ;; esac
+		uci -q get firewall.$s.src_mac | grep -qi "$m" || continue
+		found="$s"
+	done
+	if [ "$2" = 1 ] && [ -z "$found" ]; then
+		s="$(uci add firewall rule)"
+		uci set firewall.$s.name="$TIME_PREFIX: $(name_of_mac "$m")"
+		uci set firewall.$s.src=lan; uci set firewall.$s.dest='*'; uci add_list firewall.$s.src_mac="$m"
+		uci set firewall.$s.proto=all; uci set firewall.$s.target=REJECT; uci set firewall.$s.family=any
+		uci commit firewall; fw4 reload >/dev/null 2>&1
+		for ip in $(awk -v m="$m" 'tolower($2)==m{print $3}' /tmp/dhcp.leases 2>/dev/null); do have conntrack && conntrack -D -s "$ip" >/dev/null 2>&1; done
+		log "time limit reached for $m: internet paused until midnight"
+	elif [ "$2" = 0 ] && [ -n "$found" ]; then
+		uci delete firewall.$found; uci commit firewall; fw4 reload >/dev/null 2>&1
+	fi
+}
+# bytes a device moved so far: WiFi counters, else conntrack accounting for its addresses
+dev_bytes() {
+	local m="$1" b=0 ip
+	for d in $(iw dev 2>/dev/null | awk '/Interface/{print $2}'); do
+		b=$((b + $(iw dev "$d" station get "$m" 2>/dev/null | awk '/rx bytes|tx bytes/{s+=$3} END{print s+0}')))
+	done
+	if [ $b = 0 ] && [ -r /proc/net/nf_conntrack ]; then
+		for ip in $(awk -v m="$m" 'tolower($2)==m{print $3}' /tmp/dhcp.leases 2>/dev/null); do
+			b=$((b + $(grep -F "src=$ip " /proc/net/nf_conntrack | sed -n 's/.*bytes=\([0-9]*\).*/\1/p' | awk '{s+=$1} END{print s+0}')))
+		done
+	fi
+	echo $b
+}
+watch_screentime() {
+	local today l m lim used prev now_b f
+	today="$(date +%Y%m%d)"
+	mkdir -p "$RUN/st"
+	for l in $(uci -q get home-ui.screentime.limit); do
+		m="$(echo "${l%%,*}" | tr A-F a-f)"; lim="${l#*,}"
+		case "$lim" in ''|*[!0-9]*) continue ;; esac
+		f="$RUN/st/$m"
+		set -- $(cat "$f" 2>/dev/null); day="$1"; used="${2:-0}"; prev="${3:-}"
+		if [ "$day" != "$today" ]; then used=0; st_block "$m" 0; fi
+		now_b="$(dev_bytes "$m")"
+		# a minute counts when the device moved more than 30 kB in it (a phone asleep moves less)
+		[ -n "$prev" ] && [ "$now_b" -ge "$prev" ] && [ $((now_b - prev)) -gt 30000 ] && used=$((used + 1))
+		echo "$today $used $now_b" > "$f"
+		if [ "$used" -ge "$lim" ]; then
+			st_block "$m" 1
+		fi
+		[ "$used" = $((lim - 5)) ] && [ "$lim" -gt 10 ] && send "5 minutes left" "$(name_of_mac "$m") has 5 minutes of internet left today."
+	done
+	# devices no longer limited: lift their block
+	for f in "$RUN"/st/*; do
+		[ -f "$f" ] || continue; m="${f##*/}"
+		uci -q get home-ui.screentime.limit | tr ' ' '\n' | grep -qi "^$m," || { st_block "$m" 0; rm -f "$f"; }
+	done
+}
+
+# ---------------- bandwidth history ----------------
+# every hour: per device cumulative bytes "epoch rx tx" (nlbwmon when there, else WiFi counters)
+watch_bwhist() {
+	local d="$RUN/bw" now
+	mkdir -p "$d"; now="$(date +%s)"
+	if have nlbw; then
+		nlbw -c csv -g mac -o mac -q 2>/dev/null | awk -F'\t' 'NR>1 {gsub(/"/,""); print tolower($1), $3, $5}'
+	else
+		for i in $(iw dev 2>/dev/null | awk '/Interface/{print $2}'); do
+			iw dev "$i" station dump 2>/dev/null | awk '/^Station/{m=$2} /rx bytes/{r=$3} /tx bytes/{print m, r, $3}'
+		done
+	fi | while read -r m rx tx; do
+		echo "$m" | grep -qE '^([0-9a-f]{2}:){5}[0-9a-f]{2}$' || continue
+		echo "$now $rx $tx" >> "$d/$m"
+		tail -n 170 "$d/$m" > "$d/$m.t" && mv "$d/$m.t" "$d/$m"
+	done
+}
+
+# ---------------- cron ----------------
+apply_cron() {
+	mkdir -p "${CRON%/*}"; touch "$CRON"
+	grep -v '# Router Home plus' "$CRON" > "$RUN/cron.plus"
+	echo "* * * * * $SELF watch >/dev/null 2>&1 # Router Home plus: watch" >> "$RUN/cron.plus"
+	if [ "$(cfg wifisched.enabled)" = 1 ]; then
+		off="$(cfg wifisched.off)"; on="$(cfg wifisched.on)"; days="$(cfg wifisched.days)"; days="${days:-*}"
+		if hm_ok "$off" && hm_ok "$on"; then
+			echo "$((1${off#*:}-100)) $((1${off%:*}-100)) * * $days $SELF wifi off # Router Home plus: WiFi off" >> "$RUN/cron.plus"
+			echo "$((1${on#*:}-100)) $((1${on%:*}-100)) * * * $SELF wifi on # Router Home plus: WiFi on" >> "$RUN/cron.plus"
+		fi
+	fi
+	cp "$RUN/cron.plus" "$CRON"; chmod 600 "$CRON"; rm -f "$RUN/cron.plus"
+	/etc/init.d/cron enable >/dev/null 2>&1; /etc/init.d/cron restart >/dev/null 2>&1
+}
+
+wifi_sched() {	# wifi_sched off|on: the chosen networks (every access point when none is chosen)
+	local ifs s
+	ifs="$(cfg wifisched.iface)"
+	[ -n "$ifs" ] || ifs="$(uci -q show wireless | sed -n "s/^wireless\.\([^.=]*\)=wifi-iface$/\1/p")"
+	for s in $ifs; do
+		[ "$(uci -q get wireless.$s.mode)" = ap ] || continue
+		if [ "$1" = off ]; then
+			[ "$(uci -q get wireless.$s.disabled)" = 1 ] && continue	# already off by hand: leave it
+			uci set wireless.$s.disabled=1; uci set wireless.$s.home_ui_sched=1
+		elif [ "$(uci -q get wireless.$s.home_ui_sched)" = 1 ]; then
+			uci set wireless.$s.disabled=0; uci -q delete wireless.$s.home_ui_sched
+		fi
+	done
+	uci commit wireless; wifi reload >/dev/null 2>&1
+	log "WiFi schedule: networks $1"
+}
+
+case "$1" in
+hotplug)
+	mkdir -p "$RUN"; hotplug_alert "$2" "$3" ;;
+apply)
+	echo 1 > /proc/sys/net/netfilter/nf_conntrack_acct 2>/dev/null
+	apply_cron
+	[ "$(cfg alerts.enabled)" = 1 ] && ! have curl && pkg_add curl
+	ok ;;
+
+watch)
+	# one at a time, so a slow minute never stacks
+	if ! mkdir "$RUN/watch.lock" 2>/dev/null; then
+		# a lock older than 5 minutes is left by a run that died
+		[ -n "$(find "$RUN/watch.lock" -maxdepth 0 -mmin +5 2>/dev/null)" ] && rmdir "$RUN/watch.lock"
+		exit 0
+	fi
+	trap 'rmdir "$RUN/watch.lock" 2>/dev/null' EXIT
+	# byte counts per connection, for screen time on cable devices and the connections page
+	[ "$(cat /proc/sys/net/netfilter/nf_conntrack_acct 2>/dev/null)" = 1 ] || echo 1 > /proc/sys/net/netfilter/nf_conntrack_acct 2>/dev/null
+	if [ "$(cfg alerts.enabled)" = 1 ]; then
+		[ "$(cfg alerts.new_device)" != 0 ] && watch_devices
+		[ "$(cfg alerts.internet)" != 0 ] && watch_internet
+		[ "$(cfg alerts.vpn)" != 0 ] && watch_vpn
+		[ "$(cfg alerts.firmware)" != 0 ] && [ "$(date +%H%M)" = 1007 ] && watch_firmware
+	fi
+	[ -n "$(uci -q get home-ui.screentime.limit)" ] && watch_screentime
+	[ "$(date +%M)" = 00 ] && watch_bwhist
+	exit 0 ;;
+
+alert-test)
+	have curl || pkg_add curl
+	[ "$(cfg alerts.enabled)" = 1 ] || err "Turn alerts on and save first"
+	[ -n "$(cfg alerts.ntfy_topic)$(cfg alerts.tg_token)" ] || err "Set an ntfy topic or a Telegram bot first"
+	send "Test" "Alerts from Router Home work." && ok
+	err "The message could not be sent" ;;
+
+screentime)
+	json_init; json_add_array devices
+	today="$(date +%Y%m%d)"
+	for l in $(uci -q get home-ui.screentime.limit); do
+		m="$(echo "${l%%,*}" | tr A-F a-f)"
+		set -- $(cat "$RUN/st/$m" 2>/dev/null)
+		json_add_object ""; json_add_string mac "$m"; json_add_int limit "${l#*,}"
+		json_add_int used "$([ "$1" = "$today" ] && echo "${2:-0}" || echo 0)"; json_add_string name "$(name_of_mac "$m")"
+		json_close_object
+	done
+	json_close_array; json_dump ;;
+
+wifi) case "$2" in off|on) wifi_sched "$2"; ok ;; *) err "off or on" ;; esac ;;
+
+conns)
+	[ -r /proc/net/nf_conntrack ] || err "Connection tracking is not readable on this router"
+	# ip -> name from the leases
+	awk '{print $3, $4}' /tmp/dhcp.leases 2>/dev/null > "$RUN/names"
+	head -n 3000 /proc/net/nf_conntrack | awk -v names="$RUN/names" '
+		BEGIN { while ((getline l < names) > 0) { split(l, a, " "); if (a[2] != "*") nm[a[1]] = a[2] }; printf "{\"conns\":[" }
+		{ proto = $3; st = ""; s = ""; d = ""; sp = ""; dp = ""; b = 0; n = 0
+		  for (i = 1; i <= NF; i++) {
+			split($i, kv, "=")
+			if (kv[1] == "src" && s == "") s = kv[2]; else if (kv[1] == "dst" && d == "") d = kv[2]
+			else if (kv[1] == "sport" && sp == "") sp = kv[2]; else if (kv[1] == "dport" && dp == "") dp = kv[2]
+			else if (kv[1] == "bytes") b += kv[2]
+			else if ($i ~ /^[A-Z_]+$/ && st == "") st = $i
+		  }
+		  if (s ~ /^(127\.|::1)/) next
+		  if (c++) printf ","
+		  printf "{\"p\":\"%s\",\"s\":\"%s\",\"sp\":\"%s\",\"d\":\"%s\",\"dp\":\"%s\",\"b\":%d,\"st\":\"%s\",\"n\":\"%s\"}", proto, s, sp, d, dp, b, st, nm[s] }
+		END { printf "],\"total\":%d}\n", c }' ;;
+
+bwhist)
+	json_init; json_add_array devices
+	for f in "$RUN"/bw/*; do
+		[ -f "$f" ] || continue; m="${f##*/}"
+		json_add_object ""; json_add_string mac "$m"; json_add_string name "$(name_of_mac "$m")"
+		json_add_array points
+		while read -r t rx tx; do json_add_array ""; json_add_int "" "$t"; json_add_double "" "$rx"; json_add_double "" "$tx"; json_close_array; done < "$f"
+		json_close_array; json_close_object
+	done
+	json_close_array
+	json_add_boolean nlbw "$(have nlbw && echo 1 || echo 0)"
+	json_dump ;;
+
+speed-prep)
+	avail="$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)"
+	mb=32; [ "${avail:-0}" -lt 160 ] && mb=16; [ "${avail:-0}" -lt 64 ] && mb=4
+	rm -f /www/home/speed.bin "$RUN/speed.bin"
+	dd if=/dev/zero of=/tmp/home-ui-speed-dl.bin bs=1M count=$mb 2>/dev/null
+	printf '{"ok":true,"mb":%d}\n' $mb ;;
+speed-clean) rm -f "$RUN/speed.bin" /www/home/speed.bin /tmp/home-ui-speed.bin /tmp/home-ui-speed-dl.bin; ok ;;
+
+aps)
+	lan="$(uci -q get network.lan.device)"; lan="${lan:-br-lan}"
+	me="$(ip -4 addr show "$lan" 2>/dev/null | awk '/inet /{sub(/\/.*/,"",$2); print $2; exit}')"
+	: > "$RUN/aps"
+	# 3.4.7: every device that got an address too, not only the ones this router talked to lately
+	for ip in $( { ip neigh show dev "$lan" 2>/dev/null | awk '!/FAILED|INCOMPLETE/ && $1 ~ /\./ {print $1}'; awk '{print $3}' /tmp/dhcp.leases 2>/dev/null; } | sort -u | head -n 96); do
+		[ "$ip" = "$me" ] && continue
+		( c="$(curl -s -m 2 -o /dev/null -w '%{http_code}' "http://$ip/cgi-bin/luci/" 2>/dev/null)"
+		  h="$(curl -s -m 2 -o /dev/null -w '%{http_code}' "http://$ip/home/" 2>/dev/null)"
+		  case "$c$h" in *200*|*302*|*403*) echo "$ip $c $h" >> "$RUN/aps" ;; esac ) &
+	done
+	wait
+	json_init; json_add_array routers
+	while read -r ip c h; do
+		json_add_object ""; json_add_string ip "$ip"
+		json_add_string name "$(awk -v i="$ip" '$3==i{print $4; exit}' /tmp/dhcp.leases 2>/dev/null)"
+		json_add_boolean luci "$(case "$c" in 200|302|403) echo 1 ;; *) echo 0 ;; esac)"
+		json_add_boolean home "$([ "$h" = 200 ] && echo 1 || echo 0)"
+		json_close_object
+	done < "$RUN/aps"
+	json_close_array
+	json_add_array mesh
+	for d in $(iw dev 2>/dev/null | awk '/Interface/{i=$2} /type mesh point/{print i}'); do
+		# 3.4.7: one line per neighbour. Only the plain "signal:" line: newer iw also prints
+		# "last ack signal:" and others, which made each neighbour show up two or three times
+		iw dev "$d" station dump 2>/dev/null | awk '/^Station/{if(m)print m, s, p; m=$2; s=""; p=""} /^[ \t]*signal:/{s=$2} /mesh plink:/{p=$3} END{if(m)print m, s, p}' > "$RUN/meshsta"
+		while read -r m sig pl; do
+			# a router's mesh address differs from its LAN one only in the first and last byte
+			# (b6:52:46:c7:44:61 / f4:52:46:c7:44:63): find its name and address from the DHCP leases
+			mid="$(echo "$m" | cut -d: -f2-5)"
+			set -- $(awk -v k="$mid" 'substr($2,4,11)==k{print $3, $4; exit}' /tmp/dhcp.leases 2>/dev/null)
+			json_add_object ""; json_add_string mac "$m"; json_add_int signal "${sig:-0}"; json_add_string via "$d"
+			json_add_string link "${pl:-}"; json_add_string ip "${1:-}"; [ "${2:-*}" = "*" ] || json_add_string name "$2"
+			json_close_object
+		done < "$RUN/meshsta"
+	done
+	json_close_array; json_dump ;;
+
+# ---------------- two internet connections (mwan3) ----------------
+mwan-status)
+	json_init
+	json_add_boolean installed "$([ -x /etc/init.d/mwan3 ] && echo 1 || echo 0)"
+	json_add_boolean enabled "$([ -x /etc/init.d/mwan3 ] && /etc/init.d/mwan3 enabled && [ -n "$(uci -q get mwan3.home_ui_policy)" ] && echo 1 || echo 0)"
+	json_add_string primary "$(uci -q get home-ui.mwan.primary)"
+	json_add_string backup "$(uci -q get home-ui.mwan.backup)"
+	json_add_string mode "$(uci -q get home-ui.mwan.mode)"
+	json_add_array ifaces
+	for i in $(uci -q get home-ui.mwan.primary) $(uci -q get home-ui.mwan.backup); do
+		json_add_object ""; json_add_string name "$i"
+		json_add_string state "$(ubus call mwan3 status 2>/dev/null | jsonfilter -e "@.interfaces['$i'].status" 2>/dev/null)"
+		json_close_object
+	done
+	json_close_array; json_dump ;;
+mwan-apply)
+	p="$2"; b="$3"; mode="$4"; w1="${5:-1}"; w2="${6:-1}"
+	for x in "$p" "$b"; do [ -n "$(uci -q get network.$x)" ] || err "No connection named $x"; done
+	[ "$p" != "$b" ] || err "Choose two different connections"
+	case "$mode" in failover|balance) ;; *) err "Mode is failover or balance" ;; esac
+	case "$w1$w2" in *[!0-9]*) err "Weights are numbers" ;; esac
+	[ -x /etc/init.d/mwan3 ] || pkg_add mwan3
+	[ -x /etc/init.d/mwan3 ] || err "mwan3 could not be installed (is the router online?)"
+	[ -f /etc/config/mwan3 ] && [ ! -f /etc/config/mwan3.home-ui-orig ] && cp /etc/config/mwan3 /etc/config/mwan3.home-ui-orig
+	cat > /etc/config/mwan3 <<-EOF
+	# written by Router Home (two internet connections); the original is in mwan3.home-ui-orig
+	config globals 'globals'
+		option mmx_mask '0x3F00'
+
+	config interface '$p'
+		option enabled '1'
+		list track_ip '1.1.1.1'
+		list track_ip '8.8.8.8'
+		list track_ip '9.9.9.9'
+		option family 'ipv4'
+		option reliability '1'
+
+	config interface '$b'
+		option enabled '1'
+		list track_ip '1.1.1.1'
+		list track_ip '8.8.8.8'
+		list track_ip '9.9.9.9'
+		option family 'ipv4'
+		option reliability '1'
+
+	config member 'home_ui_p'
+		option interface '$p'
+		option metric '1'
+		option weight '$w1'
+
+	config member 'home_ui_b'
+		option interface '$b'
+		option metric '$([ "$mode" = balance ] && echo 1 || echo 2)'
+		option weight '$w2'
+
+	config policy 'home_ui_policy'
+		list use_member 'home_ui_p'
+		list use_member 'home_ui_b'
+		option last_resort 'unreachable'
+
+	config rule 'https'
+		option sticky '1'
+		option dest_port '443'
+		option proto 'tcp'
+		option use_policy 'home_ui_policy'
+
+	config rule 'default_rule_v4'
+		option dest_ip '0.0.0.0/0'
+		option use_policy 'home_ui_policy'
+		option family 'ipv4'
+	EOF
+	# mwan3 needs a different metric on each connection
+	if [ -z "$(uci -q get home-ui.mwan)" ]; then
+		uci set home-ui.mwan=mwan; uci set home-ui.mwan.orig_metric_p="$(uci -q get network.$p.metric)"; uci set home-ui.mwan.orig_metric_b="$(uci -q get network.$b.metric)"
+	fi
+	uci set network.$p.metric=10; uci set network.$b.metric=20; uci commit network
+	uci set home-ui.mwan=mwan; uci set home-ui.mwan.primary="$p"; uci set home-ui.mwan.backup="$b"; uci set home-ui.mwan.mode="$mode"; uci commit home-ui
+	/etc/init.d/network reload >/dev/null 2>&1
+	/etc/init.d/mwan3 enable >/dev/null 2>&1; /etc/init.d/mwan3 restart >/dev/null 2>&1
+	log "two internet connections: $mode with $p and $b"
+	ok ;;
+mwan-off)
+	[ -x /etc/init.d/mwan3 ] && { /etc/init.d/mwan3 stop; /etc/init.d/mwan3 disable; } >/dev/null 2>&1
+	[ -f /etc/config/mwan3.home-ui-orig ] && mv /etc/config/mwan3.home-ui-orig /etc/config/mwan3
+	for k in p b; do
+		n="$(uci -q get home-ui.mwan.$( [ $k = p ] && echo primary || echo backup ))"; v="$(uci -q get home-ui.mwan.orig_metric_$k)"
+		[ -n "$n" ] && { if [ -n "$v" ]; then uci set network.$n.metric="$v"; else uci -q delete network.$n.metric; fi; }
+	done
+	uci commit network; ( /etc/init.d/network reload >/dev/null 2>&1 & )
+	uci -q delete home-ui.mwan; uci commit home-ui
+	ok ;;
+
+# ---------------- country blocking (banIP) ----------------
+geo-status)
+	json_init
+	json_add_boolean installed "$([ -x /etc/init.d/banip ] && echo 1 || echo 0)"
+	json_add_boolean enabled "$([ "$(uci -q get banip.global.ban_enabled)" = 1 ] && uci -q get banip.global.ban_feed | grep -qw country && echo 1 || echo 0)"
+	json_add_string countries "$(uci -q get banip.global.ban_country)"
+	json_add_boolean both "$(uci -q get banip.global.ban_feedinout | grep -qw country && echo 1 || echo 0)"
+	json_add_string status "$(/etc/init.d/banip status 2>/dev/null | grep -E 'status|element_count' | tr '\n' ' ' | head -c 200)"
+	json_dump ;;
+geo-apply)
+	cc="$(echo "$2" | tr 'A-Z,' 'a-z ')"; both="$3"
+	for c in $cc; do echo "$c" | grep -qE '^[a-z]{2}$' || err "Country codes are two letters"; done
+	[ -n "$cc" ] || err "Choose at least one country"
+	[ -x /etc/init.d/banip ] || pkg_add banip
+	[ -x /etc/init.d/banip ] || err "banIP could not be installed (is the router online?)"
+	uci -q get banip.global >/dev/null || { uci set banip.global=banip; }
+	uci set banip.global.ban_enabled=1
+	uci -q get banip.global.ban_feed | grep -qw country || uci add_list banip.global.ban_feed=country
+	uci -q delete banip.global.ban_country
+	for c in $cc; do uci add_list banip.global.ban_country="$c"; done
+	uci -q del_list banip.global.ban_feedinout=country
+	[ "$both" = 1 ] && uci add_list banip.global.ban_feedinout=country
+	uci commit banip
+	/etc/init.d/banip enable >/dev/null 2>&1; ( /etc/init.d/banip restart >/dev/null 2>&1 & )
+	log "country blocking: $cc"
+	ok ;;
+geo-off)
+	uci -q del_list banip.global.ban_feed=country; uci -q delete banip.global.ban_country; uci -q del_list banip.global.ban_feedinout=country
+	[ -z "$(uci -q get banip.global.ban_feed)" ] && uci set banip.global.ban_enabled=0
+	uci commit banip 2>/dev/null; ( /etc/init.d/banip restart >/dev/null 2>&1 & ); ok ;;
+
+# ---------------- USB sharing (ksmbd) ----------------
+usb-status)
+	json_init
+	json_add_boolean installed "$([ -x /etc/init.d/ksmbd ] && echo 1 || echo 0)"
+	json_add_boolean automount "$(have block && echo 1 || echo 0)"
+	json_add_array disks
+	# (a here-document, not a pipe: jshn state set in a piped loop's subshell would be lost)
+	while read -r dev mp fs rest; do
+		[ -n "$mp" ] || continue
+		[ "$mp" = / ] || [ "$mp" = /overlay ] || [ "$mp" = /rom ] && continue
+		case "$mp" in /boot*|/rom*|/overlay*) continue ;; esac
+		json_add_object ""; json_add_string dev "$dev"; json_add_string path "$mp"; json_add_string fs "$fs"
+		set -- $(df -k "$mp" 2>/dev/null | awk 'NR==2{print $2, $4}')
+		json_add_double total "$((${1:-0} * 1024))"; json_add_double free "$((${2:-0} * 1024))"
+		s="$(uci -q show ksmbd | grep "path='$mp'" | head -n1 | sed 's/^ksmbd\.\([^.]*\)\..*/\1/')"
+		json_add_boolean shared "$([ -n "$s" ] && echo 1 || echo 0)"
+		[ -n "$s" ] && { json_add_string name "$(uci -q get ksmbd.$s.name)"; json_add_boolean guest "$([ "$(uci -q get ksmbd.$s.guest_ok)" = yes ] && echo 1 || echo 0)"; }
+		json_close_object
+	done <<-EOF
+	$(grep -E '^/dev/(sd|mmcblk|nvme|md)' /proc/mounts)
+	EOF
+	json_close_array
+	json_add_string user "$(uci -q get home-ui.usb.user)"
+	json_dump ;;
+usb-share)
+	mp="$2"; name="$3"; on="$4"; guest="$5"
+	grep -qE "^/dev/[^ ]+ $mp " /proc/mounts || err "That drive is not mounted"
+	echo "$name" | grep -qE '^[A-Za-z0-9_-]{1,32}$' || err "Use letters, digits, - or _ for the name"
+	[ -x /etc/init.d/ksmbd ] || pkg_add ksmbd-server
+	[ -x /etc/init.d/ksmbd ] || err "ksmbd could not be installed (is the router online?)"
+	[ -f /etc/config/ksmbd ] || { echo "config globals" > /etc/config/ksmbd; }
+	s="$(uci -q show ksmbd | grep "path='$mp'" | head -n1 | sed 's/^ksmbd\.\([^.]*\)\..*/\1/')"
+	if [ "$on" = 1 ]; then
+		[ -n "$s" ] || s="$(uci add ksmbd share)"
+		uci set ksmbd.$s.name="$name"; uci set ksmbd.$s.path="$mp"; uci set ksmbd.$s.read_only=no
+		uci set ksmbd.$s.create_mask=0666; uci set ksmbd.$s.dir_mask=0777; uci set ksmbd.$s.force_root=1
+		u="$(uci -q get home-ui.usb.user)"
+		if [ "$guest" = 1 ] || [ -z "$u" ]; then uci set ksmbd.$s.guest_ok=yes; uci -q delete ksmbd.$s.users
+		else uci set ksmbd.$s.guest_ok=no; uci set ksmbd.$s.users="$u"; fi
+	else
+		[ -n "$s" ] && uci delete ksmbd.$s
+	fi
+	uci commit ksmbd
+	/etc/init.d/ksmbd enable >/dev/null 2>&1; /etc/init.d/ksmbd restart >/dev/null 2>&1
+	ok ;;
+usb-user)
+	u="$2"; p="$3"
+	echo "$u" | grep -qE '^[a-z][a-z0-9_-]{0,31}$' || err "The user name is lower-case letters and digits"
+	[ ${#p} -ge 6 ] || err "Use a password of at least 6 characters"
+	have ksmbd.adduser || pkg_add ksmbd-utils
+	have ksmbd.adduser || err "ksmbd's user tool could not be installed"
+	ksmbd.adduser -a "$u" -p "$p" >/dev/null 2>&1 || ksmbd.adduser -u "$u" -p "$p" >/dev/null 2>&1 || err "The user could not be saved"
+	uci set home-ui.usb=usb; uci set home-ui.usb.user="$u"; uci commit home-ui
+	ok ;;
+
+# ---------------- mesh WiFi (802.11s) ----------------
+mesh-status)
+	json_init
+	full=0; pkgs_installed | grep -qE '^wpad(-mesh)?(-openssl|-mbedtls|-wolfssl)?$|^wpad-mesh' && full=1
+	pkgs_installed | grep -qE '^wpad-basic' || { have wpa_supplicant && full=1; }
+	json_add_boolean wpad_mesh $full
+	json_add_array radios
+	for r in $(uci -q show wireless | sed -n "s/^wireless\.\([^.=]*\)=wifi-device$/\1/p"); do
+		phy="$(ubus call network.wireless status 2>/dev/null | jsonfilter -e "@['$r'].config.path" 2>/dev/null)"
+		json_add_object ""; json_add_string name "$r"; json_add_string band "$(uci -q get wireless.$r.band)"
+		json_add_string channel "$(uci -q get wireless.$r.channel)"
+		json_add_boolean mesh_ok "$(iw list 2>/dev/null | grep -q 'mesh point' && echo 1 || echo 0)"
+		json_add_boolean uplink "$(sta_cfg "$r" && echo 1 || echo 0)"
+		json_close_object
+	done
+	json_close_array
+	json_add_array meshes
+	for s in $(uci -q show wireless | sed -n "s/^wireless\.\([^.=]*\)=wifi-iface$/\1/p"); do
+		[ "$(uci -q get wireless.$s.mode)" = mesh ] || continue
+		json_add_object ""; json_add_string section "$s"; json_add_string id "$(uci -q get wireless.$s.mesh_id)"
+		json_add_string radio "$(uci -q get wireless.$s.device)"
+		json_add_string code "$(mesh_code "$s")"
+		json_close_object
+	done
+	json_close_array
+	json_add_string role "$(uci -q get home-ui.mesh.role)"
+	mesh_members
+	json_dump ;;
+mesh-wpad)
+	# Swap the basic WiFi daemon for the full one (mesh needs it). Everything is downloaded
+	# BEFORE anything is removed: when this router's internet comes over WiFi (wwan), removing
+	# the daemon cuts the internet too, and nothing could be downloaded after that. A spare copy
+	# of the basic daemon is kept, so it can always be put back without the internet.
+	D="$RUN/wpadswap"; rm -rf "$D"; mkdir -p "$D/new" "$D/old"
+	fr="$(df -k /tmp 2>/dev/null | awk 'NR==2{print $4}')"
+	[ -z "$fr" ] || [ "$fr" -gt 4096 ] || err "Not enough free memory for the download; nothing was changed"
+	wpad_ok() { [ -x /usr/sbin/hostapd ] || [ -x /usr/sbin/wpad ]; }
+	if have apk; then
+		b="$(apk info 2>/dev/null | grep -E '^wpad-basic' | head -n1)"
+	else
+		b="$(opkg list-installed 2>/dev/null | cut -d' ' -f1 | grep -E '^wpad-basic' | head -n1)"
+	fi
+	[ -n "$b" ] || { pkgs_installed | grep -qE '^wpad(-mbedtls|-openssl|-wolfssl)?$' && ok; err "No basic WiFi daemon found to replace; nothing was changed"; }
+	f="wpad-mbedtls"; case "$b" in *openssl*) f=wpad-openssl ;; *wolfssl*) f=wpad-wolfssl ;; esac
+	# 1. download, while the internet still works
+	if have apk; then
+		apk update >/dev/null 2>&1 || err "The router has no internet right now; nothing was changed"
+		apk fetch -R -o "$D/new" "$f" >/dev/null 2>&1; ls "$D/new/$f"-[0-9]*.apk >/dev/null 2>&1 || err "$f could not be downloaded; nothing was changed"
+	else
+		opkg update >/dev/null 2>&1 || err "The router has no internet right now; nothing was changed"
+		# the libraries the full daemon needs go in first (they sit fine next to the basic one)
+		deps="$(opkg info "$f" 2>/dev/null | sed -n 's/^Depends: //p' | head -n1 | tr ',' '\n' | sed 's/^ *//; s/[ (].*//' | grep -v '^$')"
+		[ -n "$deps" ] && { opkg install $deps >/dev/null 2>&1 || err "The libraries for $f could not be installed; nothing was changed"; }
+		( cd "$D/new" && opkg download "$f" ) >/dev/null 2>&1; ls "$D/new/$f"_*.ipk >/dev/null 2>&1 || err "$f could not be downloaded; nothing was changed"
+	fi
+	# 2. a copy of every file of the basic daemon and the packages that only it uses, and of the
+	# package database: putting it back is then a file copy, with no download and no package
+	# server involved (3.4.4: the old way downloaded a spare from the server, which did not have the
+	# shared hostapd-common that removing the basic daemon took with it, nor this firmware's
+	# exact versions on a self-built firmware, so it could leave the router with no WiFi at all)
+	keep="$b"; for p in hostapd-common; do pkgs_installed | grep -qx "$p" && keep="$keep $p"; done
+	if have apk; then
+		for p in $keep; do apk info -L "$p" 2>/dev/null | grep -v ' contains:$' | grep -v '^$'; done | sed 's|^/||' > "$D/files"
+		dbs=""; for x in lib/apk/db etc/apk/world; do [ -e "/$x" ] && dbs="$dbs $x"; done
+	else
+		for p in $keep; do opkg files "$p" 2>/dev/null | grep '^/' ; done | sed 's|^/||' > "$D/files"
+		dbs="usr/lib/opkg"
+	fi
+	[ -s "$D/files" ] || err "Could not list the files of $b; nothing was changed"
+	( cd / && tar -czf "$D/backup.tgz" $(cat "$D/files") $dbs ) 2>/dev/null || err "Could not make a copy of $b; nothing was changed"
+	put_back() {
+		( cd / && tar -xzf "$D/backup.tgz" ) 2>/dev/null
+		wifi >/dev/null 2>&1
+		if wpad_ok; then log "mesh: $f failed to install ($1), $b put back from the copy"
+			err "The full WiFi daemon could not be installed ($1). The basic one was put back; WiFi works as before."
+		fi
+		log "mesh: $f failed ($1) and $b could not be put back; copy kept in $D"
+		err "The full WiFi daemon could not be installed ($1), and the basic one could not be put back. WiFi is off: connect with a cable and run: tar -xzf $D/backup.tgz -C / && wifi (do not restart the router first)"
+	}
+	# only the full daemon and the libraries the router does not have yet are installed: a newer
+	# libc or other core package from the server never replaces this firmware's own
+	inst="$(pkgs_installed)"; set --
+	for a in "$D"/new/*.apk "$D"/new/*.ipk; do [ -f "$a" ] || continue
+		n="$(basename "$a" | sed -E 's/[-_][0-9][^-_]*([-_]r[0-9]+)?(_[a-z0-9_-]+)?\.(apk|ipk)$//')"
+		[ "$n" = "$f" ] || ! echo "$inst" | grep -qx "$n" || continue
+		set -- "$@" "$a"
+	done
+	log "mesh: replacing $b with $f: $(for a in "$@"; do basename "$a"; done | tr '\n' ' ')"
+	# 3. swap, without the network
+	if have apk; then
+		apk del "$b" >/dev/null 2>&1
+		# the files came from this router's own package source a moment ago (apk fetch checks each
+		# against the signed package list); a single package file carries no signature of its own,
+		# so apk calls it untrusted without this
+		out="$(apk add --no-network --allow-untrusted "$@" 2>&1)" && wpad_ok || { apk del "$f" >/dev/null 2>&1; put_back "$(echo "$out" | grep -iE 'error|unable|missing|conflict' | head -n2 | tr '\n' ' ' | cut -c1-200)"; }
+	else
+		opkg remove "$b" >/dev/null 2>&1
+		out="$(opkg install "$@" 2>&1)" && wpad_ok || { opkg remove "$f" >/dev/null 2>&1; put_back "$(echo "$out" | grep -iE 'error|cannot|satisf' | head -n2 | tr '\n' ' ' | cut -c1-200)"; }
+	fi
+	wifi >/dev/null 2>&1
+	rm -rf "$D"
+	log "installed $f for mesh WiFi"
+	ok ;;
+mesh-create)
+	r="$2"; id="$3"; key="$4"
+	[ "$(uci -q get wireless.$r)" = wifi-device ] || err "No such radio"
+	echo "$id" | grep -qE '^[A-Za-z0-9_-]{1,32}$' || err "The mesh name is letters, digits, - or _"
+	[ ${#key} -ge 8 ] || err "Use a mesh password of at least 8 characters"
+	case "$key" in *"|"*) err "The mesh password cannot contain |" ;; esac
+	no_mesh_on_uplink "$r"
+	# 3.4.1: when this radio is also a WiFi client (wwan: the internet comes from another router's
+	# WiFi), the radio must stay on that router's channel; changing it cut the internet
+	sta="$(sta_on "$r")"
+	if [ -n "$sta" ]; then
+		ch="$(iw dev "$sta" info 2>/dev/null | awk '/channel/{print $2; exit}')"
+		[ -n "$ch" ] || err "This radio is also connected to another router's WiFi, which is not connected right now. Connect it first, or use another radio for the mesh."
+	else
+		ch="$(uci -q get wireless.$r.channel)"
+		[ "$ch" = auto ] || [ -z "$ch" ] && { case "$(uci -q get wireless.$r.band)" in 5g) ch=36 ;; 6g) ch=37 ;; *) ch=1 ;; esac; uci set wireless.$r.channel=$ch; }
+	fi
+	cp /etc/config/wireless "$RUN/wireless.before-mesh"
+	# 3.4.7: 160 MHz on 5 GHz overlaps radar channels (52-64, 100-128): the radio must listen and
+	# go quiet whenever radar might be there, which drops the mesh. 80 MHz is used for the mesh.
+	narrowed=""
+	if [ "$(uci -q get wireless.$r.band)" = 5g ] && [ "$(width_of "$r")" = 160 ]; then
+		hm="$(uci -q get wireless.$r.htmode)"; uci set wireless.$r.htmode="${hm%160}80"; narrowed=1
+	fi
+	s="home_ui_mesh_$r"
+	uci set wireless.$s=wifi-iface
+	uci set wireless.$s.device="$r"; uci set wireless.$s.mode=mesh; uci set wireless.$s.network=lan
+	uci set wireless.$s.mesh_id="$id"; uci set wireless.$s.encryption=sae; uci set wireless.$s.key="$key"
+	uci set wireless.$s.mesh_fwding=1; uci set wireless.$s.mesh_rssi_threshold=0; uci set wireless.$s.disabled=0
+	uci commit wireless
+	uci set home-ui.mesh=mesh; uci set home-ui.mesh.role=main; uci commit home-ui
+	wifi reload >/dev/null 2>&1
+	log "mesh $id created on $r (channel $ch)${sta:+, kept the channel of the WiFi uplink $sta}"
+	# safety: if the WiFi uplink does not come back within a minute, the mesh is undone
+	[ -n "$sta" ] && ( sleep 60
+		iw dev "$sta" link 2>/dev/null | grep -q '^Connected' && exit 0
+		sleep 30; iw dev "$sta" link 2>/dev/null | grep -q '^Connected' && exit 0
+		cp "$RUN/wireless.before-mesh" /etc/config/wireless; uci set home-ui.mesh.role=''; uci commit home-ui; wifi reload
+		log "mesh $id undone: the WiFi uplink $sta did not reconnect"
+		sleep 30; send "Mesh undone" "The mesh on $r stopped this router's WiFi internet connection, so it was removed again." ) >/dev/null 2>&1 &
+	# the join code is plain text (it carries the mesh password: share it like a WiFi password)
+	json_init; json_add_boolean ok 1; json_add_string code "$(mesh_code "$s")"
+	[ -n "$narrowed" ] && json_add_string note "This radio was at 160 MHz; it now uses 80 MHz, because 160 MHz here overlaps radar channels and the mesh would keep dropping. WiFi speed for very fast devices is a little lower."
+	[ -n "$sta" ] && json_add_string warning "This radio follows the channel of the WiFi your internet comes from (channel $ch). If that router changes its channel, the mesh routers lose each other: create the mesh again and give them the new join code. A mesh on a radio without a WiFi uplink, or a cable to the internet, avoids this."
+	json_dump ;;
+mesh-join)
+	code="$(printf '%s' "$2" | tr -d '\r\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"; r="$3"; ap="$4"
+	case "$code" in mesh1\|*) code="${code#mesh1|}" ;; *) err "That is not a Router Home mesh join code" ;; esac
+	id="$(echo "$code" | cut -d'|' -f1)"; key="$(echo "$code" | cut -d'|' -f2)"; ch="$(echo "$code" | cut -d'|' -f3)"; band="$(echo "$code" | cut -d'|' -f4)"; wd="$(echo "$code" | cut -d'|' -f5)"
+	wssid="$(unesc "$(echo "$code" | cut -d'|' -f6)")"; wkey="$(unesc "$(echo "$code" | cut -d'|' -f7)")"; wenc="$(echo "$code" | cut -d'|' -f8)"; same="${5:-1}"
+	[ -n "$id" ] && [ -n "$key" ] && [ -n "$ch" ] || err "That join code is not complete; copy it again from the main router"
+	[ "$(uci -q get wireless.$r)" = wifi-device ] || err "No such radio"
+	[ -n "$band" ] && [ "$(uci -q get wireless.$r.band)" != "$band" ] && err "The main router's mesh is on the $band band: choose this router's $band radio"
+	no_mesh_on_uplink "$r"
+	# 3.4.7: the same width as the main router (older join codes have none: left as it is)
+	case "$wd" in 20|40|80|160|320)
+		hm="$(uci -q get wireless.$r.htmode)"; pre="$(echo "$hm" | sed 's/[0-9+-]*$//')"
+		[ -n "$pre" ] || pre=HE; [ "$wd" -le 40 ] && [ "$pre" = VHT ] && pre=HT
+		uci set wireless.$r.htmode="$pre$wd" ;;
+	esac
+	uci set wireless.$r.channel="$ch"
+	s="home_ui_mesh_$r"
+	uci set wireless.$s=wifi-iface
+	uci set wireless.$s.device="$r"; uci set wireless.$s.mode=mesh; uci set wireless.$s.network=lan
+	uci set wireless.$s.mesh_id="$id"; uci set wireless.$s.encryption=sae; uci set wireless.$s.key="$key"
+	uci set wireless.$s.mesh_fwding=1; uci set wireless.$s.mesh_rssi_threshold=0; uci set wireless.$s.disabled=0
+	uci commit wireless
+	if [ "$ap" = 1 ]; then
+		# this router becomes an access point of the main one: it gets its address from the main router
+		# and hands out none itself (the original lan settings are kept to undo it)
+		uci set home-ui.mesh=mesh
+		uci set home-ui.mesh.lan_proto="$(uci -q get network.lan.proto)"; uci set home-ui.mesh.lan_ip="$(uci -q get network.lan.ipaddr)"
+		uci set home-ui.mesh.lan_mask="$(uci -q get network.lan.netmask)"
+		uci set home-ui.mesh.dhcp_ignore="$(uci -q get dhcp.lan.ignore)"
+		uci set home-ui.mesh.dhcp_v6="$(uci -q get dhcp.lan.dhcpv6)"; uci set home-ui.mesh.dhcp_ra="$(uci -q get dhcp.lan.ra)"
+		uci set network.lan.proto=dhcp; uci -q delete network.lan.ipaddr; uci -q delete network.lan.netmask
+		uci set dhcp.lan.ignore=1; uci set dhcp.lan.dhcpv6=disabled; uci set dhcp.lan.ra=disabled
+		uci commit network; uci commit dhcp
+	fi
+	# 3.4.8: the main router's WiFi name and password on this router's WiFi networks too (the
+	# originals are kept, Leave puts them back)
+	uci set home-ui.mesh=mesh
+	if [ "$same" = 1 ] && [ -n "$wssid" ]; then
+		for i in $(uci -q show wireless | sed -n "s/^wireless\.\([^.=]*\)=wifi-iface$/\1/p"); do
+			[ "$(uci -q get wireless.$i.mode)" = ap ] || continue
+			uci set "home-ui.mesh.ap_$i=$(esc "$(uci -q get wireless.$i.ssid)")|$(esc "$(uci -q get wireless.$i.key)")|$(uci -q get wireless.$i.encryption)"
+			uci set wireless.$i.ssid="$wssid"; uci set wireless.$i.encryption="${wenc:-psk2}"
+			if [ -n "$wkey" ]; then uci set wireless.$i.key="$wkey"; else uci -q delete wireless.$i.key; fi
+		done
+		uci commit wireless
+	fi
+	uci set home-ui.mesh=mesh; uci set home-ui.mesh.role=node; uci commit home-ui
+	log "joined mesh $id on $r (channel $ch)${ap:+, access point mode}"
+	( sleep 2; wifi reload; [ "$ap" = 1 ] && { /etc/init.d/network restart; /etc/init.d/dnsmasq restart; /etc/init.d/odhcpd restart; } ) >/dev/null 2>&1 &
+	# 3.4.6: safety net. If after 3 minutes this router has no mesh neighbour (or, as an access
+	# point, got no address from the main router), the join is undone: otherwise a router in access
+	# point mode that never reached the main one has no address at all and can't be opened.
+	( sleep 180
+		ifn="$(ubus call network.wireless status 2>/dev/null | jsonfilter -e "@.$r.interfaces[@.section='$s'].ifname" 2>/dev/null | head -n1)"
+		peers=0; [ -n "$ifn" ] && peers="$(iw dev "$ifn" station dump 2>/dev/null | grep -c '^Station')"
+		addr=1; [ "$ap" = 1 ] && { ubus call network.interface.lan status 2>/dev/null | jsonfilter -e '@["ipv4-address"][0].address' >/dev/null 2>&1 || addr=0; }
+		[ "$peers" -gt 0 ] && [ "$addr" = 1 ] && exit 0
+		log "mesh $id: no main router reached after 3 minutes (neighbours: $peers, address: $addr); joining undone"
+		"$0" mesh-leave ) >/dev/null 2>&1 &
+	ok ;;
+mesh-leave)
+	for s in $(uci -q show wireless | sed -n "s/^wireless\.\(home_ui_mesh_[^.=]*\)=wifi-iface$/\1/p"); do uci delete wireless.$s; done
+	uci commit wireless
+	if [ "$(uci -q get home-ui.mesh.role)" = node ] && [ -n "$(uci -q get home-ui.mesh.lan_proto)" ]; then
+		uci set network.lan.proto="$(uci -q get home-ui.mesh.lan_proto)"
+		back() { v="$(uci -q get home-ui.mesh.$1)"; if [ -n "$v" ]; then uci set "$2=$v"; else uci -q delete "$2"; fi; }
+		back lan_ip network.lan.ipaddr; back lan_mask network.lan.netmask
+		back dhcp_ignore dhcp.lan.ignore; back dhcp_v6 dhcp.lan.dhcpv6; back dhcp_ra dhcp.lan.ra
+		uci commit network; uci commit dhcp
+		( sleep 2; /etc/init.d/network restart; /etc/init.d/dnsmasq restart ) >/dev/null 2>&1 &
+	fi
+	# 3.4.8: this router's own WiFi names and passwords back
+	uci -q show home-ui.mesh | sed -n "s/^home-ui\.mesh\.ap_\([^=]*\)='\(.*\)'$/\1 \2/p" | while read -r i v; do
+		[ "$(uci -q get wireless.$i)" = wifi-iface ] || continue
+		uci set wireless.$i.ssid="$(unesc "$(echo "$v" | cut -d'|' -f1)")"
+		k="$(unesc "$(echo "$v" | cut -d'|' -f2)")"; if [ -n "$k" ]; then uci set wireless.$i.key="$k"; else uci -q delete wireless.$i.key; fi
+		e="$(echo "$v" | cut -d'|' -f3)"; if [ -n "$e" ]; then uci set wireless.$i.encryption="$e"; else uci -q delete wireless.$i.encryption; fi
+	done
+	uci commit wireless
+	uci -q delete home-ui.mesh; uci commit home-ui
+	( sleep 1; wifi reload ) >/dev/null 2>&1 &
+	ok ;;
+
+*) sed -n '2,24p' "$0"; exit 1 ;;
+esac

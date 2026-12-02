@@ -38,9 +38,10 @@ const More = (() => {
 				row({ icon: 'gauge', label: 'System monitoring', sub: 'Live CPU, memory, load and temperatures', href: '#/more/monitor' }),
 				row({ icon: 'storage', label: 'Storage', sub: 'Space used, mount points', href: '#/more/storage' }),
 				row({ icon: 'chart', label: 'Realtime charts', sub: 'Live traffic, CPU and memory graphs', href: '#/more/charts' }),
-				row({ icon: 'tools', label: 'Network tools', sub: 'Ping, traceroute, DNS lookup, routes and ARP', href: '#/more/tools' })),
+				row({ icon: 'tools', label: 'Network tools', sub: 'Ping, traceroute, DNS lookup, speed test, routes and ARP', href: '#/more/tools' })),
 			h('p', { class: 'hint', style: { margin: '6px 16px 0' } }, 'Internet settings (DNS, VPN, firewall, guest networks, data usage, mobile, security check) are under ',
 				h('a', { href: '#/network' }, 'Interfaces'), '.'),
+			typeof Plus !== 'undefined' ? Plus.moreRows() : null,
 			lbl('Hardware'),
 			group(
 				fan && fan.available ? row({ icon: 'fan', label: 'Fan', sub, onClick: () => openFan(() => call('home-ui', 'fan_status').then(f => { sub.textContent = fanSummary(f); })) }) :
@@ -193,7 +194,7 @@ const More = (() => {
 
 	/* ======================= network tools ======================= */
 	async function tools(page) {
-		const { h, seg, btn, busy, icon, toggle, every, sleep } = App;
+		const { h, seg, btn, busy, icon, toggle, every, sleep, call, fmt } = App;
 		head(page, 'Network tools');
 		if (needPlugin(page)) return;
 		const ifs = await Data.interfaces();
@@ -215,14 +216,16 @@ const More = (() => {
 		const form = h('div', { class: 'card' }, h('div', { class: 'card-head' }, h('span', { class: 'grow', id: 'tool-title' }, 'Ping a name or address')),
 			target, quick, opts, run);
 		const tablesBox = h('div', { hidden: true });
-		const tabs = seg([['ping', 'Ping'], ['trace', 'Traceroute'], ['lookup', 'DNS lookup'], ['tables', 'Routes & ARP']], tool, v => {
+		const speedBox = h('div', { hidden: true });
+		const tabs = seg([['ping', 'Ping'], ['trace', 'Traceroute'], ['lookup', 'DNS lookup'], ['speed', 'Speed test'], ['tables', 'Routes & ARP']], tool, v => {
 			tool = v;
-			form.hidden = v === 'tables'; result.hidden = v === 'tables'; tablesBox.hidden = v !== 'tables';
+			form.hidden = v === 'tables' || v === 'speed'; result.hidden = v === 'tables' || v === 'speed'; tablesBox.hidden = v !== 'tables'; speedBox.hidden = v !== 'speed';
 			opts.hidden = v !== 'ping' && v !== 'trace'; count.closest('.group').hidden = v !== 'ping';
 			form.querySelector('#tool-title').textContent = { ping: 'Ping a name or address', trace: 'Trace the route to a name or address', lookup: 'Look up a name' }[v] || '';
 			run.textContent = { ping: 'Start ping', trace: 'Start traceroute', lookup: 'Look up' }[v] || 'Start';
 			result.replaceChildren();
 			if (v === 'tables') drawTables();
+			if (v === 'speed') drawSpeed();
 		});
 		tabs.classList.add('scroll');
 		page.append(
@@ -230,8 +233,48 @@ const More = (() => {
 				h('span', { class: 'bub', style: { width: '42px', height: '42px', borderRadius: '50%', display: 'grid', placeItems: 'center', background: 'color-mix(in srgb, var(--good) 15%, transparent)', color: 'var(--good)' } }, icon('refresh')),
 				h('span', { style: { flex: 1 } }, h('div', { style: { fontWeight: 640 } }, 'Connection check'), h('div', { class: 'hint', style: { margin: 0 } }, 'Tests every step to the internet and fixes common problems')),
 				(c => { c.style.cssText = 'width:18px;height:18px;color:var(--muted);flex:none'; return c; })(icon('chev'))),
-			tabs, form, result, tablesBox);
+			tabs, form, result, tablesBox, speedBox);
 		run.textContent = 'Start ping';
+
+		/* ---- speed test: measured from the router, to a nearby server ---- */
+		async function runSpeed() {
+			const r = await call('home-ui', 'speedtest', {}).catch(() => null);
+			if (r && r.error) { App.toast(r.error === 'busy' ? 'Another test is still running' : r.error, { bad: true }); return; }
+			drawSpeed();
+		}
+		async function drawSpeed() {
+			const st = await call('home-ui', 'speedtest_status', {}).catch(() => null);
+			const s = st || { state: 'idle' };
+			const runBtn = btn('Run speed test', () => busy(runBtn, runSpeed));
+			runBtn.style.width = '100%';
+			const stage = s.state === 'running' ? ({ ping: 'Checking latency…', download: 'Measuring download…', upload: 'Measuring upload…' }[s.stage] || 'Testing…') : '';
+			const now = s.state === 'running' && s.stage === 'download' && s.down_bps ? fmt.rateText(s.down_bps)
+				: s.state === 'running' && s.stage === 'upload' && s.up_bps ? fmt.rateText(s.up_bps) : '';
+			speedBox.replaceChildren(
+				h('div', { class: 'card' },
+					h('div', { class: 'card-head' }, icon('gauge'), h('span', { class: 'grow' }, 'Speed test')),
+					h('p', { class: 'hint', style: { margin: '0 0 12px' } }, 'Measures your internet speed from the router itself, to a nearby Cloudflare server. One test uses about 35 MB of data.'),
+					runBtn,
+					s.state === 'running' ? h('div', { style: { display: 'flex', alignItems: 'center', gap: '10px', marginTop: '12px' } }, h('span', { class: 'spinner' }), h('span', stage + (now ? ' · ' + now : ''))) : null,
+					s.state === 'done' ? h('div', { class: 'stats', style: { marginTop: '14px' } },
+						h('div', h('div', { class: 'v' }, Math.round(s.ping_ms) + ' ms'), h('div', { class: 's' }, 'Ping')),
+						h('div', h('div', { class: 'v' }, fmt.rateText(s.down_bps)), h('div', { class: 's' }, 'Download')),
+						h('div', h('div', { class: 'v' }, fmt.rateText(s.up_bps)), h('div', { class: 's' }, 'Upload'))) : null,
+					s.state === 'done' && s.at ? h('p', { class: 'hint', style: { margin: '10px 0 0' } }, 'Tested ' + new Date(s.at * 1000).toLocaleString()) : null,
+					(() => {
+						/* earlier tests, newest first; the one already shown above is skipped */
+						const past = (s.history || []).filter(e => !(s.state === 'done' && s.at && +e.at === +s.at));
+						if (!past.length) return null;
+						return h('div', { style: { marginTop: '14px' } },
+							h('div', { class: 'hint', style: { margin: '0 0 4px' } }, 'Earlier tests'),
+							...past.map(e => h('div', { class: 'tbl-row' },
+								h('span', new Date((+e.at || 0) * 1000).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })),
+								h('span', { style: { color: 'var(--accent)', fontWeight: 600 } }, `↓ ${fmt.rateText(+e.down_bps || 0)} · ↑ ${fmt.rateText(+e.up_bps || 0)} · ${Math.round(+e.ping_ms || 0)} ms`))));
+					})(),
+					s.state === 'failed' ? App.note(s.message || 'The test did not work.', 'bad') : null,
+					s.state === 'failed' && /curl/.test(s.message || '') ? h('p', { class: 'hint', style: { margin: '10px 0 0' } }, 'Install curl from System settings → Software, then try again.') : null));
+			if (s.state === 'running') setTimeout(() => { if (tool === 'speed') drawSpeed(); }, 1000);
+		}
 
 		async function go() {
 			const t = target.value.trim();

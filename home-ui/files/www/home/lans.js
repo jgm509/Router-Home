@@ -76,6 +76,14 @@ const Lans = (() => {
 			await uci.add('firewall', 'rule', { name: `${id}: allow ping to the router`, src: id, proto: 'icmp', icmp_type: 'echo-request', family: 'ipv4', target: 'ACCEPT', home_ui_net: id });
 	}
 
+	/* dnsmasq builds its address ranges from the networks that are up when it
+	 * starts: restart it once a new or changed network is up, so it hands out
+	 * addresses there right away. */
+	async function restartDhcp() {
+		await App.sleep(4000);
+		await App.call('home-ui', 'restart_service', { name: 'dnsmasq' });
+	}
+
 	/* ---------- the page ---------- */
 	async function render(page) {
 		const { h, row, group, sectionTitle, explain, hint, note, btn } = App;
@@ -161,7 +169,9 @@ const Lans = (() => {
 					await uci.add('network', 'device', { type: 'bridge', name: br, bridge_empty: '1', ports: members.length ? members : undefined, home_ui_net: id }, `dev_${id}`);
 					await uci.add('network', 'interface', { proto: 'static', device: br, ipaddr: addr, netmask: '255.255.255.0', home_ui_net: '1', home_ui_kind: preset, home_ui_label: label }, id);
 					if (ports.length && lanBr) await uci.set('network', lanBr['.name'], { ports: lanPorts.filter(p => !ports.includes(p)) });
-					await uci.add('dhcp', 'dhcp', { interface: id, start: '100', limit: '150', leasetime: '12h' }, id);
+					// dhcpv4 'server': current OpenWrt's dnsmasq treats a DHCP
+					// section without it as turned off, and hands out no addresses
+					await uci.add('dhcp', 'dhcp', { interface: id, start: '100', limit: '150', leasetime: '12h', dhcpv4: 'server' }, id);
 					const zsec = await uci.add('firewall', 'zone', { name: id, network: [id], input: toRouter.checked ? 'ACCEPT' : 'REJECT', output: 'ACCEPT', forward: 'REJECT', home_ui_net: id });
 					const fw = await uci.load('firewall');
 					if (inet.checked) await uci.add('firewall', 'forwarding', { src: id, dest: 'wan' });
@@ -174,7 +184,7 @@ const Lans = (() => {
 						if (iso.checked) w.isolate = '1';
 						await uci.add('wireless', 'wifi-iface', w, `${id}_${r.name}`.replace(/[^a-z0-9_]/gi, '_'));
 					}
-					if (await uci.apply(`Creating ${label}… WiFi restarts for a moment`)) { close(); toast(`${label} is ready`); reload(); }
+					if (await uci.apply(`Creating ${label}… WiFi restarts for a moment`)) { await restartDhcp(); close(); toast(`${label} is ready`); reload(); }
 				}));
 				const radioRows = radioBoxes.map(x => row({ icon: 'wifi', label: x.r.bandName, sub: x.r.band === '6g' ? 'Only newer devices (WiFi 6E/7) see it' : null, right: x.t }));
 				body.replaceChildren(
@@ -244,6 +254,9 @@ const Lans = (() => {
 				await setForward(fw, 'lan', z.name, homeIn.checked);
 				await setForward(fw, z.name, 'lan', toHome.checked);
 				await setRouterAccess(fw, z, id, toRouter.checked);
+				// networks made before this fix: turn their DHCP on
+				const d = App.uci.sections(all.dhcp, 'dhcp').find(x => x.interface === id);
+				if (d && d.dhcpv4 !== 'server' && d.ignore !== '1') await uci.set('dhcp', d['.name'], { dhcpv4: 'server' });
 				if (wifi.length) {
 					if (!ssid.value.trim()) throw new Error('Enter a WiFi name');
 					const open = (w0.encryption || 'none') === 'none';
@@ -262,7 +275,7 @@ const Lans = (() => {
 						await uci.set('network', lanBr['.name'], { ports: lanWant });
 					}
 				}
-				if (await uci.apply('Saving… this network restarts for a moment')) { close(); reload(); }
+				if (await uci.apply('Saving… this network restarts for a moment')) { await restartDhcp(); close(); reload(); }
 			}));
 			const del = btn('Delete network', async () => {
 				if (!await confirm(`Delete ${n.home_ui_label || id}?`, 'Its WiFi, addresses and firewall settings are removed. Its wired ports go back to the home network.', 'Delete', true)) return;

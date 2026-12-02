@@ -1,0 +1,90 @@
+#!/bin/sh
+# Router Home speed test: latency, download and upload, measured from the
+# router itself to a nearby Cloudflare server.
+# Runs in the background (see rpcd/home-ui: speedtest); writes progress to
+# $RUN/speedtest.progress and the final result to $RUN/speedtest.json.
+# One test moves about 35 MB (25 MB down, 10 MB up).
+
+RUN=/tmp/home-ui
+[ -d "$RUN" ] || mkdir -p "$RUN" 2>/dev/null
+TMP="$RUN/speedtest.bin"
+
+fail() { printf '{"state":"failed","message":"%s"}\n' "$1" > "$RUN/speedtest.json"; rm -f "$RUN/speedtest.progress" "$TMP"; exit 0; }
+# a file's size in bytes; OpenWrt's BusyBox usually has no `stat`
+size() { [ -f "$1" ] && wc -c < "$1" | tr -d ' ' || echo 0; }
+prog() { printf '{"state":"running","stage":"%s"%s}\n' "$1" "$2" > "$RUN/speedtest.progress"; }
+
+command -v curl >/dev/null 2>&1 || fail "curl is not installed"
+
+# Cloudflare's test server answers 403 to requests that don't look like they
+# come from its own speed test page
+HDR_UA='User-Agent: Mozilla/5.0 (Router Home speed test)'
+HDR_REF='Referer: https://speed.cloudflare.com/'
+
+# why a curl transfer failed, in plain words: $1 = curl's exit code, $2 = HTTP status
+why() {
+	case "$1" in
+		6) echo "The router could not look up the test server's name. Check DNS." ;;
+		7|28) echo "The test server could not be reached in time. The connection may be too slow or blocked." ;;
+		35|60|77) echo "The secure connection to the test server failed. Install ca-bundle (System → Software) and check that the router's clock is right." ;;
+		*) case "$2" in
+			429) echo "The test server is busy (HTTP 429). Try again in a few minutes." ;;
+			403) echo "The test server refused the test (HTTP 403)." ;;
+			000|'') echo "The test server could not be reached (curl error $1)." ;;
+			*) echo "The test server answered with an error (HTTP $2, curl error $1)." ;;
+		esac ;;
+	esac
+}
+
+# ---------- latency ----------
+prog ping
+# the average from the summary line: BusyBox prints "round-trip min/avg/max =
+# 9.1/10.2/11.3 ms", iputils "rtt min/avg/max/mdev = …": the 2nd number either way
+avg="$(ping -c 4 -W 2 1.1.1.1 2>/dev/null | sed -n 's/.*= *[0-9.]*\/\([0-9.]*\)\/.*/\1/p')"
+[ -n "$avg" ] || fail "The test could not reach the internet. Check the connection and try again."
+
+# ---------- download (25 MB, live speed while it runs) ----------
+prog download
+rm -f "$TMP"
+start="$(date +%s)"
+# curl measures the speed itself (to the millisecond): the shell's clock only
+# counts whole seconds, which is far too coarse on a fast line
+curl -s -H "$HDR_UA" -H "$HDR_REF" -o "$TMP" -w '%{http_code} %{speed_download}' --max-time 30 'https://speed.cloudflare.com/__down?bytes=25000000' > "$RUN/speedtest.down" 2>/dev/null &
+cpid=$!
+last=0; lastt="$start"
+while kill -0 $cpid 2>/dev/null; do
+	sleep 1
+	sz="$(size "$TMP")"
+	now="$(date +%s)"; dt=$((now - lastt))
+	if [ "$dt" -gt 0 ] && [ "$sz" -gt "$last" ]; then
+		printf '{"state":"running","stage":"download","down_bps":%s}\n' "$(( (sz - last) * 8 / dt ))" > "$RUN/speedtest.progress"
+	fi
+	last="$sz"; lastt="$now"
+done
+wait $cpid; rc=$?
+end="$(date +%s)"
+got="$(size "$TMP")"
+read code dl < "$RUN/speedtest.down" 2>/dev/null; rm -f "$RUN/speedtest.down"
+# 28 = --max-time reached: fine on a slow line as long as enough came in
+[ "$code" = 200 ] && [ "$got" -gt 1000000 ] || fail "Download test: $(why "$rc" "$code")"
+dl="${dl%.*}"
+case "$dl" in ''|*[!0-9]*) secs=$((end - start)); [ "$secs" -gt 0 ] || secs=1; down_bps=$((got * 8 / secs)) ;;
+*) down_bps=$((dl * 8)) ;; esac
+
+# ---------- upload (10 MB) ----------
+prog upload
+head -c 10000000 /dev/zero > "$TMP" 2>/dev/null
+out="$(curl -s -H "$HDR_UA" -H "$HDR_REF" -H 'Content-Type: application/octet-stream' -o /dev/null -w '%{http_code} %{speed_upload}' --max-time 30 -X POST --data-binary @"$TMP" 'https://speed.cloudflare.com/__up' 2>/dev/null)"; rc=$?
+code="${out%% *}"; up="${out#* }"
+up_bps="${up%.*}"; case "$up_bps" in ''|*[!0-9]*) up_bps=0 ;; *) up_bps=$((up_bps * 8)) ;; esac
+case "$code" in 2??) ;; *) up_bps=0 ;; esac
+[ "$up_bps" -gt 0 ] || fail "Upload test: $(why "$rc" "$code")"
+
+printf '{"state":"done","ping_ms":%s,"down_bps":%s,"up_bps":%s,"at":%s}\n' "$avg" "$down_bps" "$up_bps" "$(date +%s)" > "$RUN/speedtest.json"
+# keep the last 10 results (one JSON object per line) for the history on the
+# Speed test page and the dashboard
+HIST=/etc/home-ui/speedtest-history.json
+mkdir -p /etc/home-ui 2>/dev/null
+printf '{"ping_ms":%s,"down_bps":%s,"up_bps":%s,"at":%s}\n' "$avg" "$down_bps" "$up_bps" "$(date +%s)" >> "$HIST" 2>/dev/null
+tail -n 10 "$HIST" > "$HIST.tmp" 2>/dev/null && mv "$HIST.tmp" "$HIST" 2>/dev/null
+rm -f "$RUN/speedtest.progress" "$TMP"

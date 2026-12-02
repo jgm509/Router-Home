@@ -6,7 +6,7 @@
 #   update-check install   download the latest release, check it and install it
 #
 # A downloaded release must match the sha256 GitHub lists for it and, once
-# /usr/share/home-ui/release.pub exists, carry a home-ui.tar.gz.sig made with
+# /usr/share/home-ui/release.pub exists, carry a home-ui[-x.y[.z]].tar.gz.sig made with
 # that key (usign). The key comes from the installed Router Home, never from the
 # download, so a release can only replace Router Home if it was signed by the
 # same person who signed the installed one.
@@ -99,10 +99,13 @@ json_add_string name "$(jsonfilter -i "$T" -e '@.name' 2>/dev/null)"
 json_add_string notes "$(jsonfilter -i "$T" -e '@.body' 2>/dev/null | head -c 4000)"
 json_add_string published "$(jsonfilter -i "$T" -e '@.published_at' 2>/dev/null | cut -c1-10)"
 json_add_string url "$(jsonfilter -i "$T" -e '@.html_url' 2>/dev/null)"
+# the release file: home-ui.tar.gz, or with its version in the name (home-ui-3.4.tar.gz,
+# home-ui-3.4.0.tar.gz, home-ui-v3.4.0.tar.gz); its signature is the same name + .sig
+AN="$(jsonfilter -i "$T" -e '@.assets[*].name' 2>/dev/null | grep -xE 'home-ui(-v?[0-9]+(\.[0-9]+){1,2})?\.tar\.gz' | sort -r | head -n1)"
 # the files' API addresses ("url"), not their github.com links: see fetch()
-json_add_string asset "$(jsonfilter -i "$T" -e '@.assets[@.name="home-ui.tar.gz"].url' 2>/dev/null)"
-json_add_string digest "$(jsonfilter -i "$T" -e '@.assets[@.name="home-ui.tar.gz"].digest' 2>/dev/null)"
-SIGURL=$(jsonfilter -i "$T" -e '@.assets[@.name="home-ui.tar.gz.sig"].url' 2>/dev/null)
+json_add_string asset "$([ -n "$AN" ] && jsonfilter -i "$T" -e "@.assets[@.name='$AN'].url" 2>/dev/null)"
+json_add_string digest "$([ -n "$AN" ] && jsonfilter -i "$T" -e "@.assets[@.name='$AN'].digest" 2>/dev/null)"
+SIGURL=$([ -n "$AN" ] && jsonfilter -i "$T" -e "@.assets[@.name='$AN.sig'].url" 2>/dev/null)
 json_add_string sig "$SIGURL"
 json_add_boolean signed "$([ -n "$SIGURL" ] && echo 1 || echo 0)"
 json_dump > "$CACHE.$$" && mv "$CACHE.$$" "$CACHE"

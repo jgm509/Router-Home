@@ -1,0 +1,2 @@
+# Router Home: vnStat's traffic history (moved here from /var, which is in memory)
+/etc/vnstat/

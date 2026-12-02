@@ -1,0 +1,205 @@
+#!/bin/sh
+# Router Home: firmware updates built for this router by OpenWrt's
+# Attended Sysupgrade server (the service behind luci-app-attendedsysupgrade
+# and owut): https://sysupgrade.openwrt.org
+#
+#   asu check          what is installed, and the newest release of this branch and the next one
+#   asu build <ver>    ask the server for an image of <ver> with this router's apps, wait for it,
+#                      download it to /tmp/firmware.bin and check its sha256 (a background job:
+#                      progress in /tmp/home-ui/asu.progress, the end in /tmp/home-ui/asu.json)
+#
+# The page then installs /tmp/firmware.bin through the usual firmware update (validate, save the
+# apps for "Keep apps", sysupgrade keeping settings). Nothing is flashed here.
+
+. /usr/share/libubox/jshn.sh
+RUN=/tmp/home-ui
+mkdir -p "$RUN"
+SERVER="$(uci -q get home-ui.asu.server)"; SERVER="${SERVER:-https://sysupgrade.openwrt.org}"
+OUT=/tmp/firmware.bin
+VER="$(cat /usr/share/home-ui/version 2>/dev/null)"
+
+have() { command -v "$1" >/dev/null 2>&1; }
+pm() { if have apk; then echo apk; else echo opkg; fi; }
+
+need_curl() {
+	have curl && return 0
+	if [ "$(pm)" = apk ]; then apk update >/dev/null 2>&1; apk add curl >/dev/null 2>&1
+	else opkg update >/dev/null 2>&1; opkg install curl >/dev/null 2>&1; fi
+	have curl
+}
+
+get() {	# get <url> <file>: 0 when it answered 2xx; HTTP code in $CODE
+	CODE="$(curl -sSL -m 60 -A "RouterHome/$VER" -H 'Accept: application/json' -o "$2" -w '%{http_code}' "$1" 2>/dev/null)"
+	case "$CODE" in 2*) return 0 ;; esac
+	return 1
+}
+
+board() {
+	B="$(ubus call system board 2>/dev/null)"
+	CUR="$(echo "$B" | jsonfilter -e '@.release.version')"
+	TARGET="$(echo "$B" | jsonfilter -e '@.release.target')"
+	BOARD="$(echo "$B" | jsonfilter -e '@.board_name')"
+	# the server's profile names are the board name with ',' as '_' (as owut and auc send it)
+	PROFILE="$(echo "$BOARD" | tr ',' '_')"
+	REV="$(echo "$B" | jsonfilter -e '@.release.revision')"
+}
+
+# the version as numbers: 24.10.4 -> 24 10 4; rc and SNAPSHOT handled by the caller
+vnum() { echo "$1" | sed 's/-rc.*//; s/[^0-9.]//g' | awk -F. '{ printf "%d", $1 * 1000000 + $2 * 1000 + $3 }'; }
+
+progress() { printf '{"state":"running","step":"%s"}\n' "$1" > "$RUN/asu.progress"; }
+finish() {	# finish <json>
+	echo "$1" > "$RUN/asu.json"
+	rm -f "$RUN/asu.progress"
+	exit 0
+}
+fail() { json_init; json_add_string state failed; json_add_string error "$1"; finish "$(json_dump)"; }
+
+# what the user installed (not the firmware's defaults): apk's world file, or opkg's "user installed"
+user_packages() {
+	if [ -f /etc/apk/world ]; then
+		sed 's/[<>=~].*//' /etc/apk/world
+	else
+		awk '/^Package:/{p=$2} /^Status:.*user installed/{print p}' /usr/lib/opkg/status 2>/dev/null
+	fi | grep -v '^$' | grep -vE '^(home-ui|burrow|burrow-.*|luci-app-burrow|kernel|libc|base-files)$' \
+	   | grep -vE '^lib.*[0-9]{8}$|^lib.*[-_.]?[0-9]+$' | sort -u | clean_variants
+}
+
+# 3.4.1: libraries carry their ABI version in the name (libubox20261103); the server picks the
+# libraries itself, so they are not sent. Of packages that replace each other, only one is sent.
+clean_variants() {
+	L="$(cat)"
+	has() { echo "$L" | grep -qx "$1"; }
+	if echo "$L" | grep -qE '^wpad(-mbedtls|-openssl|-wolfssl)?$'; then L="$(echo "$L" | grep -vE '^wpad-basic')"; fi
+	full="$(echo "$L" | grep -E '^wpad(-mbedtls|-openssl|-wolfssl)?$' | head -n1)"
+	[ -n "$full" ] && L="$(echo "$L" | grep -vE '^wpad(-mbedtls|-openssl|-wolfssl)?$'; echo "$full")"
+	has dnsmasq-full && L="$(echo "$L" | grep -vx dnsmasq)"
+	echo "$L" | grep -v '^$' | sort -u
+}
+
+case "$1" in
+check)
+	need_curl || { echo '{"error":"curl could not be installed; the router needs internet for this"}'; exit 0; }
+	board
+	T="$RUN/asu-overview.json"
+	get "$SERVER/api/v1/overview" "$T" || { echo "{\"error\":\"the update server did not answer (HTTP ${CODE:-?})\"}"; exit 0; }
+	json_init
+	json_add_string current "$CUR"
+	json_add_string revision "$REV"
+	json_add_string target "$TARGET"
+	json_add_string profile "$PROFILE"
+	json_add_string server "$SERVER"
+	# every stable version the server builds, newest first
+	json_add_array versions
+	branch_cur="$(echo "$CUR" | cut -d. -f1-2)"
+	newer=""
+	for v in $(jsonfilter -i "$T" -e '@.latest[*]' 2>/dev/null) $(jsonfilter -i "$T" -e '@.branches[*].versions[*]' 2>/dev/null); do
+		echo "$v"
+	done | grep -v SNAPSHOT | sort -u | while read -r v; do printf '%s %s\n' "$(vnum "$v")" "$v"; done | sort -r | awk '{print $2}' > "$RUN/asu-versions"
+	while read -r v; do json_add_string "" "$v"; done < "$RUN/asu-versions"
+	json_close_array
+	case "$CUR" in
+	*SNAPSHOT*)
+		json_add_boolean snapshot 1
+		json_add_string latest_same_branch "$CUR"
+		# 3.4.1: the stable release too (going from a snapshot to a release)
+		stable="$(grep -v -- '-rc' "$RUN/asu-versions" | head -n1)"
+		[ -n "$stable" ] && { json_add_string latest "$stable"; json_add_string newer_branch "$stable"; }
+		;;
+	*)
+		json_add_boolean snapshot 0
+		same="$(grep "^$branch_cur\." "$RUN/asu-versions" | grep -v -- '-rc' | head -n1)"
+		next="$(grep -v -- '-rc' "$RUN/asu-versions" | head -n1)"
+		json_add_string latest_same_branch "$same"
+		json_add_string latest "$next"
+		[ -n "$same" ] && [ "$(vnum "$same")" -gt "$(vnum "$CUR")" ] && newer="$same"
+		[ -n "$next" ] && [ "$(vnum "$next")" -gt "$(vnum "$CUR")" ] && [ "$next" != "$same" ] && json_add_string newer_branch "$next"
+		;;
+	esac
+	json_add_string newer "$newer"
+	json_add_int packages "$(user_packages | wc -l)"
+	json_dump
+	;;
+
+build)
+	WANT="$2"
+	case "$WANT" in ''|*[!0-9A-Za-z.-]*) fail "invalid version" ;; esac
+	need_curl || fail "curl could not be installed; the router needs internet for this"
+	board
+	[ -n "$TARGET" ] && [ -n "$PROFILE" ] || fail "the router's target and model could not be read"
+	progress "Asking the update server for $WANT…"
+	REQ="$RUN/asu-req.json"
+	mkreq() {	# mkreq with|without
+		json_init
+		json_add_string version "$WANT"
+		json_add_string target "$TARGET"
+		json_add_string profile "$PROFILE"
+		json_add_string client "router-home/$VER"
+		json_add_boolean diff_packages 0
+		json_add_array packages
+		[ "$1" = with ] && for p in $(user_packages); do json_add_string "" "$p"; done
+		json_close_array
+		json_dump > "$REQ"
+	}
+	post() {
+		CODE="$(curl -sSL -m 90 -A "RouterHome/$VER" -H 'Content-Type: application/json' -H 'Accept: application/json' \
+			-d @"$REQ" -o "$RUN/asu-build.json" -w '%{http_code}' "$SERVER/api/v1/build" 2>/dev/null)"
+	}
+	mkreq with; post
+	APPS=with
+	# a package the server does not have (installed from elsewhere): build the plain firmware; the
+	# apps come back through "Keep apps" after the update
+	case "$CODE" in 4*|5*)
+		DETAIL="$(jsonfilter -i "$RUN/asu-build.json" -e '@.detail' 2>/dev/null | head -c 300)"
+		progress "Some apps are not on the server; building the firmware without them…"
+		mkreq without; post; APPS=without ;;
+	esac
+	HASH="$(jsonfilter -i "$RUN/asu-build.json" -e '@.request_hash' 2>/dev/null)"
+	n=0
+	while :; do
+		case "$CODE" in
+		200) break ;;
+		202) ;;
+		*)
+			DETAIL="$(jsonfilter -i "$RUN/asu-build.json" -e '@.detail' 2>/dev/null | head -c 300)"
+			# the build failed on the app list: build the plain firmware (apps come back with Keep apps)
+			if [ "$APPS" = with ]; then
+				progress "The server could not add some apps; building the firmware without them…"
+				mkreq without; post; APPS=without
+				HASH="$(jsonfilter -i "$RUN/asu-build.json" -e '@.request_hash' 2>/dev/null)"
+				n=0; continue
+			fi
+			fail "the update server refused the build (HTTP $CODE): $DETAIL" ;;
+		esac
+		[ -n "$HASH" ] || fail "the update server gave no build number"
+		n=$((n + 1)); [ $n -gt 180 ] && fail "the build took more than 15 minutes; try again later"
+		st="$(jsonfilter -i "$RUN/asu-build.json" -e '@.imagebuilder_status' -e '@.detail' 2>/dev/null | head -n1)"
+		progress "The server is building the firmware for this router… ${st:+($st) }$((n * 5)) s"
+		sleep 5
+		get "$SERVER/api/v1/build/$HASH" "$RUN/asu-build.json"
+	done
+	# the sysupgrade image (or the only image there is)
+	R="$RUN/asu-build.json"
+	BIN="$(jsonfilter -i "$R" -e '@.bin_dir')"
+	NAME="$(jsonfilter -i "$R" -e '@.images[@.type="sysupgrade"].name' | head -n1)"
+	SHA="$(jsonfilter -i "$R" -e '@.images[@.type="sysupgrade"].sha256' | head -n1)"
+	[ -n "$NAME" ] || { NAME="$(jsonfilter -i "$R" -e '@.images[0].name')"; SHA="$(jsonfilter -i "$R" -e '@.images[0].sha256')"; }
+	[ -n "$NAME" ] && [ -n "$BIN" ] || fail "the server built no image for this router"
+	progress "Downloading $NAME…"
+	rm -f "$OUT"
+	curl -sSLf -m 900 -A "RouterHome/$VER" -o "$OUT" "$SERVER/store/$BIN/$NAME" 2>/dev/null || fail "the firmware could not be downloaded"
+	[ -n "$SHA" ] && [ "$(sha256sum "$OUT" | cut -d' ' -f1)" != "$SHA" ] && { rm -f "$OUT"; fail "the downloaded firmware is damaged (wrong checksum); try again"; }
+	json_init
+	json_add_string state done
+	json_add_string version "$WANT"
+	json_add_string file "$NAME"
+	json_add_int size "$(wc -c < "$OUT")"
+	json_add_boolean with_apps "$([ "$APPS" = with ] && echo 1 || echo 0)"
+	[ -n "$DETAIL" ] && json_add_string apps_note "$DETAIL"
+	finish "$(json_dump)"
+	;;
+
+*)
+	echo '{"error":"usage: asu check | build <version>"}'
+	;;
+esac

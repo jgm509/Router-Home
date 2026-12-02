@@ -103,7 +103,9 @@ autoinstall)
 		if [ -f "$DIR/$id/addon.json" ]; then
 			cv="$(jsonfilter -i "$DIR/$id/addon.json" -e '@.version' 2>/dev/null)"
 			[ "$cv" = "$nv" ] && continue
-			[ "$(printf '%s\n%s\n' "$cv" "$nv" | sort -V 2>/dev/null | tail -n1)" = "$nv" ] || continue
+			# only newer versions (BusyBox sort has no -V, so compare part by part)
+			echo "$nv $cv" | awk '{ n = split($1, a, "."); m = split($2, b, "."); k = n > m ? n : m
+				for (i = 1; i <= k; i++) { x = a[i] + 0; y = b[i] + 0; if (x != y) exit !(x > y) } exit 1 }' || continue
 		fi
 		"$0" install "$f" >/dev/null 2>&1 && logger -t home-ui "add-on $id $nv set up for $board"
 	done

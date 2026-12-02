@@ -113,18 +113,26 @@ const Data = (() => {
 	}
 
 	const PAUSE_PREFIX = 'Pause internet';
+	/* person pause rules are named "Pause person: <name>" (see people.js) */
+	const PERSON_PREFIX = 'Pause person';
 
 	/* every device the router knows about on the home network */
 	async function clients(opts) {
-		const [radios, leases, hints, dhcp, fw, neigh, ifaces] = await Promise.all([
+		const [radios, leases, hints, dhcp, fw, neigh, ifaces, homeui] = await Promise.all([
 			(opts && opts.radios) ? opts.radios : wireless(),
 			call('luci-rpc', 'getDHCPLeases', { family: 0 }),
 			call('luci-rpc', 'getHostHints'),
 			uci.load('dhcp'),
 			uci.load('firewall'),
 			call('home-ui', 'neigh'),
-			(opts && opts.ifaces) ? opts.ifaces : interfaces()
+			(opts && opts.ifaces) ? opts.ifaces : interfaces(),
+			uci.load('home-ui').catch(() => ({}))
 		]);
+		/* which person each device belongs to, if any */
+		const personOf = {};
+		for (const p of uci.sections(homeui, 'person')) {
+			for (const m of [].concat(p.mac || [])) personOf[String(m).toLowerCase()] = p.name || 'Unnamed person';
+		}
 		const lanDevs = ifaces.filter(i => i.interface === 'lan' || (i.interface || '').startsWith('lan')).map(i => i.l3_device || i.device).filter(Boolean);
 		const devs = {};
 		const get = mac => {
@@ -174,7 +182,7 @@ const Data = (() => {
 		})));
 
 		for (const rule of uci.sections(fw, 'rule')) {
-			if (!(rule.name || '').startsWith(PAUSE_PREFIX)) continue;
+			if (!(rule.name || '').startsWith(PAUSE_PREFIX) && !(rule.name || '').startsWith(PERSON_PREFIX)) continue;
 			for (const m of [].concat(rule.src_mac || [])) {
 				const d = devs[m.toLowerCase()];
 				if (d) d.pause.push(rule);
@@ -187,6 +195,8 @@ const Data = (() => {
 			if (!d.wifi && d.kind === 'devices') d.kind = 'cable';
 			d.paused = d.pause.some(r => r.enabled !== '0');
 			d.scheduled = d.pause.some(r => r.enabled !== '0' && (r.start_time || r.weekdays));
+			d.person = personOf[d.mac] || null;
+			d.personPause = d.pause.filter(r => (r.name || '').startsWith(PERSON_PREFIX));
 			return d;
 		});
 		list.sort((a, b) => (b.online - a.online) || a.label.localeCompare(b.label));
@@ -212,5 +222,90 @@ const Data = (() => {
 		none: 'Unmanaged', '6in4': 'IPv6 tunnel', relay: 'Relay bridge', wwan: 'WiFi client'
 	};
 
-	return { wireless, interfaces, uplink, clients, connText, signalBars, isModemProto, BAND_NAME, PROTO_NAME, PAUSE_PREFIX, kindOfName };
+	/* Live per-device rates from nlbwmon's cumulative counters.
+	 * nlbwmon only refreshes about every 30 s, so the rate is measured over
+	 * the last ~60 s of samples, not between two ticks: that keeps the number
+	 * steady instead of jumping between 0 and a spike. Returns
+	 * { hasNlbw, ready, rates: { mac: { down, up } } } in bits per second. */
+	let rateHist = [];
+	async function liveRates() {
+		let u = null;
+		try { u = await call('home-ui', 'rates', {}); } catch (e) { }
+		if (!u || !u.nlbw) return { hasNlbw: false, rates: {} };
+		const cols = (u.devices && u.devices.columns) || [];
+		const ci = n => cols.indexOf(n);
+		const now = Date.now();
+		const totals = {};
+		for (const r of (u.devices && u.devices.data) || []) {
+			const mac = String(r[ci('mac')] || '').toLowerCase();
+			if (!mac || mac === '00:00:00:00:00:00') continue;
+			totals[mac] = { down: +r[ci('rx_bytes')] || 0, up: +r[ci('tx_bytes')] || 0 };
+		}
+		rateHist.push({ t: now, totals });
+		rateHist = rateHist.filter(s => now - s.t <= 90000);
+		/* oldest sample at least ~50 s back; with a 20 s tick that is 3 samples */
+		let old = null;
+		for (const s of rateHist) { if (now - s.t >= 50000) { old = s; break; } }
+		if (!old) old = rateHist[0];
+		const rates = {};
+		const latest = rateHist[rateHist.length - 1];
+		if (old && old !== latest) {
+			const dt = (now - old.t) / 1000;
+			if (dt > 0) for (const mac in totals) {
+				const o = old.totals[mac];
+				if (!o) continue;
+				/* a new accounting period resets the counters: ignore the jump */
+				const dd = Math.max(0, totals[mac].down - o.down), du = Math.max(0, totals[mac].up - o.up);
+				if (dd || du) rates[mac] = { down: dd * 8 / dt, up: du * 8 / dt };
+			}
+		}
+		// ready: two samples far enough apart to measure (the first call has only one)
+		return { hasNlbw: true, ready: !!(old && old !== latest), rates };
+	}
+
+	/* live speed of every WiFi device, from the WiFi driver's byte counters:
+	 * call it every few seconds; each call measures since the previous one.
+	 * { ready, rates: { mac: { down, up } } } in bits per second */
+	let staPrev = null;
+	async function wifiRates() {
+		let u = null;
+		try { u = await call('home-ui', 'stations', {}); } catch (e) { }
+		const st = (u && u.stations) || {};
+		const now = Date.now(), rates = {};
+		const prev = staPrev;
+		staPrev = { t: now, st };
+		if (!prev || now - prev.t < 500 || now - prev.t > 30000) return { ready: false, rates };
+		const dt = (now - prev.t) / 1000;
+		for (const mac in st) {
+			const o = prev.st[mac]; if (!o) continue;
+			/* the router's tx is what the device downloads */
+			rates[mac] = { down: Math.max(0, st[mac][1] - o[1]) * 8 / dt, up: Math.max(0, st[mac][0] - o[0]) * 8 / dt };
+		}
+		return { ready: true, rates };
+	}
+
+	/* WiFi devices live (wifiRates), devices on a cable from nlbwmon (slower):
+	 * nlbw = the last liveRates() result */
+	function mergeRates(list, wifi, nlbw) {
+		for (const d of list) {
+			const r = d.wifi && wifi && wifi.ready ? wifi.rates[d.mac] : (nlbw && nlbw.rates[d.mac]);
+			d.rateDown = r ? r.down : 0; d.rateUp = r ? r.up : 0;
+		}
+	}
+
+	/* install a package from the allowed list (rpcd pkg_install) and wait for it */
+	async function install(name) {
+		const r = await App.rpc('home-ui', 'pkg_install', { name });
+		if (r && r.error) throw new Error(r.error === 'busy' ? 'Another install is still running' : r.error);
+		App.toast(`Installing ${name}…`, { sticky: true });
+		for (let i = 0; i < 150; i++) {
+			await App.sleep(2000);
+			const s = await App.call('home-ui', 'pkg_status').catch(() => null);
+			if (s && s.state === 'done') { App.toast('Installed'); return; }
+			if (s && s.state === 'failed') throw new Error(s.message || 'The install did not work.');
+		}
+		throw new Error('Still installing. Check again in a minute.');
+	}
+
+	return { install, wireless, interfaces, uplink, clients, connText, signalBars, isModemProto, BAND_NAME, PROTO_NAME, PAUSE_PREFIX, PERSON_PREFIX, kindOfName, liveRates, wifiRates, mergeRates };
 })();

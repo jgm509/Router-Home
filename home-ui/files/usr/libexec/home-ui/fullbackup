@@ -153,7 +153,7 @@ build() {	# destination restore dir
 	if [ -d /overlay/upper ]; then
 		( cd /overlay/upper && find . -xdev \( -type f -o -type l \) | sed 's#^\.##' ) > "$WORK/upper"
 	else
-		find /etc/tailscale /etc/protonvpn /etc/status-led* /usr/sbin/status-led /etc/init.d/status-led \( -type f -o -type l \) 2>/dev/null > "$WORK/upper"
+		find /etc/tailscale /etc/burrow /etc/status-led* /usr/sbin/status-led /etc/init.d/status-led \( -type f -o -type l \) 2>/dev/null > "$WORK/upper"
 	fi
 	for f in $HOMEUI_FILES; do echo "$f"; done > "$WORK/homeui.paths"
 	awk 'NR==FNR{o[$0]=1;next} !($0 in o)' "$WORK/owned" "$WORK/upper" | grep -Ev \

@@ -422,16 +422,26 @@ const Firewall = (() => {
 	/* ======================= security check ======================= */
 
 	async function securityChecks() {
-		const { uci, call } = App;
-		const [all, wl, db, up, sec] = await Promise.all([loadAll({ devices: false }), uci.load('wireless'), uci.load('dropbear'), uci.load('upnpd'), call('home-ui', 'security_info')]);
+		const { uci, call, rpc } = App;
+		const [all, wl, db, up, sec, upd, aghInfo] = await Promise.all([loadAll({ devices: false }), uci.load('wireless'), uci.load('dropbear'), uci.load('upnpd'), call('home-ui', 'security_info'), call('home-ui', 'update_check', {}).catch(() => null), call('home-ui', 'agh', { action: 'info' }).catch(() => null)]);
 		const out = [];
 		const add = (level, title, text, fix, extra) => out.push(Object.assign({ level, title, text, fix }, extra || {}));
 		const zs = zones(all);
 		const wan = zs.find(z => z.name === 'wan');
 		const lanNets = list((zs.find(z => z.name === 'lan') || {}).network);
 
+		/* a newer Router Home is available */
+		if (upd && upd.newer) add('tip', `Router Home ${upd.latest} is available`, `You have ${upd.current}. New features and fixes.`, { label: 'See update', href: '#/system' });
+
+		/* AdGuard Home installed and running, but protection is off */
+		if (aghInfo && aghInfo.installed && aghInfo.running && aghInfo.signed_in) {
+			const st = await rpc('home-ui', 'agh', { action: 'call', method: 'GET', path: '/control/status' }).catch(() => null);
+			if (st && !st.error && st.data && st.data.protection_enabled === false)
+				add('warn', 'AdGuard Home is off', 'Ads and blocked sites are getting through right now.', { label: 'Turn it on', href: '#/network/adguard' });
+		}
+
 		if (sec && sec.root_password === false)
-			add('bad', 'No admin password', 'Anyone on your network can open the settings and SSH without a password.', { label: 'Set a password', run: () => openPassword() });
+			add('bad', 'No admin password', 'Anyone on your network can open the settings and SSH without a password.', { label: 'Set a password', run: () => openPassword(), form: true });
 		else if (sec) add('ok', 'Admin password is set');
 
 		if (!wan) add('warn', 'No internet zone', 'There is no zone named “wan”. Check that your internet connection is protected by the firewall.');
@@ -477,6 +487,8 @@ const Firewall = (() => {
 				else if (enc === 'none') add('info', `“${w.ssid}” is open`, 'It\'s on a separate network, so that\'s fine for guests, but traffic on it is not encrypted.');
 			} else if (/^(psk|psk-mixed|wep)/.test(enc) && !/psk2|sae/.test(enc) || /wep/.test(enc))
 				add('warn', `“${w.ssid}” uses old security`, 'WEP and WPA (version 1) can be broken. Use WPA2 or WPA3.', { label: 'Change it', href: '#/wifi' });
+			if (/psk|sae/.test(enc) && w.key && w.key.length < 12)
+				add('tip', `“${w.ssid}” has a short password`, 'A longer password is harder to guess. 12 characters or more is a good length.', { label: 'Change it', href: '#/wifi' });
 			if (w.wps_pushbutton === '1') add('warn', `WPS is on for “${w.ssid}”`, 'WPS makes joining easier, but it has known weaknesses.',
 				{ label: 'Turn off WPS', run: async () => { await uci.set('wireless', w['.name'], { wps_pushbutton: '0' }); return uci.apply('Turning off WPS… WiFi restarts'); } });
 		}
@@ -513,6 +525,8 @@ const Firewall = (() => {
 		async function load() {
 			const checks = await securityChecks();
 			const bad = checks.filter(c => c.level === 'bad').length, warn = checks.filter(c => c.level === 'warn').length;
+			/* fixes that run without asking first — Fix all runs them one by one */
+			const fixable = checks.filter(c => c.fix && c.fix.run && !c.fix.href && !c.fix.confirm && !c.fix.form);
 			const rows = checks.map(c => {
 				const [tag, cls, ic] = LV[c.level];
 				let action = null;
@@ -535,7 +549,14 @@ const Firewall = (() => {
 				h('div', { class: 'note' + (bad ? ' bad' : warn ? ' warn' : '') }, bad ? `${bad} thing${bad > 1 ? 's' : ''} to fix now.` : warn ? `Looks mostly good; ${warn} thing${warn > 1 ? 's' : ''} worth fixing.` : 'Looks good.'),
 				group(...rows),
 				hint('Fixes are applied with a safety net: if the router can\'t be reached afterwards, it puts the old settings back after 30 seconds.'),
-				h('div', { class: 'btn-row' }, (() => { const b = btn('Check again', () => busy(b, load), 'small secondary'); return b; })()));
+				h('div', { class: 'btn-row' },
+					fixable.length ? (() => { const b = btn(`Fix all (${fixable.length})`, async () => busy(b, async () => {
+						let done = 0;
+						for (const c of fixable) { const ok = await c.fix.run(); if (ok === false) break; done++; }
+						toast(done ? `Fixed ${done} thing${done > 1 ? 's' : ''}` : 'Nothing fixed');
+						load();
+					}), 'small'); return b; })() : null,
+					(() => { const b = btn('Check again', () => busy(b, load), 'small secondary'); return b; })()));
 		}
 		await load();
 	}

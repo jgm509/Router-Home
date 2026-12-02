@@ -118,7 +118,10 @@ done
 for s in adguardhome AdGuardHome https-dns-proxy; do
 	[ -x $INITD/$s ] && { $INITD/$s stop; $INITD/$s disable; } >/dev/null 2>&1
 done
-[ -n "$(uci -q get protonvpn.main)" ] && { uci set protonvpn.main.enabled=0; $INITD/protonvpn stop >/dev/null 2>&1; }
+for i in $(uci -q show burrow | sed -n "s/^burrow\.\([^.=]*\)=instance$/\1/p"); do
+	[ "$(uci -q get burrow.$i.enabled)" = 1 ] || continue
+	ubus -t 60 call burrow disconnect "{\"instance\":\"$i\"}" >/dev/null 2>&1 || uci set burrow.$i.enabled=0
+done
 [ -n "$(uci -q get upnpd.config)" ] && uci set upnpd.config.enabled=0
 
 uci commit

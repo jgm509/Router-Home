@@ -126,9 +126,9 @@ pm_update() {
 	# not connected yet) blocks the router's own traffic. Pause it while
 	# the apps are installed.
 	if echo "$PM_OUT" | grep -qi 'not permitted'; then
-		for v in protonvpn; do
-			[ -x "/etc/init.d/$v" ] || continue
-			"/etc/init.d/$v" stop >/dev/null 2>&1 && VPN_STOPPED="$VPN_STOPPED $v"
+		for i in $(uci -q show burrow | sed -n "s/^burrow\.\([^.=]*\)=instance$/\1/p"); do
+			[ "$(uci -q get burrow.$i.enabled)" = 1 ] || continue
+			ubus -t 60 call burrow disconnect "{\"instance\":\"$i\"}" >/dev/null 2>&1 && VPN_STOPPED="$VPN_STOPPED $i"
 		done
 		if [ -n "$VPN_STOPPED" ]; then
 			fw4 reload >/dev/null 2>&1; sleep 3
