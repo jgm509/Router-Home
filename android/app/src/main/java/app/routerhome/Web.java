@@ -31,6 +31,9 @@ final class Web {
 		WebSettings s = w.getSettings();
 		s.setJavaScriptEnabled(true);
 		s.setDomStorageEnabled(true);
+		// Always the router's current pages: an old cached copy hid new features after a
+		// Router Home update (the router is on the local network, loading is quick).
+		s.setCacheMode(WebSettings.LOAD_NO_CACHE);
 		// Router Home looks for "RouterHomeApp" to know it runs inside the app
 		s.setUserAgentString(s.getUserAgentString() + " RouterHomeApp/2.0");
 		a.setContentView(w);
