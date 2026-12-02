@@ -66,15 +66,18 @@ else
 		# (a header line longer than its 4 KB buffer), the API is fine.
 		get "https://api.github.com/repos/$REPO/releases/latest" "$TMP/release.json" json ||
 			die "could not reach GitHub (is the router online? does it have HTTPS support: ca-bundle and libustream?)."
-		URL=$(jsonfilter -i "$TMP/release.json" -e '@.assets[@.name="home-ui.tar.gz"].url' 2>/dev/null)
-		SIGURL=$(jsonfilter -i "$TMP/release.json" -e '@.assets[@.name="home-ui.tar.gz.sig"].url' 2>/dev/null)
-		[ -n "$URL" ] || die "the latest release has no home-ui.tar.gz."
+		# home-ui.tar.gz, or with the version in the name: home-ui-3.4.tar.gz, home-ui-3.4.0.tar.gz
+		AN="$(jsonfilter -i "$TMP/release.json" -e '@.assets[*].name' 2>/dev/null | grep -xE 'home-ui(-v?[0-9]+(\.[0-9]+){1,2})?\.tar\.gz' | sort -r | head -n1)"
+		[ -n "$AN" ] || die "the latest release has no home-ui.tar.gz (or home-ui-x.y.z.tar.gz)."
+		URL=$(jsonfilter -i "$TMP/release.json" -e "@.assets[@.name='$AN'].url" 2>/dev/null)
+		SIGURL=$(jsonfilter -i "$TMP/release.json" -e "@.assets[@.name='$AN.sig'].url" 2>/dev/null)
+		[ -n "$URL" ] || die "the latest release has no $AN."
 	else
 		SIGURL="$URL.sig"
 	fi
 	get "$URL" "$TMP/home-ui.tar.gz" || die "the download failed (is the router online?)."
 	if [ -n "$KEY" ]; then
-		[ -n "$SIGURL" ] || die "the latest release isn't signed (no home-ui.tar.gz.sig): not installed."
+		[ -n "$SIGURL" ] || die "the latest release isn't signed (no ${AN:-home-ui.tar.gz}.sig): not installed."
 		get "$SIGURL" "$TMP/home-ui.tar.gz.sig" || die "the signature download failed (home-ui.tar.gz.sig)."
 		printf 'untrusted comment: Router Home release key\n%s\n' "$KEY" > "$TMP/release.pub"
 		usign -V -q -m "$TMP/home-ui.tar.gz" -p "$TMP/release.pub" -x "$TMP/home-ui.tar.gz.sig" ||

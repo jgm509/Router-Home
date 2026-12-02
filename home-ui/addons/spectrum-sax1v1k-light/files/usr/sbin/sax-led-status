@@ -11,6 +11,10 @@
 
 config_load sax-led
 config_get INTERVAL main interval 15
+# the colours for "online": the owner's choice (a name, #rrggbb or off); the
+# problem colours stay fixed (yellow: no internet, red: offline)
+config_get C_WAN main color_wan blue
+config_get C_MOBILE main color_mobile cyan
 config_get MODEM_DEVS main modem_devices "wwan* mhi_* wwp* usb* rmnet*"
 HOSTS=""
 add_host() { HOSTS="$HOSTS $1"; }
@@ -66,7 +70,12 @@ while :; do
 		continue
 	fi
 
-	if [ "$n" -ge "$next" ]; then
+	# the chosen colours can change while this runs (Router Home doesn't restart it)
+	C_WAN="$(uci -q get sax-led.main.color_wan)"; C_WAN="${C_WAN:-blue}"; [ "$C_WAN" = white ] && C_WAN=blue
+	C_MOBILE="$(uci -q get sax-led.main.color_mobile)"; C_MOBILE="${C_MOBILE:-cyan}"; [ "$C_MOBILE" = white ] && C_MOBILE=cyan
+	if [ "$n" -ge "$next" ] || [ "$C_WAN/$C_MOBILE" != "$CW_SEEN" ]; then
+		[ "$C_WAN/$C_MOBILE" != "$CW_SEEN" ] && last=""
+		CW_SEEN="$C_WAN/$C_MOBILE"
 		next=$((n + INTERVAL))
 		dev=""
 		[ -n "$(ip route show default 2>/dev/null)" ] && dev="$(uplink_dev)"
@@ -75,9 +84,9 @@ while :; do
 		elif ! online; then
 			set_state yellow "$dev"
 		elif is_modem "$dev"; then
-			set_state white "$dev"
+			set_state "$C_MOBILE" "$dev"
 		else
-			set_state blue "$dev"
+			set_state "$C_WAN" "$dev"
 		fi
 	fi
 	sleep 2

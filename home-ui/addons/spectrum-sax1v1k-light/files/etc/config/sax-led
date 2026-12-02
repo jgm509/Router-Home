@@ -9,3 +9,9 @@ config led 'main'
 	option modem_devices 'wwan* mhi_* wwp* usb* rmnet*'
 	# GPIO of the green LED, used when the firmware has no green status LED
 	option green_gpio '32'
+	# colour when the internet works: through the WAN port, and through a
+	# mobile modem. A name (blue, green, cyan, magenta, yellow, red) or off.
+	# No white: these LEDs are only on or off and the blue one is weaker, so
+	# white comes out yellowish.
+	option color_wan 'blue'
+	option color_mobile 'cyan'

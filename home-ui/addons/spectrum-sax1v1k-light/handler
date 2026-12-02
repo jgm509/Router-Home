@@ -6,13 +6,30 @@
 . /usr/share/libubox/jshn.sh
 json_load "$(cat)"
 
+# the "online" colours the owner chose (see color_wan / color_mobile in /etc/config/sax-led)
+okcolor() { case "$1" in red|green|blue|yellow|cyan|magenta|off) return 0 ;; esac; return 1; }
+# the mobile choice is only offered when the router has a mobile connection
+has_mobile() { uci -q show network | grep -qE "\.proto='(modemmanager|qmi|mbim|ncm|3g|wwan|quectel)'"; }
+states() {
+	local w m
+	w="$(uci -q get sax-led.main.color_wan)"; okcolor "$w" || w=blue
+	m="$(uci -q get sax-led.main.color_mobile)"; okcolor "$m" || m=cyan
+	if has_mobile; then
+		printf '"states":[{"id":"wan","label":"Internet through the WAN port","color":"%s"},{"id":"mobile","label":"Internet through the mobile modem","color":"%s"}],' "$w" "$m"
+	else
+		printf '"states":[{"id":"wan","label":"When the internet works","color":"%s"}],' "$w"
+	fi
+	printf '"palette":["blue","green","cyan","magenta","off"],"custom":false,'
+}
+
 HOLD=/var/run/sax-led.hold
 
 case "$1 $2" in
 "led info")
 	en=true; [ "$(uci -q get sax-led.main.enabled)" = 0 ] && en=false
+	ST="$(states)"
 	cat <<J
-{"enabled":$en,"brightness":null,
+{$ST"enabled":$en,"brightness":null,
  "description":"Blue: WAN · white: mobile modem · yellow: no internet · red: offline",
  "colors":[{"id":"blue","label":"WAN","css":"#3b7cff"},{"id":"white","label":"Mobile","css":"#f2f5f8"},
   {"id":"yellow","label":"No internet","css":"#f0b429"},{"id":"red","label":"Offline","css":"#ff4d55"},
@@ -23,6 +40,9 @@ J
 	;;
 "led set")
 	json_get_var enabled enabled
+	json_get_var cw color_wan; json_get_var cm color_mobile
+	okcolor "$cw" && uci -q set sax-led.main.color_wan="$cw"
+	okcolor "$cm" && uci -q set sax-led.main.color_mobile="$cm"
 	[ "$enabled" = 1 ] || enabled=0
 	uci -q set sax-led.main=led
 	uci -q set sax-led.main.enabled="$enabled"
@@ -33,7 +53,7 @@ J
 	;;
 "led test")
 	json_get_var color color
-	case "$color" in white|red|green|blue|yellow|cyan|magenta|breath|off) ;; *) color=white ;; esac
+	okcolor "$color" || case "$color" in breath) ;; *) color=white ;; esac
 	u="$(cat /proc/uptime 2>/dev/null)"; u="${u%%.*}"
 	echo $(( ${u:-0} + 5 )) > "$HOLD" 2>/dev/null
 	/usr/bin/sax-led "$color" >/dev/null 2>&1

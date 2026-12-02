@@ -11,6 +11,10 @@
 config_load sbe-rgb-led
 config_get BR main brightness 96
 config_get INTERVAL main interval 15
+# the colours for "online": the owner's choice (a name, #rrggbb or off); the
+# problem colours stay fixed (yellow: no internet, red: offline)
+config_get C_WAN main color_wan blue
+config_get C_MOBILE main color_mobile white
 config_get MODEM_DEVS main modem_devices "wwan* mhi_* wwp* usb* rmnet*"
 HOSTS=""
 add_host() { HOSTS="$HOSTS $1"; }
@@ -51,9 +55,9 @@ while true; do
 	elif ! online; then
 		set_state yellow "$dev"
 	elif is_modem "$dev"; then
-		set_state white "$dev"
+		set_state "$C_MOBILE" "$dev"
 	else
-		set_state blue "$dev"
+		set_state "$C_WAN" "$dev"
 	fi
 	sleep "$INTERVAL"
 done

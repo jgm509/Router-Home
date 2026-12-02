@@ -4,6 +4,22 @@
 . /usr/share/libubox/jshn.sh
 json_load "$(cat)"
 
+# the "online" colours the owner chose (see color_wan / color_mobile in /etc/config/sbe-rgb-led)
+okcolor() { case "$1" in white|red|green|blue|yellow|cyan|magenta|off|'#'[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]) return 0 ;; esac; return 1; }
+# the mobile choice is only offered when the router has a mobile connection
+has_mobile() { uci -q show network | grep -qE "\.proto='(modemmanager|qmi|mbim|ncm|3g|wwan|quectel)'"; }
+states() {
+	local w m
+	w="$(uci -q get sbe-rgb-led.main.color_wan)"; okcolor "$w" || w=blue
+	m="$(uci -q get sbe-rgb-led.main.color_mobile)"; okcolor "$m" || m=white
+	if has_mobile; then
+		printf '"states":[{"id":"wan","label":"Internet through the WAN port","color":"%s"},{"id":"mobile","label":"Internet through the mobile modem","color":"%s"}],' "$w" "$m"
+	else
+		printf '"states":[{"id":"wan","label":"When the internet works","color":"%s"}],' "$w"
+	fi
+	printf '"palette":["blue","white","green","cyan","magenta","off"],"custom":true,'
+}
+
 case "$1 $2" in
 "led info")
 	en=true; [ "$(uci -q get sbe-rgb-led.main.enabled)" = 0 ] && en=false
@@ -12,8 +28,11 @@ case "$1 $2" in
 	br=$(uci -q get sbe-rgb-led.main.brightness || echo 96)
 	for d in /sys/class/leds/*red*status* /sys/class/leds/*red*; do [ -f "$d/max_brightness" ] && break; done
 	[ "$(cat "$d/max_brightness" 2>/dev/null || echo 1)" -gt 1 ] 2>/dev/null || br=null
+	ST="$(states)"
+	[ -x /etc/init.d/status-light ] && /etc/init.d/status-light enabled &&
+		ST="$ST\"note\":\"luci-app-status-light is enabled, so it drives the light and these settings wait. Disable it in LuCI (System → Startup) to use them.\","
 	cat <<J
-{"enabled":$en,"brightness":$br,
+{$ST"enabled":$en,"brightness":$br,
  "description":"Blue: WAN · white: mobile modem · yellow: no internet · red: offline",
  "colors":[{"id":"blue","label":"WAN","css":"#3b7cff"},{"id":"white","label":"Mobile","css":"#f2f5f8"},
   {"id":"yellow","label":"No internet","css":"#f0b429"},{"id":"red","label":"Offline","css":"#ff4d55"},
@@ -24,6 +43,9 @@ J
 	;;
 "led set")
 	json_get_var enabled enabled
+	json_get_var cw color_wan; json_get_var cm color_mobile
+	okcolor "$cw" && uci -q set sbe-rgb-led.main.color_wan="$cw"
+	okcolor "$cm" && uci -q set sbe-rgb-led.main.color_mobile="$cm"
 	json_get_var brightness brightness
 	[ "$enabled" = 1 ] || enabled=0
 	uci -q set sbe-rgb-led.main.enabled="$enabled"
@@ -35,7 +57,7 @@ J
 	;;
 "led test")
 	json_get_var color color
-	case "$color" in white|red|green|blue|yellow|cyan|magenta|breath|off) ;; *) color=white ;; esac
+	okcolor "$color" || case "$color" in breath) ;; *) color=white ;; esac
 	/etc/init.d/sbe-rgb-led stop >/dev/null 2>&1
 	/usr/bin/sbe-rgb-led "$color" >/dev/null 2>&1
 	( sleep 4; [ "$(uci -q get sbe-rgb-led.main.enabled)" = 0 ] || /etc/init.d/sbe-rgb-led start >/dev/null 2>&1 ) </dev/null >/dev/null 2>&1 &

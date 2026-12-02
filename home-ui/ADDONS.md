@@ -90,6 +90,19 @@ esac
 
 `brightness: null` hides the brightness slider. `css` is any CSS background (a color or a gradient) for the swatch in Router Home.
 
+**Choosing the "online" colors** (optional, since Router Home 3.2.5). An add-on that lets the owner pick the color shown while the internet works adds three fields to its `info` answer:
+
+```json
+"states": [{"id":"wan","label":"Internet through the WAN port","color":"blue"},
+           {"id":"mobile","label":"Internet through the mobile modem","color":"white"}],
+"palette": ["blue","white","green","cyan","magenta","off"],
+"custom": true
+```
+
+`color` is a palette name, `off`, or `#rrggbb`. `custom: true` adds a picker for any color, for lights that can mix (PWM or an RGB chip); leave it `false` for on/off LEDs. `set` then also gets `"color_wan"` and `"color_mobile"`, and `test` may get a `#rrggbb` color. Check every color against a fixed list or the `#` + six hex digits pattern before using it. The problem colors (yellow: no internet, red: offline) stay fixed, so a problem always looks the same. Without `states`, Router Home shows the older "try a color" buttons.
+
+An optional `"note"` string in `info` is shown at the top of the light page, for example when another program drives the light.
+
 The add-on is responsible for actually showing the status, usually with a small service in `files/etc/init.d/` that `install.sh` enables.
 
 ### fan

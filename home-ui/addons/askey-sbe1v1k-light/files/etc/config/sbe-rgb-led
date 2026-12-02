@@ -2,9 +2,9 @@ config led 'main'
 	option enabled '1'
 	# brightness 1-255
 	option brightness '96'
-	# green is much brighter than red and blue on this LED: the stock
-	# firmware drives it at about 18 %. Percent of the other colours.
-	option green_balance '18'
+	# The green LED is brighter than red and blue, so it gets less: 75 % of
+	# the other colours looks white (tested by eye on an SBE1V1K at level 96).
+	option green_balance '75'
 	# hosts used to test internet access
 	list check_host '1.1.1.1'
 	list check_host '8.8.8.8'
@@ -12,3 +12,8 @@ config led 'main'
 	option interval '15'
 	# interfaces that count as a mobile modem (white); anything else is WAN (blue)
 	option modem_devices 'wwan* mhi_* wwp* usb* rmnet*'
+	# colour when the internet works: through the WAN port, and through a
+	# mobile modem. A name (blue, white, green, cyan, magenta, yellow, red),
+	# off, or #rrggbb where the light can mix colours.
+	option color_wan 'blue'
+	option color_mobile 'white'

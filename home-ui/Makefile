@@ -6,7 +6,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=home-ui
-PKG_VERSION:=3.2.4
+PKG_VERSION:=3.2.5
 PKG_RELEASE:=1
 PKG_LICENSE:=MIT
 PKG_MAINTAINER:=Router Home contributors
@@ -58,6 +58,8 @@ define Package/home-ui/install
 	$(INSTALL_BIN) ./files/usr/libexec/home-ui/pkg-install $(1)/usr/libexec/home-ui/pkg-install
 	$(INSTALL_BIN) ./files/usr/libexec/home-ui/sta160 $(1)/usr/libexec/home-ui/sta160
 	$(INSTALL_BIN) ./files/usr/libexec/home-ui/diagnose $(1)/usr/libexec/home-ui/diagnose
+	$(INSTALL_BIN) ./files/usr/libexec/home-ui/speedtest $(1)/usr/libexec/home-ui/speedtest
+	$(INSTALL_BIN) ./files/usr/libexec/home-ui/sqm-boost $(1)/usr/libexec/home-ui/sqm-boost
 	$(INSTALL_BIN) ./files/usr/libexec/home-ui/diag-fix $(1)/usr/libexec/home-ui/diag-fix
 	$(INSTALL_BIN) ./files/usr/libexec/home-ui/goodconf $(1)/usr/libexec/home-ui/goodconf
 	$(INSTALL_BIN) ./files/usr/libexec/home-ui/sysx $(1)/usr/libexec/home-ui/sysx
@@ -66,10 +68,13 @@ define Package/home-ui/install
 	$(INSTALL_BIN) ./files/usr/libexec/home-ui/soft-reset $(1)/usr/libexec/home-ui/soft-reset
 	$(INSTALL_BIN) ./files/usr/libexec/home-ui/agh $(1)/usr/libexec/home-ui/agh
 	$(INSTALL_BIN) ./files/usr/libexec/home-ui/modem-extra $(1)/usr/libexec/home-ui/modem-extra
+	$(INSTALL_BIN) ./files/usr/libexec/home-ui/asu $(1)/usr/libexec/home-ui/asu
+	$(INSTALL_BIN) ./files/usr/libexec/home-ui/plus $(1)/usr/libexec/home-ui/plus
 	$(INSTALL_DIR) $(1)/etc/uci-defaults
 	$(INSTALL_BIN) ./files/etc/uci-defaults/90-home-ui $(1)/etc/uci-defaults/90-home-ui
 	$(INSTALL_DIR) $(1)/etc/hotplug.d/iface
 	$(INSTALL_DATA) ./files/etc/hotplug.d/iface/30-home-ui-sta160 $(1)/etc/hotplug.d/iface/30-home-ui-sta160
+	$(INSTALL_DATA) ./files/etc/hotplug.d/iface/40-home-ui-alerts $(1)/etc/hotplug.d/iface/40-home-ui-alerts
 	$(INSTALL_BIN) ./files/usr/libexec/home-ui/addon $(1)/usr/libexec/home-ui/addon
 	$(INSTALL_BIN) ./files/usr/sbin/home-ui-light $(1)/usr/sbin/home-ui-light
 	$(INSTALL_BIN) ./files/etc/init.d/home-ui-light $(1)/etc/init.d/home-ui-light

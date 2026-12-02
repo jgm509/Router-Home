@@ -9,3 +9,8 @@ config led 'main'
 	option interval '15'
 	# interfaces that count as the 5G modem (white); anything else is WAN (blue)
 	option modem_devices 'wwan* mhi_*'
+	# colour when the internet works: through the WAN port, and through a
+	# mobile modem. A name (blue, white, green, cyan, magenta, yellow, red),
+	# off, or #rrggbb where the light can mix colours.
+	option color_wan 'blue'
+	option color_mobile 'white'

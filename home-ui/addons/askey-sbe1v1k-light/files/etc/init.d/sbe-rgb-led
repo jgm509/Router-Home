@@ -5,13 +5,22 @@ START=19
 STOP=90
 USE_PROCD=1
 
+# luci-app-status-light (by Jackie264) drives the same LEDs: when it is enabled,
+# leave the light to it
+other_light() { [ -x /etc/init.d/status-light ] && /etc/init.d/status-light enabled; }
+
 boot() {
+	other_light && return 0
 	# early: show "booting" right away
 	/usr/bin/sbe-rgb-led breath >/dev/null 2>&1
 	start "$@"
 }
 
 start_service() {
+	if other_light; then
+		logger -t sbe-rgb-led "status-light is enabled: leaving the front light to it"
+		return 0
+	fi
 	config_load sbe-rgb-led
 	local enabled
 	config_get_bool enabled main enabled 1
@@ -26,7 +35,7 @@ start_service() {
 }
 
 stop_service() {
-	/usr/bin/sbe-rgb-led off >/dev/null 2>&1
+	other_light || /usr/bin/sbe-rgb-led off >/dev/null 2>&1
 }
 
 service_triggers() {

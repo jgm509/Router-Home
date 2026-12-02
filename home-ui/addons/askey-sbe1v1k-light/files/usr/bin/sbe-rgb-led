@@ -1,12 +1,13 @@
 #!/bin/sh
 # sbe-rgb-led: set the Askey SBE1V1K front LED (PWM red/green/blue, 0-255 each)
-# Usage: sbe-rgb-led <off|white|red|green|blue|yellow|cyan|magenta|breath> [level 1-255]
+# Usage: sbe-rgb-led <off|white|red|green|blue|yellow|cyan|magenta|breath|#rrggbb> [level 1-255]
+# A #rrggbb colour is mixed at the given level (green scaled by green_balance).
 
 LVL="${2:-$(uci -q get sbe-rgb-led.main.brightness || echo 96)}"
-GB="$(uci -q get sbe-rgb-led.main.green_balance || echo 18)"
+GB="$(uci -q get sbe-rgb-led.main.green_balance || echo 75)"
 case "$LVL" in ''|*[!0-9]*) LVL=96 ;; esac
 [ "$LVL" -gt 255 ] && LVL=255
-case "$GB" in ''|*[!0-9]*) GB=18 ;; esac
+case "$GB" in ''|*[!0-9]*) GB=75 ;; esac
 
 led() {	# path of the LED of colour $1
 	local d
@@ -30,6 +31,14 @@ put() {	# put <led> <0|1 share> [timer]
 	fi
 }
 rgb() { put "$R" "$1" "$4"; put "$G" "$2" "$4"; put "$B" "$3" "$4"; }
+# a mixed colour: put_v <led> <0-255 value>
+put_v() { [ -n "$1" ] || return 0; echo none > "$1/trigger" 2>/dev/null; echo "$2" > "$1/brightness"; }
+hex() {	# hex rrggbb: each channel 0-255 scaled to the level; green also by the balance
+	local r=$((0x${1%????})) g=$((0x$(echo "$1" | cut -c3-4))) b=$((0x${1#????}))
+	put_v "$R" $(( (r * LVL + 254) / 255 ))
+	put_v "$G" $(( (g * LVL * GB / 100 + 254) / 255 ))
+	put_v "$B" $(( (b * LVL + 254) / 255 ))
+}
 
 case "$1" in
 	off)     rgb 0 0 0 ;;
@@ -40,6 +49,9 @@ case "$1" in
 	yellow)  rgb 1 1 0 ;;
 	cyan)    rgb 0 1 1 ;;
 	magenta) rgb 1 0 1 ;;
-	breath)  rgb 1 1 1 timer ;;
-	*) echo "usage: $0 <off|white|red|green|blue|yellow|cyan|magenta|breath> [level 1-255]"; exit 1 ;;
+	# "starting": only the blue LED blinks. Blinking all three looks like random
+	# colours, because each LED has its own kernel timer and they drift apart.
+	breath)  rgb 0 0 1 timer ;;
+	\#[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]) hex "${1#\#}" ;;
+	*) echo "usage: $0 <off|white|red|green|blue|yellow|cyan|magenta|breath|#rrggbb> [level 1-255]"; exit 1 ;;
 esac
