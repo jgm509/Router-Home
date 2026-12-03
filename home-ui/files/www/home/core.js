@@ -91,6 +91,12 @@ const App = (() => {
 
 	/* ---------------- uci ---------------- */
 
+	/* "uci.set: Not found" → which setting it was (network → dev_net) */
+	function named(e, config, section) {
+		if (e && e.code === 4) e.message = `A setting is missing on the router (${config} → ${section}). Reload the page; if it stays, the advanced settings (LuCI) can show what is wrong.`;
+		return e;
+	}
+
 	const uci = {
 		async load(config) {
 			const r = await rpc('uci', 'get', { config }, { allowFail: true });
@@ -101,8 +107,15 @@ const App = (() => {
 				.filter(s => !type || s['.type'] === type)
 				.sort((a, b) => a['.index'] - b['.index']);
 		},
-		set(config, section, values) { return rpc('uci', 'set', { config, section, values }); },
-		unset(config, section, options) { return rpc('uci', 'delete', { config, section, options }); },
+		/* 3.2.6: an update with nothing in it is skipped. rpcd answers it with "Not found" even though the
+		 * section is there (it only looks the section up while setting a value), which broke Save on a
+		 * network with no wired ports (its bridge got { ports: undefined }). A failure now names the setting. */
+		async set(config, section, values) {
+			const v = Object.fromEntries(Object.entries(values || {}).filter(([, x]) => x !== undefined));
+			if (!Object.keys(v).length) return;
+			return rpc('uci', 'set', { config, section, values: v }).catch(e => { throw named(e, config, section); });
+		},
+		unset(config, section, options) { return rpc('uci', 'delete', { config, section, options }).catch(e => { throw named(e, config, section); }); },
 		async add(config, type, values, name) {
 			const p = { config, type, values };
 			if (name) p.name = name;

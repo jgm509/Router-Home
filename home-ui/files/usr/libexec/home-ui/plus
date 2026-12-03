@@ -182,6 +182,20 @@ sta_on() {
 	done
 }
 
+# 3.2.6: rules made for one device (Pause, a person paused, screen time, Boost) used to say src=lan, so
+# they did nothing for a device on a guest or game network. They match the device by its MAC address
+# anyway, so they now apply on every network ('*'). Older rules are changed once, here.
+fix_device_rules() {
+	local s n c=0
+	for s in $(uci -q -X show firewall | sed -n "s/^firewall\.\([^.=]*\)=rule$/\1/p"); do
+		[ "$(uci -q get firewall.$s.src)" = lan ] && [ -n "$(uci -q get firewall.$s.src_mac)" ] || continue
+		n="$(uci -q get firewall.$s.name)"
+		case "$n" in "Pause internet"*|"Pause person"*|"$TIME_PREFIX"*|"Boost:"*) uci set firewall.$s.src='*'; c=$((c + 1)) ;; esac
+	done
+	[ $c -gt 0 ] && { uci commit firewall; fw4 reload >/dev/null 2>&1; log "$c device rule(s) now apply on every network"; }
+	return 0
+}
+
 # 3.4.1: an internet connection (an interface of the wan zone) went down / came back
 hotplug_alert() {	# hotplug ifdown|ifup <interface>
 	[ "$(cfg alerts.enabled)" = 1 ] && [ "$(cfg alerts.internet)" != 0 ] || return 0
@@ -241,7 +255,7 @@ st_block() {	# st_block <mac> <1|0>
 	if [ "$2" = 1 ] && [ -z "$found" ]; then
 		s="$(uci add firewall rule)"
 		uci set firewall.$s.name="$TIME_PREFIX: $(name_of_mac "$m")"
-		uci set firewall.$s.src=lan; uci set firewall.$s.dest='*'; uci add_list firewall.$s.src_mac="$m"
+		uci set firewall.$s.src='*'; uci set firewall.$s.dest='*'; uci add_list firewall.$s.src_mac="$m"
 		uci set firewall.$s.proto=all; uci set firewall.$s.target=REJECT; uci set firewall.$s.family=any
 		uci commit firewall; fw4 reload >/dev/null 2>&1
 		for ip in $(awk -v m="$m" 'tolower($2)==m{print $3}' /tmp/dhcp.leases 2>/dev/null); do have conntrack && conntrack -D -s "$ip" >/dev/null 2>&1; done
@@ -345,6 +359,7 @@ hotplug)
 	mkdir -p "$RUN"; hotplug_alert "$2" "$3" ;;
 apply)
 	echo 1 > /proc/sys/net/netfilter/nf_conntrack_acct 2>/dev/null
+	fix_device_rules
 	apply_cron
 	[ "$(cfg alerts.enabled)" = 1 ] && ! have curl && pkg_add curl
 	ok ;;
@@ -389,6 +404,54 @@ screentime)
 	json_close_array; json_dump ;;
 
 wifi) case "$2" in off|on) wifi_sched "$2"; ok ;; *) err "off or on" ;; esac ;;
+
+# 3.2.6: forget devices from "Seen before" (forget "<mac> <mac> …"): their DHCP lease, saved name and
+# fixed address, the rules made for them alone (Pause, screen time, Boost; a person's rule just loses
+# that device), their screen-time limit, and the router's neighbour entries. A device that comes back
+# shows up again as a new one.
+forget)
+	macs="$(echo "$2" | tr 'A-Z,' 'a-z ')"
+	for m in $macs; do echo "$m" | grep -qE '^([0-9a-f]{2}:){5}[0-9a-f]{2}$' || err "not a device address: $m"; done
+	[ -n "$macs" ] || err "no device"
+	lf="$(uci -q get dhcp.@dnsmasq[0].leasefile)"; [ -n "$lf" ] || lf=/tmp/dhcp.leases
+	ips="$(awk -v L=" $macs " 'index(L, " " tolower($2) " ") {print $3}' "$lf" 2>/dev/null)"
+	# the lease file belongs to dnsmasq while it runs: stop, take the lines out, start
+	if [ -f "$lf" ] && [ -n "$ips" ]; then
+		/etc/init.d/dnsmasq stop >/dev/null 2>&1
+		awk -v L=" $macs " '!index(L, " " tolower($2) " ")' "$lf" > "$lf.new" && mv "$lf.new" "$lf"
+		dns=1
+	fi
+	fw=0; dh=0
+	for s in $(uci -q -X show dhcp | sed -n "s/^dhcp\.\([^.=]*\)=host$/\1/p"); do
+		for m in $macs; do
+			uci -q get dhcp.$s.mac | tr 'A-Z' 'a-z' | tr ' ' '\n' | grep -qx "$m" || continue
+			if [ "$(uci -q get dhcp.$s.mac | wc -w)" -le 1 ]; then uci -q delete dhcp.$s; else uci -q del_list dhcp.$s.mac="$m"; uci -q del_list dhcp.$s.mac="$(echo "$m" | tr 'a-z' 'A-Z')"; fi
+			dh=1; break
+		done
+	done
+	for s in $(uci -q -X show firewall | sed -n "s/^firewall\.\([^.=]*\)=rule$/\1/p"); do
+		case "$(uci -q get firewall.$s.name)" in "Pause internet"*|"Pause person"*|"$TIME_PREFIX"*|"Boost:"*) ;; *) continue ;; esac
+		for m in $macs; do
+			uci -q get firewall.$s.src_mac | tr 'A-Z' 'a-z' | tr ' ' '\n' | grep -qx "$m" || continue
+			if [ "$(uci -q get firewall.$s.src_mac | wc -w)" -le 1 ]; then uci -q delete firewall.$s; break; fi
+			uci -q del_list firewall.$s.src_mac="$m"; uci -q del_list firewall.$s.src_mac="$(echo "$m" | tr 'a-z' 'A-Z')"; fw=1
+		done
+		[ "$(uci -q get firewall.$s)" = rule ] || fw=1
+	done
+	for m in $macs; do
+		for l in $(uci -q get home-ui.screentime.limit); do echo "$l" | grep -qi "^$m," && uci -q del_list home-ui.screentime.limit="$l"; done
+		for s in $(uci -q show home-ui | sed -n "s/^home-ui\.\([^.=]*\)\.mac='\(.*\)'$/\1 \2/p" | awk -v m="$m" 'tolower($2)==m{print $1}'); do uci -q delete home-ui.$s; done
+		rm -f "$RUN/st/$m"
+	done
+	uci commit dhcp; uci commit firewall; uci commit home-ui
+	# its entries in the router's neighbour list (IPv4 and IPv6), found by MAC: a device seen only there
+	# (no lease, no saved name) is listed under "Seen before" too
+	{ ip -4 neigh show 2>/dev/null; ip -6 neigh show 2>/dev/null; } | awk -v L=" $macs " '{ for (i = 1; i < NF; i++) if ($i == "lladdr" && index(L, " " tolower($(i + 1)) " ")) for (j = 1; j < NF; j++) if ($j == "dev") print $1, $(j + 1) }' |
+		while read -r ip dv; do ip neigh del "$ip" dev "$dv" 2>/dev/null; done
+	[ -n "$dns" ] && /etc/init.d/dnsmasq start >/dev/null 2>&1 || { [ "$dh" = 1 ] && /etc/init.d/dnsmasq reload >/dev/null 2>&1; }
+	[ "$fw" = 1 ] && fw4 reload >/dev/null 2>&1
+	log "forgot $(echo $macs | wc -w) device(s)"
+	ok ;;
 
 conns)
 	[ -r /proc/net/nf_conntrack ] || err "Connection tracking is not readable on this router"

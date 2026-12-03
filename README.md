@@ -6,6 +6,10 @@ Everyday tasks without the expert screens: internet status and live speed, conne
 
 LuCI stays available for everything else.
 
+## Made with AI
+
+Most of Router Home's code is written by an AI assistant (Claude, by Anthropic). I decide what it should do, test each version on my own routers, report what breaks, and sign the releases. The AI also tests its changes on a simulated router (`dev/`) and in an OpenWrt test system before I get them. Bugs can still slip through: please report anything that looks wrong in an issue or on the forum.
+
 ## Try it online
 
 **[Open the demo](https://jgm509.github.io/Router-Home/)**: the real Router Home pages with a pretend router in your browser. Click everywhere; nothing is real and nothing leaves the page. Any password signs in.
@@ -28,6 +32,14 @@ It installs what Router Home needs, checks the download's signature and sets eve
 - **Android app:** download it from the [Releases](https://github.com/jgm509/router-home/releases) page.
 
 More details: [home-ui/README.md](home-ui/README.md#install).
+
+## What's new in 3.2.6
+
+- Networks: Save on a network without wired ports (a WiFi-only guest or game network) failed with "uci.set: Not found". The router answers an update with nothing in it that way; Router Home no longer sends one.
+- Interfaces: networks made in Networks show under their own name ("Game", not "net") next to the home network, not as an internet connection.
+- When a setting really is missing, the message says which one.
+- Pausing a device now works on every network. Pause rules (and a person's pause, screen time and Boost) only matched the home network, so a device on a guest or game network was never paused. Rules you already have are fixed when you update.
+- Clients: forget devices under "Seen before", one at a time ("Forget this device") or all at once ("Forget all"). The router drops their address lease, saved name and fixed address, pause rules and screen-time limit. A device that connects again shows up as new.
 
 ## What's new in 3.2.5
 

@@ -13,6 +13,7 @@ const Net = (() => {
 		if (n === 'wan6') return 'WAN port · IPv6';
 		if (n === 'lan') return 'Home network';
 		if (n === 'tailscale') return 'Tailscale';
+		if (cfg && cfg.home_ui_label) return cfg.home_ui_label;	/* 3.2.6: a network made in Networks ("Game", not "net") */
 		if (/^wwan/.test(n || '') && (p === 'dhcp' || p === 'static')) return 'WiFi uplink' + (n !== 'wwan' ? ` (${n})` : '');
 		return n;
 	}
@@ -110,7 +111,10 @@ async function renderOverview(page) {
 	async function load() {
 		const [ifaces, netcfg] = await Promise.all([Data.interfaces(), uci.load('network')]);
 		const up = Data.uplink(ifaces);
-		const shown = ifaces.filter(i => i.interface !== 'loopback' && i.interface !== 'lan' && !(i.interface || '').endsWith('_6') && !(i.interface || '').endsWith('_4'));
+		/* 3.2.6: networks made in Networks (guest, smart home, "Game") are local networks like the home
+		 * network, not internet connections: listed after it, by their own name, and opened in Networks */
+		const ownNet = i => (netcfg[i.interface] || {}).home_ui_net === '1';
+		const shown = ifaces.filter(i => i.interface !== 'loopback' && i.interface !== 'lan' && !ownNet(i) && !(i.interface || '').endsWith('_6') && !(i.interface || '').endsWith('_4'));
 		const lan = ifaces.find(i => i.interface === 'lan');
 		const rows = shown.map(i => {
 			const cfg = netcfg[i.interface] || {};
@@ -126,6 +130,11 @@ async function renderOverview(page) {
 			});
 		});
 		if (lan) rows.push(row({ icon: 'home', label: 'Home network', sub: `Router address ${Net.ipv4(lan)}`, onClick: () => openInterface(lan, netcfg.lan || {}, load) }));
+		for (const i of ifaces.filter(ownNet)) {
+			const cfg = netcfg[i.interface] || {};
+			rows.push(row({ icon: 'wifi', label: cfg.home_ui_label || i.interface, sub: `Separate network · router address ${Net.ipv4(i) || cfg.ipaddr || '—'}`,
+				right: h('span', { class: 'dot ' + (i.up ? 'on' : 'warn') }), href: '#/network/lans' }));
+		}
 		conns.replaceChildren(group(...rows));
 	}
 	every(10000, load);

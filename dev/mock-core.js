@@ -201,7 +201,11 @@ function ubus(object, method, a) {
 	case 'session.access': return [0, { access: true }];
 	case 'session.destroy': return [0];
 	case 'uci.get': return uci[a.config] ? [0, { values: sectionsOut(uci[a.config]) }] : [4];
-	case 'uci.set': Object.assign(uci[a.config][a.section] = uci[a.config][a.section] || {}, a.values); return [0];
+	// like rpcd: a section that is not there, or no values at all, is "Not found" (4) — the real router's
+	// answer to an empty update broke Save on a network without wired ports (3.2.6)
+	case 'uci.set':
+		if (!uci[a.config] || !uci[a.config][a.section] || !Object.keys(a.values || {}).length) return [4];
+		Object.assign(uci[a.config][a.section], a.values); return [0];
 	case 'uci.add': { uci[a.config] = uci[a.config] || {}; const n = a.name || ('cfg' + (cfgn++)); uci[a.config][n] = Object.assign({ '.type': a.type }, a.values); return [0, { section: n }]; }
 	case 'uci.delete': if (a.options) { for (const o of a.options) delete uci[a.config][a.section][o]; } else delete uci[a.config][a.section]; return [0];
 	case 'uci.apply': return [0];
@@ -339,7 +343,7 @@ function ubus(object, method, a) {
 	case 'home-ui.pkg_status': if (PV.pkg && Date.now() - PV.pkg > 3000) { uci.upnpd = { config: { '.type': 'upnpd', enabled: '0', secure_mode: '1', internal_iface: 'lan' } }; return [0, { state: 'done', message: 'Installed' }]; } return [0, PV.pkg ? { state: 'running', message: 'Installing…' } : { state: 'idle' }];
 	case 'home-ui.info': return [0, { version: '1.3.0', board: BOARD, hostname: uci.system.cfg20.hostname, led: BOARD.includes('cbe') ? 'cbe' : 'sbe', modem: BOARD.includes('cbe'), lpac: true, adguard: true, tailscale: true, wireguard: true, modemmanager: true, doh: false, luci: true, protonvpn: true, protonvpn_login: true }];
 	case 'home-ui.online': return [0, { online: true, device: 'wwan0', via_modem: true, latency: '38.4' }];
-	case 'home-ui.neigh': return [0, { neigh: Object.entries(clients).map(([m, c]) => `${c.ip} dev br-lan lladdr ${m} ${c.wired && c.name === 'nas' ? 'STALE' : 'REACHABLE'}`).join('\n') + '\n10.181.44.13 dev wwan0 lladdr 11:22:33:44:55:66 REACHABLE\n192.168.1.77 dev br-lan lladdr 7a:11:22:33:44:55 STALE', fdb_ok: true, fdb: Object.entries(clients).filter(([, c]) => c.wired && c.name !== 'nas').map(([m]) => m).join('\n') }];
+	case 'home-ui.neigh': return [0, { neigh: Object.entries(clients).map(([m, c]) => `${c.ip} dev br-lan lladdr ${m} ${c.wired && c.name === 'nas' ? 'STALE' : 'REACHABLE'}`).join('\n') + '\n10.181.44.13 dev wwan0 lladdr 11:22:33:44:55:66 REACHABLE' + ((PLUS.forgot || []).includes('7a:11:22:33:44:55') ? '' : '\n192.168.1.77 dev br-lan lladdr 7a:11:22:33:44:55 STALE'), fdb_ok: true, fdb: Object.entries(clients).filter(([, c]) => c.wired && c.name !== 'nas').map(([m]) => m).join('\n') }];
 	case 'home-ui.modem_status': if (ENV.SIMPLE_MODEM) return [0, { simple: { carrier: 'Example Mobile', state: 'connected', tech: 'lte', quality: 64, registration: 'home', lte: { rsrp: -95, rsrq: -11, sinr: 12.4 }, ip: '10.20.30.40', imei: '350000000000001', model: 'EM7455' } }];
 		/* falls through */
 	case 'home-ui.modem_status__mm': return [0, {
@@ -421,6 +425,14 @@ function plus(a) {
 		members: PLUS.mesh ? [{ me: true, role: 'main', name: uci.system.cfg20.hostname, ip: '192.168.1.1' }, { mac: 'b6:52:46:c7:44:61', ip: '192.168.1.2', name: 'Upstairs-AP', role: 'node', direct: true, signal: -52, link: 'ESTAB' }] : [] };
 	case 'mesh-create': PLUS.mesh = a.b || 'home-mesh'; return { ok: true, code: `mesh1|${PLUS.mesh}|••••••••|36|5g|80|Home%20WiFi|••••••••|sae-mixed` };
 	case 'mesh-leave': PLUS.mesh = false; return { ok: true };
+	case 'forget': {	// 3.2.6: lease, saved name and the device's own rules
+		const ms = String(a.a || '').toLowerCase().split(/[\s,]+/).filter(Boolean);
+		if (!ms.length || ms.some(m => !/^([0-9a-f]{2}:){5}[0-9a-f]{2}$/.test(m))) return { error: 'not a device address' };
+		for (const m of ms) { delete clients[m]; PLUS.forgot = (PLUS.forgot || []).concat(m); }
+		for (const [k, v] of Object.entries(uci.dhcp || {})) if (v['.type'] === 'host' && String(v.mac || '').toLowerCase().split(' ').some(x => ms.includes(x))) delete uci.dhcp[k];
+		for (const [k, v] of Object.entries(uci.firewall || {})) if (v['.type'] === 'rule' && /^(Pause internet|Time limit|Boost:)/.test(v.name || '') && [].concat(v.src_mac || []).every(x => ms.includes(String(x).toLowerCase()))) delete uci.firewall[k];
+		return { ok: true };
+	}
 	case 'speed-prep': return { ok: true, mb: 32 };
 	case 'job': return { state: 'done' };
 	default: return { ok: true };

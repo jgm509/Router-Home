@@ -113,7 +113,7 @@ const People = (() => {
 				for (const mac of p.macs) {
 					await uci.add('firewall', 'rule', {
 						name: `${Data.PERSON_PREFIX}: ${p.name}`,
-						src: 'lan', dest: '*', src_mac: [mac], proto: 'all', target: 'REJECT', family: 'any'
+						src: '*', dest: '*', src_mac: [mac], proto: 'all', target: 'REJECT', family: 'any'
 					});
 				}
 			}
@@ -163,7 +163,7 @@ const People = (() => {
 						for (const mac of macs) {
 							await uci.add('firewall', 'rule', {
 								name: `${Data.PERSON_PREFIX}: ${nm}`,
-								src: 'lan', dest: '*', src_mac: [mac], proto: 'all', target: 'REJECT', family: 'any'
+								src: '*', dest: '*', src_mac: [mac], proto: 'all', target: 'REJECT', family: 'any'
 							});
 						}
 					}
@@ -173,7 +173,7 @@ const People = (() => {
 						const dl = DAYS.filter(x => sched.days.has(x));
 						const sname = `${Data.PERSON_PREFIX} (schedule): ${nm}`;
 						for (const mac of macs) {
-							const base = { src: 'lan', dest: '*', src_mac: [mac], proto: 'all', target: 'REJECT', family: 'any' };
+							const base = { src: '*', dest: '*', src_mac: [mac], proto: 'all', target: 'REJECT', family: 'any' };
 							if (a < b) {
 								await uci.add('firewall', 'rule', Object.assign({ name: sname, start_time: a + ':00', stop_time: b + ':00', weekdays: dl.join(' ') }, base));
 							} else {

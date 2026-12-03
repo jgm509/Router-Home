@@ -64,7 +64,7 @@ App.register('devices', {
 			};
 			body.replaceChildren(
 				on.length ? sectionTitle(`Connected now`) : null, on.length ? group(...on.map(mk)) : null,
-				off.length ? sectionTitle('Seen before') : null, off.length ? group(...off.map(mk)) : null,
+				off.length ? sectionTitle('Seen before', forgetAll(off)) : null, off.length ? group(...off.map(mk)) : null,
 				hint('Tap a device to rename it, give it a fixed address or pause its internet.'),
 				hasNlbw || !on.some(d => !d.wifi) ? null : hint('Live speeds of devices on a cable need nlbwmon: install it from System settings → Software, or run apk add nlbwmon. Monthly totals per device are on Interfaces → Data usage.')
 			);
@@ -97,12 +97,24 @@ App.register('devices', {
 				kids.push(h('div', { class: 'map-nodes' }, ...cable.map(node)));
 			}
 			if (off.length) {
-				kids.push(sectionTitle('Seen before'));
+				kids.push(sectionTitle('Seen before', forgetAll(off)));
 				kids.push(h('div', { class: 'map-nodes' }, ...off.map(node)));
 			}
 			if (!shown.length) kids.push(h('div', { class: 'group' }, h('div', { class: 'empty' }, 'No devices match.')));
 			if (!hasNlbw && on.some(d => !d.wifi)) kids.push(hint('Live speeds of devices on a cable need nlbwmon: install it from System settings → Software, or run apk add nlbwmon.'));
 			body.replaceChildren(...kids);
+		}
+
+		/* 3.2.6: clear "Seen before": the router forgets these devices (lease, name, fixed address, their rules) */
+		function forgetAll(off) {
+			return h('a', { class: 'link', href: '#', onclick: async e => {
+				e.preventDefault();
+				if (!await App.confirm(`Forget ${off.length} device${off.length > 1 ? 's' : ''}?`, 'Every device under "Seen before" is removed from the list, with its name, fixed address, pause rules and screen-time limit. A device that connects again shows up as new.', 'Forget all', true)) return;
+				await App.busy(null, async () => {
+					await App.rpc('home-ui', 'plus', { action: 'forget', a: off.map(d => d.mac).join(' ') }, { raw: true });
+					App.toast('Forgotten'); await load();
+				});
+			} }, 'Forget all');
 		}
 
 		async function load() {
@@ -201,7 +213,8 @@ function openDevice(d, reload) {
 
 			/* pause rules */
 			for (const r of devPause) await uci.remove('firewall', r['.name']);
-			const base = { src: 'lan', dest: '*', src_mac: [d.mac], proto: 'all', target: 'REJECT', family: 'any' };
+			/* 3.2.6: src '*' (any network), not 'lan': a device on a guest or game network was never paused */
+			const base = { src: '*', dest: '*', src_mac: [d.mac], proto: 'all', target: 'REJECT', family: 'any' };
 			if (pauseNow.checked) await uci.add('firewall', 'rule', Object.assign({ name: `${Data.PAUSE_PREFIX}: ${label}` }, base));
 			if (schedOn.checked) {
 				if (!days.size) throw new Error('Pick at least one day for the schedule');
@@ -245,13 +258,14 @@ function openDevice(d, reload) {
 			App.info.adguard ? group(row({ icon: 'shield', label: 'AdGuard Home rules', sub: 'Blocked services, schedule, safe search for this device', onClick: () => { close(); Agh.openClient(null, null, d); } })) : null,
 			d.ips.some(x => !x.includes(':')) ? group(row({ icon: 'globe', label: 'Forward a port to this device', sub: 'For a game server, camera or home server', onClick: () => { close(); Firewall.openForward(null, null, null, { ip: (d.host && d.host.ip) || d.ips.find(x => !x.includes(':')), name: d.name }); } })) : null,
 			h('div', { class: 'actions' }, btn('Cancel', close, 'secondary'), save),
-			(d.host || d.pause.length) ? h('div', { class: 'btn-row', style: { justifyContent: 'center' } },
+			/* 3.2.6: on the router (plus forget): also its DHCP lease, so it leaves "Seen before", and its screen-time limit */
+			(!d.online || d.host || d.pause.length) ? h('div', { class: 'btn-row', style: { justifyContent: 'center' } },
 				btn('Forget this device', async ev => {
-					if (!await confirm('Forget this device?', 'Its name, fixed address and pause rules will be removed. It can still connect.', 'Forget', true)) return;
+					if (!await confirm('Forget this device?', d.online ? 'Its name, fixed address, pause rules and screen-time limit will be removed. It can still connect.' : 'It is removed from "Seen before", with its name, fixed address, pause rules and screen-time limit. If it connects again, it shows up as a new device.', 'Forget', true)) return;
 					await busy(null, async () => {
-						if (d.host) await uci.remove('dhcp', d.host['.name']);
-						for (const r of devPause) await uci.remove('firewall', r['.name']);
-						if (await uci.apply()) { close(); reload(); }
+						const r = await rpc('home-ui', 'plus', { action: 'forget', a: d.mac }, { raw: true });
+						if (r && r.error) throw new Error(r.error);
+						toast('Forgotten'); close(); reload();
 					});
 				}, 'secondary small')) : null
 		);
@@ -272,7 +286,7 @@ async function toggleRowPause(d, wasPaused, reload) {
 	if (!wasPaused) {
 		await uci.add('firewall', 'rule', {
 			name: `${Data.PAUSE_PREFIX}: ${d.name || d.label}`,
-			src: 'lan', dest: '*', src_mac: [d.mac], proto: 'all', target: 'REJECT', family: 'any'
+			src: '*', dest: '*', src_mac: [d.mac], proto: 'all', target: 'REJECT', family: 'any'
 		});
 	}
 	if (await uci.apply()) {

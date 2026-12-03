@@ -776,7 +776,7 @@ $(brctl showmacs "${br##*/}" 2>/dev/null | awk -v ports="$ports" 'NR>1 && $3=="n
 			[ -n "$label" ] || label="$mac"
 			sec="$(uci add firewall rule 2>/dev/null)"
 			uci -q set firewall.$sec.name="Boost: $label"
-			uci -q set firewall.$sec.src=lan
+			uci -q set firewall.$sec.src='*'
 			uci -q set firewall.$sec.dest=wan
 			uci -q set firewall.$sec.src_mac="$mac"
 			uci -q set firewall.$sec.proto=all
@@ -1196,6 +1196,7 @@ $(brctl showmacs "${br##*/}" 2>/dev/null | awk -v ports="$ports" 'NR>1 && $3=="n
 		apply|alert-test|screentime|conns|bwhist|speed-prep|speed-clean|aps|mwan-status|mwan-off|geo-status|geo-off|usb-status|mesh-status|mesh-leave)
 			"$JOBS/plus" "$action" ;;
 		mwan-apply) "$JOBS/plus" mwan-apply "$a" "$b" "$c" "$d" "$e" ;;
+		forget) "$JOBS/plus" forget "$a" ;;
 		geo-apply) "$JOBS/plus" geo-apply "$a" "$b" ;;
 		usb-share) "$JOBS/plus" usb-share "$a" "$b" "$c" "$d" ;;
 		usb-user) "$JOBS/plus" usb-user "$a" "$b" ;;
