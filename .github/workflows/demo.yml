@@ -1,0 +1,32 @@
+# Publishes the Router Home online demo to GitHub Pages on every push to main and every release.
+# One-time setup: repository Settings → Pages → Source: "GitHub Actions".
+name: demo
+on:
+  push:
+    branches: [main]
+    paths: ['home-ui/files/www/home/**', 'dev/mock-core.js', 'dev/demo/**', '.github/workflows/demo.yml']
+  release:
+    types: [published]
+  workflow_dispatch:
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: pages
+  cancel-in-progress: true
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.pages.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: sh dev/demo/build-demo.sh demo-site "$GITHUB_REPOSITORY"
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: demo-site
+      - id: pages
+        uses: actions/deploy-pages@v4

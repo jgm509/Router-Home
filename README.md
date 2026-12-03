@@ -8,7 +8,7 @@ LuCI stays available for everything else.
 
 ## Try it online
 
-**[Open the demo](https://OWNER.github.io/REPO/)**: the real Router Home pages with a pretend router in your browser. Click everywhere; nothing is real and nothing leaves the page. Any password signs in.
+**[Open the demo](https://jgm509.github.io/router-home/)**: the real Router Home pages with a pretend router in your browser. Click everywhere; nothing is real and nothing leaves the page. Any password signs in.
 
 The demo is built by `dev/demo/build-demo.sh` and published by `.github/workflows/demo.yml` on every push to main and every release. One-time setup: repository Settings → Pages → Source: "GitHub Actions". The pretend router is `dev/mock-core.js` (the same one the tests use, through `dev/mock-router.js`).
 

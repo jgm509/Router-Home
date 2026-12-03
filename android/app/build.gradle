@@ -5,7 +5,7 @@ plugins {
 // The signing key stays private: keystore.properties and the keystore are
 // never committed. Without them only a debug build can be made.
 // Raise this by one for each release.
-def appVersionCode = 11
+def appVersionCode = 12
 
 def ksFile = rootProject.file('keystore.properties')
 def ks = new Properties()

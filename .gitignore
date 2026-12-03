@@ -6,3 +6,5 @@ android/out/
 android/tools/
 android/RouterHome.apk
 /*.tar.gz
+home-ui/release/
+android/RouterHome/

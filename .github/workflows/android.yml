@@ -65,3 +65,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload "${{ github.event.release.tag_name }}" RouterHome.apk --clobber
+
+      # run by hand (Actions → Android app → Run workflow): the APK goes on the latest release,
+      # e.g. when the release was published before the app was ready or the build had failed
+      - name: Attach to the latest release (run by hand)
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$(gh release view --json tagName -q .tagName)" RouterHome.apk --clobber
