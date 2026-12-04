@@ -5,9 +5,11 @@ on:
   push:
     branches: [main]
     paths: ['home-ui/files/www/home/**', 'dev/mock-core.js', 'dev/demo/**', '.github/workflows/demo.yml']
-  release:
-    types: [published]
   workflow_dispatch:
+# Note: no "release" trigger. A release runs on the tag ref, which the
+# github-pages environment blocks (it only allows the main branch), so a
+# release-triggered deploy fails in ~2 s. The push to main that precedes a
+# release already redeploys the demo, so this trigger isn't needed.
 permissions:
   contents: read
   pages: write
