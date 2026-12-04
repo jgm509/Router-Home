@@ -9,6 +9,7 @@ const SID = 'a'.repeat(32);
 let cfgn = 100;
 
 const PV = { session: ENV.PV_SESSION || 'no_session', enabled: false, applying: 0, gw: 'CH#12', cc: 'ch', city: 'ch-zurich' };
+const TS = { routes: ['192.168.1.0/24', '192.168.5.0/24'] };   // tailscale advertised routes (home + one extra, for testing)
 const uci = {
 	protonvpn: { main: { '.type': 'instance', enabled: '1', interface: 'protonvpn', hop_mode: 'standard', killswitch: '0', vpn_dns: 'off', rotation_enabled: '0', rotation_mode: 'interval', rotation_interval: '360' } },
 	network: {
@@ -342,6 +343,11 @@ function ubus(object, method, a) {
 	case 'home-ui.pkg_install': PV.pkg = Date.now(); return [0, { started: true }];
 	case 'home-ui.pkg_status': if (PV.pkg && Date.now() - PV.pkg > 3000) { uci.upnpd = { config: { '.type': 'upnpd', enabled: '0', secure_mode: '1', internal_iface: 'lan' } }; return [0, { state: 'done', message: 'Installed' }]; } return [0, PV.pkg ? { state: 'running', message: 'Installing…' } : { state: 'idle' }];
 	case 'home-ui.info': return [0, { version: '1.3.0', board: BOARD, hostname: uci.system.cfg20.hostname, led: BOARD.includes('cbe') ? 'cbe' : 'sbe', modem: BOARD.includes('cbe'), lpac: true, adguard: true, tailscale: true, wireguard: true, modemmanager: true, doh: false, luci: true, protonvpn: true, protonvpn_login: true }];
+	case 'home-ui.tailscale_status': return [0, { status: { BackendState: 'Running', Self: { HostName: 'home-router', TailscaleIPs: ['100.101.102.103'] } }, prefs: { AdvertiseRoutes: TS.routes }, login_url: '' }];
+	case 'home-ui.tailscale':
+		if (a.action === 'set') { TS.routes = (a.routes ? a.routes.split(',') : []).concat(a.exit_node ? ['0.0.0.0/0'] : []); return [0, { ok: true }]; }
+		if (a.action === 'up') return [0, { ok: true, login_url: '' }];
+		return [0, { ok: true }];
 	case 'home-ui.online': return [0, { online: true, device: 'wwan0', via_modem: true, latency: '38.4' }];
 	case 'home-ui.neigh': return [0, { neigh: Object.entries(clients).map(([m, c]) => `${c.ip} dev br-lan lladdr ${m} ${c.wired && c.name === 'nas' ? 'STALE' : 'REACHABLE'}`).join('\n') + '\n10.181.44.13 dev wwan0 lladdr 11:22:33:44:55:66 REACHABLE' + ((PLUS.forgot || []).includes('7a:11:22:33:44:55') ? '' : '\n192.168.1.77 dev br-lan lladdr 7a:11:22:33:44:55 STALE'), fdb_ok: true, fdb: Object.entries(clients).filter(([, c]) => c.wired && c.name !== 'nas').map(([m]) => m).join('\n') }];
 	case 'home-ui.modem_status': if (ENV.SIMPLE_MODEM) return [0, { simple: { carrier: 'Example Mobile', state: 'connected', tech: 'lte', quality: 64, registration: 'home', lte: { rsrp: -95, rsrq: -11, sinr: 12.4 }, ip: '10.20.30.40', imei: '350000000000001', model: 'EM7455' } }];
