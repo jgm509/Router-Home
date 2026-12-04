@@ -849,6 +849,29 @@ async function renderDns(page) {
 
 /* ======================= VPN ======================= */
 
+/* An IPv4/IPv6 address or CIDR, normalised; a bare address becomes /32 (or
+ * /128 for IPv6). Returns null when it isn't a valid address or range. */
+function normalizeRoute(v) {
+	v = (v || '').trim();
+	if (!v) return null;
+	let ip = v, bits = null;
+	const slash = v.indexOf('/');
+	if (slash >= 0) { ip = v.slice(0, slash); bits = v.slice(slash + 1); if (!/^\d+$/.test(bits)) return null; }
+	const m = ip.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+	if (m) {
+		if (m.slice(1).some(o => +o > 255)) return null;
+		const b = bits === null ? 32 : +bits;
+		if (b < 0 || b > 32) return null;
+		return ip + '/' + b;
+	}
+	if (ip.includes(':') && /^[0-9a-fA-F:]+$/.test(ip)) {
+		const b = bits === null ? 128 : +bits;
+		if (b < 0 || b > 128) return null;
+		return ip.toLowerCase() + '/' + b;
+	}
+	return null;
+}
+
 async function renderVpn(page) {
 	const { h, row, group, sectionTitle, hint, note, btn, busy, uci, call, every, info, fmt } = App;
 	const wgBox = h('div', h('div', { class: 'skeleton' }));
@@ -918,17 +941,54 @@ async function renderVpn(page) {
 		if (state === 'Running') {
 			const shareLan = App.toggle(routes.includes(lan), null, 'Share home network');
 			const exitT = App.toggle(exitNode, null, 'Exit node');
-			const apply = async () => {
-				await App.rpc('home-ui', 'tailscale', { action: 'set', routes: shareLan.checked ? lan : '', exit_node: exitT.checked });
-				App.toast('Saved. Approve the change in the Tailscale admin console.');
+			let extra = routes.filter(r => r !== lan);   // advertised routes beyond the home network
+			const clients = await Data.clients().catch(() => []);
+			const apply = async (msg) => {
+				const all = [...(shareLan.checked ? [lan] : []), ...extra];
+				await App.rpc('home-ui', 'tailscale', { action: 'set', routes: all.join(','), exit_node: exitT.checked });
+				App.toast(msg || 'Saved. Approve the change in the Tailscale admin console.');
 			};
-			shareLan.onchange = apply; exitT.onchange = apply;
+			shareLan.onchange = () => apply(); exitT.onchange = () => apply();
 			kids.push(group(
 				row({ icon: 'vpn', iconColor: 'var(--online)', label: 'Connected', sub: `${self.HostName || ''} · ${(self.TailscaleIPs || [])[0] || ''}` }),
 				row({ icon: 'home', label: 'Share home network', sub: `Tailscale devices can reach ${lan}`, right: shareLan }),
 				row({ icon: 'globe', label: 'Use as exit node', sub: 'Other devices can send all their internet through home', right: exitT })),
 				hint('After turning these on, approve them in the Tailscale admin console (Machines → this router → Edit route settings).'),
 				!hasZone ? note(h('span', 'Tailscale devices can\'t reach your home network until the firewall allows it. ', h('a', { href: '#', onclick: e => { e.preventDefault(); setupTsFirewall(); } }, 'Set up the firewall'))) : null);
+
+			/* advertise other routes: a device, another network, or any IP range */
+			const routeLabel = r => {
+				if (/\/32$/.test(r)) { const ip = r.slice(0, -3); const c = clients.find(d => (d.ips || []).includes(ip)); return c ? (c.label || c.name || ip) : ip; }
+				return r;
+			};
+			const routesBox = h('div');
+			const drawRoutes = () => {
+				routesBox.replaceChildren(extra.length
+					? group(...extra.map(r => row({ icon: /\/32$/.test(r) ? 'devices' : 'globe', label: routeLabel(r), sub: r,
+						right: btn('Remove', () => busy(null, async () => { extra = extra.filter(x => x !== r); drawRoutes(); await apply('Removed'); }), 'secondary small') })))
+					: h('div', { class: 'group' }, h('div', { class: 'empty' }, 'No other routes yet.')));
+			};
+			drawRoutes();
+			const devSel = App.select([['', 'Pick a device…'], ...clients.filter(c => (c.ips || []).length).map(c => [c.ips[0], `${c.label || c.name || c.ips[0]} (${c.ips[0]})`])], '', { 'aria-label': 'Device' });
+			const ipIn = App.input({ placeholder: '192.168.5.0/24, or an address', inputmode: 'decimal' });
+			devSel.onchange = () => { if (devSel.value) ipIn.value = devSel.value; };
+			const addR = btn('Add route', () => busy(addR, async () => {
+				const v = normalizeRoute(ipIn.value);
+				if (!v) throw new Error('Enter an address like 10.0.0.9, or a network like 192.168.5.0/24');
+				if (v === '0.0.0.0/0' || v === '::/0') throw new Error('To send all internet through home, use the Exit node switch above');
+				if (v === lan) shareLan.checked = true;
+				else if (!extra.includes(v)) extra.push(v);
+				ipIn.value = ''; devSel.value = '';
+				drawRoutes(); await apply('Added');
+			}), 'small');
+			kids.push(sectionTitle(['Advertise other routes', App.explain('Advertise other routes',
+					'Let your Tailscale devices reach more than the home network: another subnet, a single device, or any IP range this router can reach.',
+					'Enter a network in CIDR form like 192.168.5.0/24, or a single address like 10.0.0.9 (added as /32). Pick a device to fill in its address.',
+					{ rec: 'Approve each new route in the Tailscale admin console afterwards, the same as the home network.' })]),
+				routesBox,
+				h('div', { class: 'group' }, App.field('A device', devSel), App.field('IP or network', ipIn)),
+				h('div', { class: 'btn-row' }, addR));
+
 			const down = btn('Disconnect', () => busy(down, async () => { await App.rpc('home-ui', 'tailscale', { action: 'down' }); loadTs(); }), 'secondary small');
 			const out = btn('Sign out', () => busy(out, async () => { await App.rpc('home-ui', 'tailscale', { action: 'logout' }); loadTs(); }), 'secondary small');
 			kids.push(h('div', { class: 'btn-row' }, down, out));
