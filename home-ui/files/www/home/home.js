@@ -200,11 +200,20 @@ App.register('home', {
 		/* -------- live speed of the uplink -------- */
 		let last = null;
 		every(2000, async () => {
-			if (!upDev) return;
-			const st = await call('network.device', 'status', { name: upDev });
-			if (!st || !st.statistics) return;
+			const requested = upDev;
+            function resetRates() {
+                last = null; dl.textContent = ul.textContent = '—'; chart.clear();
+            }
+            if (!requested) { resetRates(); return; }
+            if (last && last.dev !== requested) resetRates();
+            const st = await call('network.device', 'status', { name: requested });
+            if (requested !== upDev) return;
+            if (!st || !st.statistics || !Number.isFinite(st.statistics.rx_bytes) || !Number.isFinite(st.statistics.tx_bytes)) {
+                resetRates(); return;
+            }
 			const now = performance.now(), s = st.statistics;
-			if (last && last.dev === upDev) {
+			if (last && (s.rx_bytes < last.rx || s.tx_bytes < last.tx || now <= last.t)) resetRates();
+            if (last && last.dev === upDev) {
 				const dt = (now - last.t) / 1000;
 				const d = Math.max(0, (s.rx_bytes - last.rx) * 8 / dt), u = Math.max(0, (s.tx_bytes - last.tx) * 8 / dt);
 				dl.textContent = rateLabel(d); ul.textContent = rateLabel(u);

@@ -597,3 +597,10 @@ html, body { overscroll-behavior-y: contain; }
 .ptr.spin { opacity: 1 !important; transform: translate(-50%, 60px) !important; color: var(--accent, #f60); }
 .ptr.spin svg { animation: ptr-spin .8s linear infinite; }
 @keyframes ptr-spin { to { transform: rotate(360deg); } }
+
+.card-head { flex-wrap:wrap; row-gap:8px; }
+.card-head .grow { min-width:0; overflow-wrap:anywhere; }
+.chart { margin:8px 0; border-radius:14px; background:color-mix(in srgb,var(--accent) 5%,var(--surface)); font-variant-numeric:tabular-nums; }
+.chart .grid line { stroke-dasharray:3 5; }
+.chart .grid text { font-weight:600; }
+@media(max-width:380px){.card{padding:13px}.card-head{font-size:15px}.chart svg{height:148px}}
