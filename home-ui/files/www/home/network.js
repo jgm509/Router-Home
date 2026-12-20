@@ -872,6 +872,29 @@ function normalizeRoute(v) {
 	return null;
 }
 
+/* Advertised routes that land in a network whose firewall zone doesn't let
+ * Tailscale in yet (a separate network like Game or Guest): [{ route, zone }].
+ * fw: the firewall config, ifs: Data.interfaces(). IPv4 only. */
+function tsBlockedRoutes(list, fw, ifs) {
+	const n = s => s.split('.').reduce((v, o) => v * 256 + (+o), 0);
+	const zones = App.uci.sections(fw, 'zone'), fwds = App.uci.sections(fw, 'forwarding');
+	const out = [];
+	for (const r of list) {
+		const ip = r.split('/')[0];
+		if (!/^\d+\.\d+\.\d+\.\d+$/.test(ip)) continue;
+		for (const i of ifs) for (const a of i['ipv4-address'] || []) {
+			if (!(a.mask >= 8)) continue;
+			const size = 2 ** (32 - a.mask);
+			if (Math.floor(n(ip) / size) !== Math.floor(n(a.address) / size)) continue;
+			const z = zones.find(z => [].concat(z.network || []).includes(i.interface));
+			if (!z || z.name === 'tailscale') continue;
+			if (fwds.some(f => f.src === 'tailscale' && f.dest === z.name && f.enabled !== '0')) continue;
+			if (!out.some(o => o.zone === z.name && o.route === r)) out.push({ route: r, zone: z.name });
+		}
+	}
+	return out;
+}
+
 async function renderVpn(page) {
 	const { h, row, group, sectionTitle, hint, note, btn, busy, uci, call, every, info, fmt } = App;
 	const wgBox = h('div', h('div', { class: 'skeleton' }));
@@ -937,6 +960,7 @@ async function renderVpn(page) {
 		const exitNode = [].concat(prefs.AdvertiseRoutes || []).includes('0.0.0.0/0');
 		const fw = await uci.load('firewall');
 		const hasZone = uci.sections(fw, 'zone').some(z => z.name === 'tailscale');
+		const ifs = await Data.interfaces().catch(() => []);
 		const kids = [];
 		if (state === 'Running') {
 			const shareLan = App.toggle(routes.includes(lan), null, 'Share home network');
@@ -946,6 +970,9 @@ async function renderVpn(page) {
 			const apply = async (msg) => {
 				const all = [...(shareLan.checked ? [lan] : []), ...extra];
 				await App.rpc('home-ui', 'tailscale', { action: 'set', routes: all.join(','), exit_node: exitT.checked });
+				/* a route into a separate network (Game, Guest…) also needs the firewall to let Tailscale in */
+				const blocked = hasZone ? tsBlockedRoutes(all, await uci.load('firewall'), ifs) : [];
+				if (blocked.length && await letTsIn(blocked)) { loadTs(); App.toast((msg || 'Saved') + '. Tailscale can now reach that network; approve the route in the Tailscale admin console.'); return; }
 				App.toast(msg || 'Saved. Approve the change in the Tailscale admin console.');
 			};
 			shareLan.onchange = () => apply(); exitT.onchange = () => apply();
@@ -955,6 +982,9 @@ async function renderVpn(page) {
 				row({ icon: 'globe', label: 'Use as exit node', sub: 'Other devices can send all their internet through home', right: exitT })),
 				hint('After turning these on, approve them in the Tailscale admin console (Machines → this router → Edit route settings).'),
 				!hasZone ? note(h('span', 'Tailscale devices can\'t reach your home network until the firewall allows it. ', h('a', { href: '#', onclick: e => { e.preventDefault(); setupTsFirewall(); } }, 'Set up the firewall'))) : null);
+			const blockedNow = hasZone ? tsBlockedRoutes(routes, fw, ifs) : [];
+			if (blockedNow.length) kids.push(note(h('span', `Tailscale devices can't reach ${blockedNow.map(b => b.route).join(', ')} yet: the firewall keeps them out of that network. `,
+				h('a', { href: '#', onclick: e => { e.preventDefault(); busy(null, async () => { if (await letTsIn(blockedNow)) loadTs(); }); } }, 'Let Tailscale in')), 'warn'));
 
 			/* advertise other routes: a device, another network, or any IP range */
 			const routeLabel = r => {
@@ -1005,6 +1035,12 @@ async function renderVpn(page) {
 			kids.push(h('div', { class: 'btn-row' }, up));
 		}
 		tsBox.replaceChildren(...kids);
+	}
+
+	/* allow Tailscale into the firewall zones of these routes' networks */
+	async function letTsIn(blocked) {
+		for (const z of [...new Set(blocked.map(b => b.zone))]) await uci.add('firewall', 'forwarding', { src: 'tailscale', dest: z });
+		return uci.apply('Letting Tailscale into that network…');
 	}
 
 	async function setupTsFirewall() {
