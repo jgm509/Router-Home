@@ -12,6 +12,10 @@ on:
   push:
     paths: ['android/**', '.github/workflows/android.yml']
   workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to attach the APK to (a draft works too). Leave empty for the latest published release.'
+        required: false
   release:
     types: [published]
 
@@ -55,10 +59,14 @@ jobs:
         if: always()
         run: rm -f keystore.properties "$RUNNER_TEMP/routerhome.keystore"
 
+      # only a push build keeps the APK as an artifact, and only for a day, so it barely
+      # uses Actions storage; release and hand-run builds put it on the release instead
       - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push'
         with:
           name: RouterHome-apk
           path: android/RouterHome.apk
+          retention-days: 1
 
       - name: Attach to the release
         if: github.event_name == 'release'
@@ -66,10 +74,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload "${{ github.event.release.tag_name }}" RouterHome.apk --clobber
 
-      # run by hand (Actions → Android app → Run workflow): the APK goes on the latest release,
-      # e.g. when the release was published before the app was ready or the build had failed
-      - name: Attach to the latest release (run by hand)
+      # run by hand (Actions → Android app → Run workflow): the APK goes on the release whose
+      # tag you type (a draft release works too), or on the latest published release if empty
+      - name: Attach to a release (run by hand)
         if: github.event_name == 'workflow_dispatch'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$(gh release view --json tagName -q .tagName)" RouterHome.apk --clobber
+          TAG: ${{ inputs.tag }}
+        run: |
+          [ -n "$TAG" ] || TAG="$(gh release view --json tagName -q .tagName)"
+          gh release upload "$TAG" RouterHome.apk --clobber
