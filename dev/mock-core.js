@@ -159,6 +159,18 @@ let esim = { job: { state: 'idle' }, profiles: { type: 'lpa', payload: { code: 0
 	{ iccid: '8901260123456789012', profileState: 'disabled', profileNickname: 'Old Spectrum', serviceProviderName: 'Spectrum Mobile', profileName: 'Spectrum', profileClass: 'operational' }
 ] } } };
 
+/* MOCK_GAME=1: a separate "Game" network (192.168.10.1/24, zone game) and a
+ * tailscale zone allowed into lan and wan only, like after "Set up the firewall" */
+if (ENV.MOCK_GAME) {
+	uci.network.game = { '.type': 'interface', proto: 'static', device: 'br-game', ipaddr: '192.168.10.1', netmask: '255.255.255.0' };
+	uci.network.tailscale = { '.type': 'interface', proto: 'none', device: 'tailscale0' };
+	uci.firewall.cfg90 = { '.type': 'zone', name: 'game', network: ['game'], input: 'REJECT', output: 'ACCEPT', forward: 'REJECT', home_ui_net: 'game' };
+	uci.firewall.cfg91 = { '.type': 'zone', name: 'tailscale', network: ['tailscale'], input: 'ACCEPT', output: 'ACCEPT', forward: 'ACCEPT', masq: '1' };
+	uci.firewall.cfg92 = { '.type': 'forwarding', src: 'tailscale', dest: 'lan' };
+	uci.firewall.cfg93 = { '.type': 'forwarding', src: 'tailscale', dest: 'wan' };
+	TS.routes = ['192.168.1.0/24', '192.168.10.0/24'];
+}
+
 function ifaceDump() {
 	return { interface: [
 		{ interface: 'loopback', up: true, proto: 'static', l3_device: 'lo', 'ipv4-address': [{ address: '127.0.0.1', mask: 8 }], route: [] },
@@ -169,7 +181,7 @@ function ifaceDump() {
 			'ipv4-address': [{ address: '10.181.44.12', mask: 30 }], 'ipv6-address': [{ address: '2605:8d80:1::5', mask: 64 }],
 			route: [{ target: '0.0.0.0', mask: 0, nexthop: '10.181.44.13', metric: 20 }], 'dns-server': ['10.177.0.34', '10.177.0.210'] },
 		{ interface: 'vpn', up: true, proto: 'wireguard', uptime: 5300, l3_device: 'vpn', 'ipv4-address': [{ address: '10.64.12.7', mask: 32 }], route: [] }
-	] };
+	].concat(ENV.MOCK_GAME ? [{ interface: 'game', up: true, proto: 'static', uptime: 7000, l3_device: 'br-game', device: 'br-game', 'ipv4-address': [{ address: '192.168.10.1', mask: 24 }], route: [] }] : []) };
 }
 
 function wirelessStatus() {
