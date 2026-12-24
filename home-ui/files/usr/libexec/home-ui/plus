@@ -185,10 +185,11 @@ sta_on() {
 # 3.2.6: rules made for one device (Pause, a person paused, screen time, Boost) used to say src=lan, so
 # they did nothing for a device on a guest or game network. They match the device by its MAC address
 # anyway, so they now apply on every network ('*'). Older rules are changed once, here.
+# NOTRACK rules (bedtime, see addBedtime in data.js) keep their zone: they don't work with '*'.
 fix_device_rules() {
 	local s n c=0
 	for s in $(uci -q -X show firewall | sed -n "s/^firewall\.\([^.=]*\)=rule$/\1/p"); do
-		[ "$(uci -q get firewall.$s.src)" = lan ] && [ -n "$(uci -q get firewall.$s.src_mac)" ] || continue
+		[ "$(uci -q get firewall.$s.src)" = lan ] && [ -n "$(uci -q get firewall.$s.src_mac)" ] && [ "$(uci -q get firewall.$s.target)" != NOTRACK ] || continue
 		n="$(uci -q get firewall.$s.name)"
 		case "$n" in "Pause internet"*|"Pause person"*|"$TIME_PREFIX"*|"Boost:"*) uci set firewall.$s.src='*'; c=$((c + 1)) ;; esac
 	done

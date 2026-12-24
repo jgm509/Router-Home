@@ -116,6 +116,22 @@ const Data = (() => {
 	/* person pause rules are named "Pause person: <name>" (see people.js) */
 	const PERSON_PREFIX = 'Pause person';
 
+	/* a bedtime rule, plus one that also stops connections already running when it
+	 * starts. The firewall accepts those before it looks at the REJECT rule, and
+	 * nothing flushes them at that moment. NOTRACK makes the device's packets
+	 * unknown to it, so they reach the REJECT rule too. It needs a real source
+	 * zone ('*' won't do), so there is one per zone, except the internet side. */
+	async function addBedtime(fw, rule) {
+		const { uci } = App;
+		await uci.add('firewall', 'rule', rule);
+		for (const z of uci.sections(fw, 'zone')) {
+			if (!z.name || z.name === 'wan' || z.masq === '1') continue;
+			const cut = Object.assign({}, rule, { src: z.name, target: 'NOTRACK' });
+			delete cut.dest;
+			await uci.add('firewall', 'rule', cut);
+		}
+	}
+
 	/* every device the router knows about on the home network */
 	async function clients(opts) {
 		const [radios, leases, hints, dhcp, fw, neigh, ifaces, homeui] = await Promise.all([
@@ -307,5 +323,5 @@ const Data = (() => {
 		throw new Error('Still installing. Check again in a minute.');
 	}
 
-	return { install, wireless, interfaces, uplink, clients, connText, signalBars, isModemProto, BAND_NAME, PROTO_NAME, PAUSE_PREFIX, PERSON_PREFIX, kindOfName, liveRates, wifiRates, mergeRates };
+	return { install, wireless, interfaces, uplink, clients, connText, signalBars, isModemProto, BAND_NAME, PROTO_NAME, PAUSE_PREFIX, PERSON_PREFIX, addBedtime, kindOfName, liveRates, wifiRates, mergeRates };
 })();
