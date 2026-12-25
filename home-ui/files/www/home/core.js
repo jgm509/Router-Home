@@ -39,18 +39,21 @@ const App = (() => {
 	async function rpc(object, method, params, opts) {
 		if (holding) return new Promise(() => { });	// answered after the reload instead
 		const body = { jsonrpc: '2.0', id: rpcId++, method: 'call', params: [ (opts && opts.sid) || sid || NULL_SID, object, method, params || {} ] };
-		let res;
+		/* every request has a time limit (o.limit, in seconds), so a lost connection never leaves a page waiting */
+		const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), ((opts && opts.limit) || 65) * 1000);
+		if (opts && opts.signal) opts.signal.addEventListener('abort', () => ctl.abort());
+		let res, j;
 		try {
 			res = await fetch('/ubus', {
 				method: 'POST', headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify(body), signal: opts && opts.signal,
+				body: JSON.stringify(body), signal: ctl.signal,
 				cache: 'no-store'
 			});
+			try { j = await res.json(); } catch (e) { if (ctl.signal.aborted) throw e; throw new RpcError(-2, 'The router sent an unreadable answer (HTTP ' + res.status + ').'); }
 		} catch (e) {
+			if (e instanceof RpcError) throw e;
 			throw new RpcError(-1, 'The router did not answer. Check that you are still connected to it.');
-		}
-		let j;
-		try { j = await res.json(); } catch (e) { throw new RpcError(-2, 'The router sent an unreadable answer (HTTP ' + res.status + ').'); }
+		} finally { clearTimeout(timer); }
 		if (j.error) {
 			if (j.error.code === -32002 && !(opts && opts.noLogin)) {
 				/* -32002 means "access denied": either the session expired, or this
@@ -97,7 +100,11 @@ const App = (() => {
 		return e;
 	}
 
+	/* settings that can cut the internet */
+	const NET_CONFIGS = ['network', 'firewall', 'dhcp', 'mwan3', 'pbr', 'https-dns-proxy', 'unbound', 'smartdns', 'dnsproxy'];
 	const uci = {
+		dirty: false,	/* changes are prepared but not applied */
+		leftover: false,	/* old ones are still there: drop them before preparing new ones */
 		async load(config) {
 			const r = await rpc('uci', 'get', { config }, { allowFail: true });
 			return (r && r.values) || {};
@@ -113,16 +120,24 @@ const App = (() => {
 		async set(config, section, values) {
 			const v = Object.fromEntries(Object.entries(values || {}).filter(([, x]) => x !== undefined));
 			if (!Object.keys(v).length) return;
+			if (uci.leftover) await uci.revertAll();
+			uci.dirty = true;
 			return rpc('uci', 'set', { config, section, values: v }).catch(e => { throw named(e, config, section); });
 		},
-		unset(config, section, options) { return rpc('uci', 'delete', { config, section, options }).catch(e => { throw named(e, config, section); }); },
+		unset(config, section, options) { uci.dirty = true; return rpc('uci', 'delete', { config, section, options }).catch(e => {
+			/* "Not found": none of these options is set, so there is nothing to take away */
+			if (e && e.code === 4) return;
+			throw named(e, config, section);
+		}); },
 		async add(config, type, values, name) {
+			if (uci.leftover) await uci.revertAll();
+			uci.dirty = true;
 			const p = { config, type, values };
 			if (name) p.name = name;
 			const r = await rpc('uci', 'add', p);
 			return r.section;
 		},
-		remove(config, section) { return rpc('uci', 'delete', { config, section }); },
+		remove(config, section) { uci.dirty = true; return rpc('uci', 'delete', { config, section }); },
 		/* WiFi networks get a name (wifinet0, wifinet1, …) like LuCI gives them;
 		 * unnamed ones make LuCI ask to "migrate" the wireless settings */
 		async addWifi(values) {
@@ -131,30 +146,121 @@ const App = (() => {
 			while (w['wifinet' + i]) i++;
 			return this.add('wireless', 'wifi-iface', values, 'wifinet' + i);
 		},
-		/* commit staged changes and reload services; rolls back by itself
-		 * after 30 s if the browser can't reach the router to confirm. */
-		async apply(message) {
+		/* configs with changes that are staged but not applied yet */
+		async staged() { const r = await rpc('uci', 'changes', {}, { allowFail: true }); return Object.keys((r && r.changes) || {}); },
+		/* after the router put the old settings back, the changes are staged again: drop them, or the next Save
+		 * (of something else) would bring them along */
+		async revertAll() { uci.dirty = uci.leftover = false; try { for (const c of await uci.staged()) await uci.revert(c); } catch (e) { uci.leftover = true; } },
+		/* Commit staged changes and reload services. Unless this page confirms in time, the router puts the old
+		 * settings back by itself, so a change can't lock you out. When the internet worked before, a change that
+		 * can cut it is only kept if websites still open afterwards.
+		 * o.wait     seconds to come back; long for changes that throw your own phone off
+		 * o.wifi     {ssid, key, encryption, hidden}: shown with a QR code, to join the new network
+		 * o.address  the router's new address: this page moves there
+		 * o.watch    'wifi' | 'radio' | 'address' (with o.arg): the router itself keeps the change once a device
+		 *            has joined the new WiFi, the radio is on the air, or a device uses the new address
+		 * o.net      false: don't test the internet (used by "Keep it anyway") */
+		async apply(message, o) {
+			o = o || {};
 			toast(message || 'Saving…', { sticky: true });
+			const cfgs = await uci.staged().catch(() => []);
+			const before = info.plugin && o.net !== false ? await call('home-ui', 'net_test', { age: 90 }) : null;
+			const test = !!(before && before.online) && cfgs.some(c => NET_CONFIGS.includes(c) || (c === 'wireless' && before.wifi));
+			/* a connection that restarts needs time (a modem up to 3 minutes), the firewall and DNS only seconds */
+			const slow = cfgs.includes('network') || cfgs.includes('wireless') || cfgs.includes('mwan3');
+			const wait = o.wait || (!test ? 30 : !slow ? 45 : before.modem ? 180 : 90);
+			if (o.address) await seekFrame();
+			if (o.watch) await rpc('home-ui', 'apply_watch', { kind: o.watch, sid, wait, arg: o.arg || '' });
+			const t0 = Date.now();
 			try {
-				await rpc('uci', 'apply', { rollback: true, timeout: 30 });
+				await rpc('uci', 'apply', { rollback: true, timeout: wait }, { limit: 20 });
 			} catch (e) {
-				if (e.code === 6) throw new RpcError(6, 'Another change is still being applied. Wait 30 seconds and try again.');
-				throw e;
+				if (e.code === 6) throw new RpcError(6, 'Another change is still being applied. Wait a minute and try again.');
+				if (e.code !== -1) throw e;	/* no answer: the network may already be restarting */
 			}
-			const until = Date.now() + 25000;
-			await sleep(1500);
-			while (Date.now() < until) {
+			const p = { until: t0 + wait * 1000, giveUp: t0 + (slow ? wait - 9 : 20) * 1000, test, watch: o.watch || '', address: o.address || '', wifi: o.wifi || null };
+			try { sessionStorage.setItem('home-apply', JSON.stringify(p)); } catch (e) { }
+			uci.dirty = false;
+			const ok = await uci.finish(p);
+			if (ok !== 'cut') return ok;
+			/* the change works, the internet doesn't: ask */
+			return new Promise(resolve => {
+				let done = false;
+				const end = v => { if (!done) { done = true; resolve(v); } };
+				hideToast();
+				sheet('That change cut the internet', close => h('div',
+					h('p', { class: 'explain-text' }, 'The internet worked before and stopped after this change, so the router put the old settings back.'),
+					hint('Keep it anyway if you expected that, for example because you turned a connection off on purpose.'),
+					h('div', { class: 'actions' },
+						btn('Keep it anyway', async () => { done = true; close(); uci.apply(message, Object.assign({}, o, { net: false })).then(resolve, e => { toast(e.message, { bad: true }); resolve(false); }); }, 'secondary'),
+						btn('OK', () => close()))), { onClose: async () => { if (!done) { await uci.revertAll(); end(false); } } });
+			});
+		},
+		/* wait until the change is kept (true), undone (false) or cut the internet ('cut'). Also continues after
+		 * the page was reloaded in the middle. */
+		async finish(p) {
+			let box = null, passed = !p.test, seen = false;
+			const left = () => p.until - Date.now();
+			const end = v => { try { sessionStorage.removeItem('home-apply'); } catch (e) { } box && box.close(); return v; };
+			const kept = () => { toast('Saved'); return end(true); };
+			const undone = async () => {
+				await uci.revertAll();
+				toast(p.wifi ? 'Nobody joined the new WiFi in time, so the old settings are back.' : p.address ? 'No device reached the new address in time, so the old one is back.'
+					: p.watch === 'radio' ? 'The radio didn\'t start with these settings, so the old ones are back.'
+					: 'The router could not confirm the change, so it put the old settings back.', { bad: true });
+				return end(false);
+			};
+			const long = left() > 100000;
+			if (p.wifi || p.address || (p.watch === 'radio' && long)) box = waitSheet(p, left);
+			/* give WiFi or the address time to really change: a confirmation from before that proves nothing */
+			await sleep(p.watch ? 6000 : 1500);
+			while (left() > 1200) {
+				if (p.address && p.address !== location.hostname && await reachable(p.address)) { moveTo(p.address); return new Promise(() => { }); }
+				if (p.watch === 'radio') {
+					/* only the router can tell when the radio is on the air */
+					const s = await rpc('home-ui', 'apply_state', {}, { noLogin: true, limit: 5 }).catch(() => null);
+					if (s && s.state === 'kept') return kept();
+					if (s && s.state === 'undone') return undone();
+					if (!s || s.state === 'pending') { await sleep(2500); continue; }
+				}
+				if (!passed) {
+					const n = await rpc('home-ui', 'net_test', { age: 0 }, { noLogin: true, limit: 15 }).catch(() => null);
+					if (!n) { await sleep(1500); continue; }
+					if (!n.online) {
+						if (!seen) { seen = true; toast('Checking that the internet still works…', { sticky: true }); }
+						if (Date.now() < p.giveUp && left() > 9000) { await sleep(2500); continue; }
+						await rpc('uci', 'rollback', {}, { noLogin: true, limit: 15, allowFail: true }).catch(() => { });
+						return end('cut');
+					}
+					passed = true;
+				}
 				try {
-					await rpc('uci', 'confirm', {}, { noLogin: true });
-					toast('Saved');
-					return true;
+					await rpc('uci', 'confirm', {}, { noLogin: true, limit: 5 });
+					return kept();
 				} catch (e) {
-					if (e.code === 5 || e.code === 4) { toast('Saved'); return true; } /* nothing pending */
+					/* nothing is pending any more: the router kept it by itself, or already undid it */
+					if (e.code === 5 || e.code === 4) break;
 					await sleep(1500);
 				}
 			}
-			toast('The router could not confirm the change, so it put the old settings back.', { bad: true });
-			return false;
+			/* kept by the router itself, or undone? After an undo, the changes are staged again */
+			for (let i = 0; i < 40; i++) {
+				const s = await rpc('uci', 'changes', {}, { noLogin: true, limit: 5 }).catch(e => e.code === -1 ? null : { changes: {} });
+				if (s) return Object.keys(s.changes || {}).length ? undone() : kept();
+				await sleep(2000);
+			}
+			uci.leftover = true;
+			toast('The router can\'t be reached. By now it has put the old settings back: reconnect to it and reload this page.', { bad: true, sticky: true });
+			return end(false);
+		},
+		resume() {
+			let p = null;
+			try { p = JSON.parse(sessionStorage.getItem('home-apply') || 'null'); } catch (e) { }
+			if (!p) return;
+			if (Date.now() > p.until + 60000) { try { sessionStorage.removeItem('home-apply'); } catch (e) { } return; }
+			p.wifi = null; p.address = '';
+			toast('Finishing the last change…', { sticky: true });
+			uci.finish(p).then(async v => { if (v === 'cut') { await uci.revertAll(); toast('That change cut the internet, so the old settings are back.', { bad: true }); } });
 		},
 		revert(config) { return rpc('uci', 'revert', { config }, { allowFail: true }); }
 	};
@@ -324,8 +430,8 @@ const App = (() => {
 	function select(options, value, attrs) {
 		const s = h('select', attrs);
 		for (const o of options) {
-			const [v, l] = Array.isArray(o) ? o : [o, o];
-			s.appendChild(h('option', { value: v, selected: String(v) === String(value) }, l));
+			const [v, l, off] = Array.isArray(o) ? o : [o, o];
+			s.appendChild(h('option', { value: v, disabled: off === true, selected: String(v) === String(value) }, l));
 		}
 		return s;
 	}
@@ -354,11 +460,16 @@ const App = (() => {
 		const old = button ? Array.from(button.childNodes) : null;
 		if (button) { button.disabled = true; button.replaceChildren(h('span', { class: 'spinner' })); }
 		try { return await fn(); }
-		catch (e) { toast(e.message || String(e), { bad: true }); console.error(e); }
+		catch (e) {
+			toast(e.message || String(e), { bad: true }); console.error(e);
+			/* stopped halfway: what was prepared must not come along with the next Save */
+			if (uci.dirty) uci.revertAll();
+		}
 		finally { if (button && button.isConnected) { button.disabled = false; button.replaceChildren(...old); } }
 	}
 
 	let toastTimer;
+	const hideToast = () => { $('#toast').className = ''; };
 	function toast(msg, o) {
 		const t = $('#toast');
 		t.textContent = msg;
@@ -400,7 +511,7 @@ const App = (() => {
 			o && o.onClose && o.onClose();
 			prevFocus && prevFocus.focus && prevFocus.focus();
 		};
-		const onKey = e => { if (e.key === 'Escape') close(); };
+		const onKey = e => { if (e.key === 'Escape' && sheetStack[sheetStack.length - 1] === rec) close(); };	/* only the top one */
 		const body = h('div', { class: 'sheet-body' });
 		const box = h('div', { class: 'sheet', role: 'dialog', 'aria-modal': 'true', 'aria-label': title },
 			h('div', { class: 'grabber' }),
@@ -439,6 +550,117 @@ const App = (() => {
 		});
 	}
 
+	/* one line of text to type, instead of the browser's own box. Resolves to the text, or null. */
+	function ask(title, label, okLabel, o) {
+		return new Promise(resolve => {
+			let out = null;
+			sheet(title, close => {
+				const i = input(Object.assign({ onkeydown: e => { if (e.key === 'Enter') { e.preventDefault(); out = i.value.trim(); close(); } } }, o || {}));
+				return h('div', h('div', { class: 'group' }, field(label, i)),
+					h('div', { class: 'actions' }, btn('Cancel', () => close(), 'secondary'), btn(okLabel || 'OK', () => { out = i.value.trim(); close(); })));
+			}, { autofocus: true, onClose: () => resolve(out) });
+		});
+	}
+
+	/* ---------- choices and times open in the app's own sheet ----------
+	 * A <select> or time field stays what it is (its value and "change" work as always), but a tap on it opens a
+	 * sheet instead of the phone's own popup. app.css lets taps through them (pointer-events), so no browser can
+	 * open its popup first; the tap is matched by its place on the screen. */
+	const OWN = 'select:not([multiple]), input[type=time]';
+	function nameOf(el) {
+		const f = el.closest('.field'), r = el.closest('.row');
+		const t = f && f.querySelector(':scope > span') || r && r.querySelector('.label');
+		return el.getAttribute('aria-label') || (t && t.textContent.trim()) || 'Choose';
+	}
+	function setValue(el, v) {
+		if (el.value === v) return;
+		el.value = v;
+		for (const n of ['input', 'change']) el.dispatchEvent(new Event(n, { bubbles: true }));
+	}
+	function pickOption(sel) {
+		/* "Choose a device…" is a hint, not a choice */
+		const all = [...sel.options].filter(o => !o.hidden && !(o.value === '' && /(…|\.\.\.)$/.test(o.text)));
+		sheet(nameOf(sel), close => {
+			const list = h('div', { class: 'group picks', role: 'listbox' });
+			const draw = text => {
+				const w = (text || '').toLowerCase().split(/\s+/).filter(Boolean);
+				const hits = all.filter(o => w.every(x => o.text.toLowerCase().includes(x)));
+				let grp = null; const rows = [];
+				for (const o of hits) {
+					const g = o.parentElement.tagName === 'OPTGROUP' ? o.parentElement.label : null;
+					if (g !== grp) { grp = g; if (g) rows.push(h('div', { class: 'pick-group' }, g)); }
+					rows.push(h('button', { type: 'button', role: 'option', class: 'pick', disabled: o.disabled, 'aria-selected': o.selected ? 'true' : 'false',
+						onclick: () => { close(); setValue(sel, o.value); } }, h('span', o.text), h('span', { class: 'mark' }, o.selected ? icon('check') : null)));
+				}
+				list.replaceChildren(...(rows.length ? rows : [h('div', { class: 'empty' }, all.length ? 'Nothing found' : 'Nothing to choose from yet')]));
+			};
+			draw();
+			const find = all.length > 12 ? input({ type: 'search', class: 'find', placeholder: 'Search', 'aria-label': 'Search', oninput: e => draw(e.target.value) }) : null;
+			setTimeout(() => { const c = list.querySelector('[aria-selected=true]'); if (c && find) c.scrollIntoView({ block: 'center' }); }, 60);
+			return h('div', find, list);
+		});
+	}
+	function pickTime(el) {
+		const h12 = new Intl.DateTimeFormat([], { hour: 'numeric' }).resolvedOptions().hour12;
+		let [hh, mm] = (/^\d\d:\d\d/.test(el.value) ? el.value : '00:00').split(':').map(Number);
+		const two = n => String(n).padStart(2, '0');
+		sheet(nameOf(el), close => {
+			const box = h('div');
+			const cell = (label, on, set) => h('button', { type: 'button', class: 'tcell', 'aria-pressed': on ? 'true' : 'false', onclick: () => { set(); draw(); } }, label);
+			const draw = () => {
+				const mins = [...new Set([0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, mm])].sort((a, b) => a - b);
+				box.replaceChildren(
+					h('div', { class: 'tnow' }, h12 ? `${hh % 12 || 12}:${two(mm)} ${hh < 12 ? 'AM' : 'PM'}` : `${two(hh)}:${two(mm)}`),
+					h12 ? seg([['0', 'AM'], ['12', 'PM']], hh < 12 ? '0' : '12', v => { hh = hh % 12 + +v; draw(); }) : null,
+					h('div', { class: 'tlabel' }, 'Hour'),
+					h('div', { class: 'tgrid' }, Array.from({ length: h12 ? 12 : 24 }, (_, i) => h12 ? cell(String(i || 12), hh % 12 === i, () => { hh = i + (hh < 12 ? 0 : 12); }) : cell(two(i), hh === i, () => { hh = i; }))),
+					h('div', { class: 'tlabel' }, 'Minutes'),
+					h('div', { class: 'tgrid' }, mins.map(m => cell(two(m), mm === m, () => { mm = m; }))));
+			};
+			draw();
+			return h('div', box, h('div', { class: 'actions' }, btn('Cancel', () => close(), 'secondary'), btn('Set', () => { close(); setValue(el, `${two(hh)}:${two(mm)}`); })));
+		});
+	}
+	/* A file field in the app's own look. The real input lies invisible on top, so a tap, the keyboard and dropping a
+	 * file work as always. Use it like an input: .files, and onchange. */
+	function filePick(attrs) {
+		const { onchange, accept = '', about } = attrs || {}, ends = [...new Set(accept.split(',').filter(x => x[0] === '.'))].filter(x => x !== '.tgz');
+		const name = h('span', { class: 'fp-name' }), sub = h('span', { class: 'fp-sub' }), act = h('span', { class: 'fp-act' }), ic = h('span', { class: 'fp-ic' });
+		const inp = h('input', { type: 'file', accept, 'aria-label': 'Choose a file' });
+		const box = h('span', { class: 'filepick' }, ic, h('span', { class: 'fp-main' }, name, sub), act, inp);
+		const draw = () => {
+			const f = inp.files[0];
+			box.classList.toggle('has', !!f);
+			ic.replaceChildren(icon(f ? 'check' : 'upload'));
+			name.textContent = f ? f.name : 'No file yet';
+			sub.textContent = f ? fmt.bytes(f.size) : about ? about : ends.length ? 'Ends in ' + ends.join(' or ') : 'From this device';
+			act.textContent = f ? 'Change' : 'Choose';
+		};
+		inp.addEventListener('change', e => { draw(); if (onchange) onchange(e); });
+		Object.defineProperty(box, 'files', { get: () => inp.files });
+		draw();
+		return box;
+	}
+	const openOwn = el => { if (!el.disabled) el.tagName === 'SELECT' ? pickOption(el) : pickTime(el); };
+	document.addEventListener('click', e => {
+		const at = e.target;
+		if (!at || !at.closest) return;
+		let el = at.matches(OWN) ? at : null;
+		if (!el) for (let b = at, n = 0; b && n < 4 && !el && b !== document.body; b = b.parentElement, n++)
+			el = [...b.querySelectorAll(OWN)].find(x => { const r = x.getBoundingClientRect(); return r.width && e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom; });
+		/* anywhere in its field, or in a row that has nothing else to tap */
+		if (!el && !at.closest('button, a, input, textarea')) {
+			const f = at.closest('.field, div.row');
+			if (f) { const own = f.querySelectorAll(OWN); if (own.length === 1 && f.querySelectorAll('input, textarea, button:not(.explain), a').length === (own[0].tagName === 'SELECT' ? 0 : 1)) el = own[0]; }
+		}
+		if (!el) return;
+		e.preventDefault(); e.stopPropagation();
+		openOwn(el);
+	}, true);
+	document.addEventListener('keydown', e => {
+		if ((e.key === 'Enter' || e.key === ' ' || (e.key === 'ArrowDown' && e.altKey)) && e.target.matches && e.target.matches('select:not([multiple])')) { e.preventDefault(); openOwn(e.target); }
+	}, true);
+
 	function qrSvg(text) {
 		const q = qrcode(0, 'M');
 		q.addData(text);
@@ -449,6 +671,70 @@ const App = (() => {
 		const wrap = h('div', { class: 'qr' });
 		wrap.innerHTML = `<svg viewBox="0 0 ${n + 2 * m} ${n + 2 * m}" shape-rendering="crispEdges" role="img" aria-label="QR code"><path d="${d}" fill="#000"/></svg>`;
 		return wrap;
+	}
+
+	/* ---------------- changes that throw your own phone off ---------------- */
+
+	/* does this address answer? The page itself may only talk to the router, so a hidden frame asks (seek.js).
+	 * Load the frame before the network changes: afterwards it can't be fetched any more. */
+	let seeker = null, seekId = 0;
+	function seekFrame() {
+		return seeker || (seeker = new Promise(r => {
+			const f = h('iframe', { src: 'seek.html', hidden: true, title: '', 'aria-hidden': 'true' });
+			const t = setTimeout(() => { seeker = null; r(null); }, 6000);
+			window.addEventListener('message', function on(e) { if (e.source !== f.contentWindow || !e.data || !e.data.seekReady) return; clearTimeout(t); window.removeEventListener('message', on); r(f); });
+			document.body.append(f);
+		}));
+	}
+	async function seek(url, ms) {
+		const f = await seekFrame();
+		if (!f) return { ok: false };
+		const id = ++seekId;
+		return new Promise(r => {
+			const t = setTimeout(() => { window.removeEventListener('message', on); r({ ok: false }); }, (ms || 3000) + 1500);
+			function on(e) { if (e.source !== f.contentWindow || !e.data || e.data.sought !== id) return; clearTimeout(t); window.removeEventListener('message', on); r(e.data); }
+			window.addEventListener('message', on);
+			f.contentWindow.postMessage({ seek: url, id, ms: ms || 3000 }, location.origin);
+		});
+	}
+	/* is a router page at this address? */
+	async function reachable(addr) {
+		if (addr === location.host) return rpc('session', 'access', {}, { noLogin: true, limit: 4 }).then(() => true, e => e.code !== -1);
+		return (await seek(`${location.protocol}//${addr}/home/icons/icon-192.png?${Date.now()}`, 2500)).ok;
+	}
+	function moveTo(addr) {
+		try { sessionStorage.removeItem('home-apply'); } catch (e) { }
+		if (window.RouterHomeApp && RouterHomeApp.moved) { RouterHomeApp.moved(addr); return; }
+		location.replace(`${location.protocol}//${addr}/home/`);
+	}
+	/* after "ms", open the router's page wherever it answers: the new address, or this one if it didn't change */
+	async function follow(addr, ms) {
+		await seekFrame();
+		await sleep(ms);
+		for (let i = 0; i < 60; i++) {
+			if (await reachable(addr)) return moveTo(addr);
+			if (i > 4 && await reachable(location.host)) return location.reload();
+			await sleep(2000);
+		}
+		moveTo(addr);
+	}
+	/* what to do on this phone while the router waits */
+	function waitSheet(p, left) {
+		const time = h('strong'), w = p.wifi;
+		hideToast();
+		const url = p.address ? `${location.protocol}//${p.address}/home/` : '';
+		const s = sheet(w ? 'Join the new WiFi' : p.address ? `The router moves to ${p.address}` : 'Listening for radar', h('div',
+			p.watch === 'radio' ? [h('p', { class: 'explain-text' }, 'This channel is shared with weather radar. The router must listen for 1 to 10 minutes before it may use it; until then this band is off.'),
+				hint(h('span', 'You can close this. The router finishes by itself, and puts the old settings back if the radio isn\'t on the air within ', time, '.'))]
+			: w ? [h('p', { class: 'explain-text' }, 'If this phone uses this WiFi, it drops off now. Join it again in the WiFi settings with these details, then come back here.'),
+				h('dl', { class: 'kv' }, h('dt', 'Network'), h('dd', w.ssid), h('dt', 'Password'), h('dd', { class: 'mono' }, w.encryption === 'none' || w.encryption === 'owe' ? 'No password' : w.key)),
+				typeof WifiShare !== 'undefined' ? qrSvg(WifiShare.code(w)) : null,
+				hint(h('span', 'The change is kept as soon as any device joins with the new details. If none does within ', time, ', the old ones come back.'))]
+			: [h('p', { class: 'explain-text' }, 'Your devices need a new address. WiFi devices reconnect by themselves; if this page doesn\'t move on, turn WiFi off and on. Unplug and replug devices on a cable.'),
+				h('p', null, h('a', { href: url }, `Open ${url}`)),
+				hint(h('span', 'This page opens the new address by itself. If no device reaches it within ', time, ', the old address comes back.'))]), { modal: p.watch !== 'radio' });
+		const t = setInterval(() => { const l = Math.max(0, Math.round(left() / 1000)); time.textContent = `${Math.floor(l / 60)}:${String(l % 60).padStart(2, '0')}`; if (!s.box.isConnected) clearInterval(t); }, 500);
+		return s;
 	}
 
 	/* ---------------- formatting ---------------- */
@@ -543,6 +829,7 @@ const App = (() => {
 		const name = views[parts[0]] ? parts[0] : 'home';
 		noteNav();
 		if (location.hash !== lastHash) { prevHash = lastHash; lastHash = location.hash; }
+		recent.add(parts.filter(Boolean).join('/'));
 		timers.forEach(s => s()); timers = [];
 		$('#sheet-root').replaceChildren(); sheetStack.length = 0; document.body.classList.remove('sheet-open');
 		document.body.classList.remove('login-mode');
@@ -621,67 +908,100 @@ const App = (() => {
 	function openQuick() {
 		sheet(info.hostname || 'Router', close => h('div',
 			group(
-				row({ icon: 'search', label: 'Search', sub: 'Find a page or setting', onClick: () => { close(); openSearch(); } }),
-				row({ icon: 'system', label: 'System settings', sub: 'Name, password, updates, backup', onClick: () => { close(); go('system'); } }),
-				row({ icon: 'palette', label: 'Appearance', value: Theme.name(), onClick: () => { close(); go('more/appearance'); } }),
+				row({ icon: 'search', label: 'Search', onClick: () => { close(); openSearch(); } }),
+				row({ icon: 'system', label: 'This router', sub: 'Password, updates, backup', onClick: () => { close(); go('system'); } }),
+				row({ icon: 'palette', label: 'Colors', value: Theme.name(), onClick: () => { close(); go('more/appearance'); } }),
 				row({ icon: 'power', label: 'Restart router', onClick: async () => {
 					if (!await confirmBox('Restart the router?', 'The internet will be down for about a minute.', 'Restart')) return;
 					await call('system', 'reboot'); toast('Restarting…'); close();
 				} }),
 				row({ icon: 'user', label: 'Sign out', onClick: () => logout() }))));
 	}
-	/* search every page by name or by what it does */
-	const SEARCH_INDEX = [
-		['Dashboard', 'Your connection, traffic and clients', 'home', 'dashboard home overview status'],
-		['Clients', 'Every device, pause, rename, wake up', 'devices', 'clients devices pause wifi rename'],
-		['People', 'Pause a whole person\'s devices at once', 'network/people', 'people kids family parental bedtime'],
-		['Internet speed', 'Shaping, gaming priority, boost a device', 'network/qos', 'qos speed sqm gaming boost latency bufferbloat'],
-		['Dynamic DNS', 'A name that follows your address', 'network/ddns', 'ddns dynamic dns domain name'],
-		['Data usage', 'Monthly totals, top sites, last 24 hours', 'network/usage', 'data usage traffic top sites monthly'],
-		['Security check', 'Find risky settings and fix them', 'network/security', 'security check firewall risk'],
-		['Firewall', 'Port forwarding, rules, zones, UPnP', 'network/firewall', 'firewall ports forward upnp rules'],
-		['Networks', 'Guest and smart-home networks', 'network/lans', 'networks guest iot vlan lan'],
-		['DNS', 'Choose who answers website name lookups', 'network/dns', 'dns nameserver'],
-		['VPN', 'Proton VPN, NordVPN, Mullvad, WireGuard, Tailscale', 'network/vpn', 'vpn wireguard tailscale proton nord nordvpn mullvad burrow'],
-		['Mobile & eSIM', 'Signal, carrier, APN, eSIM profiles', 'network/mobile', 'mobile esim modem 5g sim apn'],
-		['Connection check', 'Find out why the internet doesn\'t work', 'network/check', 'diagnose connection check offline fix'],
-		['AdGuard Home', 'Block ads, sites and services', 'network/adguard', 'adguard ads block dns filter'],
-		['WiFi', 'Networks, passwords, channels', 'wifi', 'wifi wireless ssid password channel'],
-		['System settings', 'Name, time zone, password, updates, backup', 'system', 'system settings name password update backup reset'],
-		['Appearance', 'Theme and accent color', 'more/appearance', 'appearance theme dark light color'],
-		['System monitoring', 'CPU, memory, load, temperatures', 'more/monitor', 'monitoring cpu memory temperature load'],
-		['Storage', 'Space used, mount points', 'more/storage', 'storage disk space'],
-		['Realtime charts', 'Live traffic, CPU and memory graphs', 'more/charts', 'charts realtime graphs'],
-		['Network tools', 'Ping, traceroute, DNS lookup, speed test', 'more/tools', 'tools ping traceroute dns speed test'],
-		['Services & schedules', 'Start, stop, run at boot, scheduled tasks', 'more/services', 'services cron schedule tasks'],
-		['Packages', 'Installed apps, find and install', 'more/packages', 'packages install apps opkg apk'],
-		['Lights', 'Every LED, night mode', 'more/lights', 'lights led night'],
-		['Smart home', 'Thread, Bluetooth and Zigbee', 'more/iot', 'iot thread bluetooth zigbee matter'],
-		['Alerts', 'Messages on your phone', 'plus/alerts', 'alerts notifications ntfy telegram new device'],
-		['WiFi schedule', 'WiFi off at night', 'plus/wifisched', 'wifi schedule night off timer'],
-		['Screen time', 'Daily internet allowance per device', 'plus/screentime', 'screen time limit kids allowance parental'],
-		['Mesh WiFi', 'Create or join a mesh', 'plus/mesh', 'mesh 802.11s extender access point repeater'],
-		['Routers on this network', 'Access points and mesh nodes', 'plus/routers', 'access points routers mesh nodes'],
-		['Two internet connections', 'Backup or load balancing', 'plus/wan2', 'dual wan failover load balancing mwan3 backup'],
-		['Block countries', 'Country blocking with banIP', 'plus/geo', 'block country geoip banip'],
-		['USB drive sharing', 'Share a drive at home', 'plus/usb', 'usb drive share samba smb nas'],
-		['Live connections', 'What devices talk to', 'plus/conns', 'connections conntrack live'],
-		['Usage history', 'Hour by hour per device', 'plus/bwhist', 'usage history bandwidth graph'],
-		['Speed to the router', 'Find weak WiFi spots', 'plus/lanspeed', 'speed test lan wifi'],
-		['Check for a new OpenWrt version', 'Attended sysupgrade', 'system', 'firmware update upgrade attended sysupgrade asu new version']
+	/* The one map of every page: More, its groups, the search and the back links are all made from it.
+	 * Groups go by what someone wants to do, not by how the router is built. A group holds at most 7 or 8 pages and
+	 * fits on one screen, and "sub" is a few words, never a sentence.
+	 * A page: [name, few words, path, icon, groups, more words to find it by, shown when (optional)] */
+	const GROUPS = [
+		['fix', 'Fix a problem', 'No internet, slow, restart', 'refresh'],
+		['family', 'Family', 'Pause, screen time, alerts', 'user'],
+		['internet', 'Internet', 'Speed, backup line, mobile', 'globe'],
+		['privacy', 'Privacy & safety', 'VPN, DNS, ad blocking', 'shield'],
+		['nets', 'WiFi & networks', 'Guest WiFi, mesh', 'wifi'],
+		['usage', 'Usage', 'Data, history, live charts', 'chart'],
+		['router', 'This router', 'Password, updates, backup', 'system'],
+		['expert', 'Advanced', 'Apps, storage, services', 'package']
 	];
+	const PAGES = [
+		['Connection check', 'Why the internet is down', 'network/check', 'refresh', 'fix', 'diagnose offline fix broken outage go back working settings undo'],
+		['Speed to the router', 'Find weak WiFi spots', 'plus/lanspeed', 'gauge', 'fix nets', 'speed test lan slow wifi'],
+		['Network tools', 'Ping, speed test, lookups', 'more/tools', 'tools', 'fix', 'traceroute dns arp routes speedtest'],
+		['System log', 'Messages from the router', 'system/log', 'log', 'fix expert', 'logs errors messages'],
+		['People', 'Pause a whole person', 'network/people', 'user', 'family', 'kids family parental bedtime pause'],
+		['Screen time', 'Minutes a day, per device', 'plus/screentime', 'clock', 'family', 'limit kids allowance parental'],
+		['WiFi schedule', 'WiFi off at night', 'plus/wifisched', 'wifi', 'family nets', 'night off timer'],
+		['Alerts', 'Messages on your phone', 'plus/alerts', 'phone', 'family', 'notifications ntfy telegram new device'],
+		['Connections', 'Internet line, home address', 'network', 'interfaces', 'internet', 'interfaces wan lan pppoe dhcp address modem ip vlan'],
+		['Internet speed', 'Gaming, boost a device', 'network/qos', 'gauge', 'internet', 'qos sqm gaming boost latency bufferbloat shaping'],
+		['Two internet lines', 'Backup, or both at once', 'plus/wan2', 'link', 'internet', 'dual wan failover load balancing mwan3 backup two internet connections'],
+		['Mobile & eSIM', 'Signal, SIM, APN', 'network/mobile', 'sim', 'internet', 'modem 5g lte carrier profiles', () => info.modem],
+		['Dynamic DNS', 'A name for your address', 'network/ddns', 'globe', 'internet', 'ddns domain hostname'],
+		['VPN', 'Hide or join a network', 'network/vpn', 'vpn', 'privacy', 'wireguard tailscale proton nord nordvpn mullvad burrow tunnel'],
+		['DNS', 'Who looks up websites', 'network/dns', 'dns', 'privacy', 'nameserver encrypted doh'],
+		['AdGuard Home', 'Block ads and sites', 'network/adguard', 'shield', 'privacy', 'adblock filter ads parental', () => info.adguard],
+		['Firewall', 'Open ports, rules', 'network/firewall', 'lock', 'privacy', 'port forward forwarding upnp zones'],
+		['Security check', 'Find risky settings', 'network/security', 'check', 'privacy', 'risk safe'],
+		['Block countries', 'Refuse whole countries', 'plus/geo', 'globe', 'privacy', 'geoip banip country'],
+		['WiFi', 'Name, password, channel', 'wifi', 'wifi', 'nets', 'wireless ssid password channel qr'],
+		['Guest & other networks', 'Guests, smart home', 'network/lans', 'home', 'nets', 'networks guest iot vlan lan'],
+		['Mesh WiFi', 'Join routers together', 'plus/mesh', 'link', 'nets', '802.11s extender access point repeater'],
+		['Other routers', 'Access points, mesh nodes', 'plus/routers', 'antenna', 'nets', 'routers on this network access points'],
+		['Data usage', 'Per month, per device', 'network/usage', 'download', 'usage', 'traffic top sites monthly'],
+		['Usage history', 'Hour by hour', 'plus/bwhist', 'chart', 'usage', 'bandwidth graph'],
+		['Live connections', 'What devices talk to', 'plus/conns', 'interfaces', 'usage', 'conntrack'],
+		['Live charts', 'Traffic, processor, memory', 'more/charts', 'chart', 'usage', 'realtime graphs cpu'],
+		['Router health', 'Heat, memory, load', 'more/monitor', 'thermo', 'usage', 'system monitoring cpu memory temperature load'],
+		['Name, time & password', '', 'system/name', 'edit', 'router', 'hostname time zone admin password change'],
+		['Updates', 'OpenWrt, Router Home, add-ons', 'system/updates', 'refresh', 'router', 'firmware update upgrade attended sysupgrade asu new version addons'],
+		['Back up & restore', 'One file with everything', 'system/backup', 'download', 'router', 'backup restore save settings file'],
+		['Colors', 'Dark, light, accent', 'more/appearance', 'palette', 'router', 'appearance theme look dark light'],
+		['Lights & fan', 'Night mode, cooling', 'system/hardware', 'light', 'router', 'led fan cooling temperature status light front'],
+		['About this router', 'Model, version', 'system/about', 'box', 'router', 'model kernel firmware uptime'],
+		['Restart or reset', 'Restart, defaults, factory', 'system/restart', 'power', 'fix router', 'reboot reset factory default restart power'],
+		['Apps', 'Install and remove', 'more/packages', 'package', 'expert', 'packages install opkg apk software'],
+		['Services & schedules', 'Start, stop, timed tasks', 'more/services', 'services', 'expert', 'cron scheduled tasks boot'],
+		['Storage', 'Free space, drives', 'more/storage', 'storage', 'expert', 'disk space mount'],
+		['USB drive sharing', 'Share a drive at home', 'plus/usb', 'storage', 'expert', 'samba smb nas', () => info.usb !== false],
+		['Smart-home radio', 'Thread, Bluetooth, Zigbee', 'more/iot', 'antenna', 'expert', 'iot matter thread bluetooth zigbee', () => info.iot],
+		['Clients', 'Every device', 'devices', 'devices', '', 'devices pause rename wake phone'],
+		['Dashboard', 'Everything at a glance', 'home', 'dashboard', '', 'home overview status']
+	];
+	const pages = () => PAGES.filter(p => !p[6] || p[6]());
+	const pagesIn = g => pages().filter(p => p[4].split(' ').includes(g));
+	const pageRow = (p, then) => row({ icon: p[3], label: p[0], sub: p[1] || null, onClick: () => { then && then(); go(p[2]); } });
+	/* every word has to be somewhere; pages with the word in their name come first */
+	function findPages(text) {
+		const w = text.trim().toLowerCase().split(/\s+/).filter(Boolean);
+		if (!w.length) return [];
+		return pages().map(p => { const name = p[0].toLowerCase(), all = `${name} ${p[1]} ${p[5]}`.toLowerCase();
+			return [p, w.every(x => all.includes(x)) ? (name.startsWith(w[0]) ? 3 : w.some(x => name.includes(x)) ? 2 : 1) : 0]; })
+			.filter(x => x[1]).sort((a, b) => b[1] - a[1]).map(x => x[0]).slice(0, 8);
+	}
+	const noHit = () => h('div', { class: 'group' }, h('div', { class: 'empty' }, 'Nothing found. Try one word, like “password” or “guest”.'));
+	/* the pages someone really uses, newest first (kept in this browser only) */
+	const recent = {
+		list() { try { return JSON.parse(localStorage.getItem('home-recent') || '[]').map(x => pages().find(p => p[2] === x)).filter(Boolean); } catch (e) { return []; } },
+		add(path) {
+			if (!PAGES.some(p => p[2] === path && p[4])) return;
+			try { localStorage.setItem('home-recent', JSON.stringify([path, ...JSON.parse(localStorage.getItem('home-recent') || '[]').filter(x => x !== path)].slice(0, 4))); } catch (e) { }
+		}
+	};
 	function openSearch() {
-		const q = input({ type: 'search', placeholder: 'Search settings…', 'aria-label': 'Search settings' });
+		const q = input({ type: 'search', placeholder: 'What are you looking for?', 'aria-label': 'Search settings' });
 		const results = h('div');
 		let close;
 		function draw() {
-			const s = q.value.trim().toLowerCase();
-			const idx = SEARCH_INDEX.filter(([, , path]) => !(path === 'plus/usb' && info.usb === false));	/* no USB port: no USB sharing */
-			const hits = s ? idx.filter(([t, sub, , k]) => (t + ' ' + sub + ' ' + k).toLowerCase().includes(s)) : idx.slice(0, 8);
-			results.replaceChildren(
-				hits.length ? group(...hits.map(([t, sub, hash]) => row({ icon: 'search', label: t, sub, onClick: () => { close(); go(hash); } }))) :
-					h('div', { class: 'group' }, h('div', { class: 'empty' }, 'No match — try “wifi”, “speed” or “guest”.'))
-			);
+			const hits = q.value.trim() ? findPages(q.value) : recent.list();
+			results.replaceChildren(hits.length ? group(...hits.map(p => pageRow(p, () => close()))) : q.value.trim() ? noHit() : h('span'));
 		}
 		q.oninput = draw;
 		sheet('Search', c => { close = c; draw(); return h('div', h('div', { class: 'group' }, field('Find a page', q)), results); });
@@ -697,6 +1017,14 @@ const App = (() => {
 	/* where a "back" link should go: the page the user came from, when it was "More" */
 	function backTo(def, defLabel) {
 		if (/^#\/more\/?$/.test(prevHash)) return ['#/more', 'More'];
+		const g = GROUPS.find(x => prevHash === '#/more/' + x[0]);
+		if (g) return [prevHash, g[1]];
+		if (/^#\/system\/?$/.test(prevHash) && def !== '#/network') return ['#/system', 'This router'];
+		/* opened some other way: back to the group it belongs to */
+		if (def === '#/more') {
+			const p = PAGES.find(x => '#/' + x[2] === location.hash), first = p && GROUPS.find(x => x[0] === p[4].split(' ')[0]);
+			if (first) return first[0] === 'router' ? ['#/system', first[1]] : ['#/more/' + first[0], first[1]];
+		}
 		return [def, defLabel];
 	}
 
@@ -749,6 +1077,9 @@ const App = (() => {
 		buildTabs();
 		if (!location.hash) location.hash = '#/home';
 		route();
+		uci.resume();
+		/* the Android app asks once whether this phone should get alerts */
+		if (info.plugin && window.RouterHomeApp && RouterHomeApp.offerAlerts) RouterHomeApp.offerAlerts();
 	}
 
 	/* ---------------- install as an app ---------------- */
@@ -780,8 +1111,8 @@ const App = (() => {
 	}
 
 	return {
-		start, rpc, call, uci, h, $, icon, row, group, sectionTitle, explain, hint, note, field, input, password, select, toggle, seg, btn, busy,
-		toast, sheet, confirm: confirmBox, qrSvg, fmt, register, every, go, route, info, sleep, logout, RpcError, pwa, setBadge, backTo, openQuick, openSearch, restartWait,
+		start, rpc, call, uci, h, $, icon, row, group, sectionTitle, explain, hint, note, field, filePick, input, password, select, toggle, seg, btn, busy,
+		toast, sheet, confirm: confirmBox, ask, qrSvg, fmt, register, every, go, route, info, sleep, logout, RpcError, pwa, setBadge, backTo, GROUPS, pagesIn, pageRow, findPages, noHit, recent, openQuick, openSearch, restartWait, reachable, follow, seek,
 		get sid() { return sid; }
 	};
 })();

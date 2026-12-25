@@ -16,6 +16,18 @@
 #listView .page-title { margin-bottom:4px; }
 .add-row .label { color: var(--accent); }
 .key-row .main .sub { white-space: normal; }
+.routers .ic, .result .ic { position: relative; }
+.dot { position: absolute; right: -2px; bottom: -2px; width: 13px; height: 13px; border-radius: 50%; border: 2.5px solid var(--surface); background: var(--muted); }
+.dot.on { background: var(--good); } .dot.off { background: var(--offline); } .dot.warn { background: var(--warn); }
+.dot.wait { animation: breathe 1.4s ease-in-out infinite; }
+.sub.bad { color: var(--offline); }
+.switch { flex: none; appearance: none; width: 50px; height: 30px; border-radius: 99px; background: var(--line); position: relative; margin: 0; transition: background .15s; }
+.switch::after { content: ""; position: absolute; top: 3px; left: 3px; width: 24px; height: 24px; border-radius: 50%; background: #fff; transition: transform .15s; }
+.switch:checked { background: var(--accent); } .switch:checked::after { transform: translateX(20px); }
+.set .sub { white-space: normal; }
+.result .row { align-items: flex-start; } .result .label, .result .sub { white-space: normal; }
+.verdict { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 14px 16px; margin-bottom: 14px; font-weight: 560; }
+.verdict p { font-weight: 400; color: var(--muted); margin: 6px 0 0; }
 </style>
 </head>
 <body>
@@ -26,6 +38,12 @@
 		<div class="group routers" id="list"></div>
 		<div class="group" style="margin-top:12px">
 			<button class="row add-row" id="add" type="button"><span class="ic" data-icon="plus"></span><span class="main"><span class="label">Add a router</span></span></button>
+		</div>
+		<h2 class="section-title">This phone</h2>
+		<div class="group set">
+			<button class="row" id="test" type="button"><span class="ic" data-icon="pulse"></span><span class="main"><span class="label">Is it my phone, the WiFi or the line?</span><span class="sub">A quick test when something is slow</span></span></button>
+			<label class="row"><span class="ic" data-icon="lock"></span><span class="main"><span class="label">Lock this app</span><span class="sub" id="lockSub">Fingerprint, face or the phone's PIN</span></span><input type="checkbox" class="switch" id="lock"></label>
+			<label class="row" id="liveRow"><span class="ic" data-icon="bell"></span><span class="main"><span class="label">Alerts right away</span><span class="sub">Shows a small permanent notification. Off: about every 15 minutes</span></span><input type="checkbox" class="switch" id="live"></label>
 		</div>
 	</section>
 
@@ -54,6 +72,13 @@
 				<button class="btn small outline" id="forgetKey" type="button">Forget</button>
 			</div>
 		</div>
+		<div id="moreGroup">
+			<h2 class="section-title">Alerts and repair</h2>
+			<div class="group set">
+				<label class="row"><span class="ic" data-icon="bell"></span><span class="main"><span class="label">Alerts to this phone</span><span class="sub">Encrypted, also away from home</span></span><input type="checkbox" class="switch" id="alerts"></label>
+				<button class="row" id="rescue" type="button"><span class="ic" data-icon="tool"></span><span class="main"><span class="label">Repair over SSH</span><span class="sub">When Router Home's page doesn't open</span></span></button>
+			</div>
+		</div>
 		<div class="err" id="err"></div>
 		<div class="btn-col">
 			<button class="btn wide" id="save" type="button">Save</button>
@@ -61,6 +86,16 @@
 		</div>
 		<div class="group" id="delGroup" style="margin-top:24px">
 			<button class="row danger" id="del" type="button"><span class="ic" data-icon="trash"></span><span class="main"><span class="label">Delete this router</span></span></button>
+		</div>
+	</section>
+
+	<section id="testView" hidden>
+		<h1 class="page-title">Phone, WiFi or line?</h1>
+		<p class="lead" id="testLead"></p>
+		<div id="testBox"></div>
+		<div class="btn-col">
+			<button class="btn wide" id="testAgain" type="button">Test again</button>
+			<button class="btn wide secondary" id="testBack" type="button">Back</button>
 		</div>
 	</section>
 </main>
@@ -75,7 +110,14 @@ const ICONS = {
 	plus: 'M12 5v14M5 12h14',
 	key: 'M14 3a5 5 0 1 0 0 10 5 5 0 0 0 0-10zM10.5 11.5L3 19v2h3v-2h2v-2h2l1.5-1.5',
 	trash: 'M4 7h16M9 7V4h6v3M6 7l1 14h10l1-14',
-	chev: 'M9 6l6 6-6 6'
+	chev: 'M9 6l6 6-6 6',
+	pulse: 'M3 12h4l3-8 4 16 3-8h4',
+	lock: 'M6 11h12v9H6zM8.5 11V8a3.5 3.5 0 0 1 7 0v3',
+	bell: 'M6 16V11a6 6 0 0 1 12 0v5l1.5 2h-15zM10 21h4',
+	tool: 'M14.5 6.5a4 4 0 0 0-5 5L4 17v3h3l5.5-5.5a4 4 0 0 0 5-5L15 12l-3-3z',
+	wifi: 'M2.5 9a14 14 0 0 1 19 0M5.5 12.5a9.5 9.5 0 0 1 13 0M8.5 16a5 5 0 0 1 7 0M12 19.5h.01',
+	globe: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18',
+	phone: 'M7 3h10v18H7zM11 18h2'
 };
 function icon(name, cls) {
 	const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
@@ -99,26 +141,72 @@ function el(tag, attrs, ...kids) {
 document.querySelectorAll('[data-icon]').forEach(e => e.append(icon(e.dataset.icon)));
 
 let routers = [];
+let extras = {};
+const dots = {};		// what the last look found, per router
 let editing = null;		// the router being edited, or {} when adding
 
 function load() {
 	try { routers = JSON.parse(RH.list()) || []; } catch (e) { routers = []; }
+	try { extras = JSON.parse(RH.extras()) || {}; } catch (e) { extras = {}; }
+}
+
+/* the dot and the second line: [class, text, bad] */
+const DOT = { on: 'on', off: 'off', web: 'warn', other: 'warn' };
+function status(r) {
+	const s = dots[r.id], a = (extras.alerts || {})[r.id];
+	const dev = a && a.last ? `${a.devices} device${a.devices === 1 ? '' : 's'}` : '';
+	if (s === 'on') return ['on', a && a.fresh ? `Answers · ${dev}` : 'Answers'];
+	if (s === 'web') return ['warn', 'The router is on, but its page doesn\'t answer'];
+	if (a && a.silent) return ['off', a.last ? `Silent since ${a.last}` : 'Silent', true];
+	if (a && a.fresh) return ['on', `Online at ${a.last} · ${dev}`];
+	if (s === 'other') return ['warn', 'Another router has this address here'];
+	if (s === 'off') return ['off', 'No answer from here'];
+	return ['wait', 'Looking…'];
+}
+function drawDots() {
+	for (const r of routers) {
+		const row = document.getElementById('r-' + r.id);
+		if (!row) continue;
+		const [c, t, bad] = status(r);
+		row.querySelector('.dot').className = 'dot ' + c;
+		const st = row.querySelector('.state');
+		st.textContent = t; st.className = 'sub state' + (bad ? ' bad' : '');
+	}
+}
+window.dot = (id, s) => { dots[id] = s; drawDots(); };
+window.refreshExtras = () => {
+	try { extras = JSON.parse(RH.extras()) || {}; } catch (e) { extras = {}; }
+	drawDots(); settings();
+	if (editing && editing.id) $('alerts').checked = !!(extras.alerts || {})[editing.id];
+};
+function settings() {
+	$('lock').checked = !!extras.lock;
+	$('lock').disabled = !extras.canLock && !extras.lock;
+	$('lockSub').textContent = extras.canLock || extras.lock ? 'Fingerprint, face or the phone\'s PIN' : 'First set a screen lock in Android\'s settings';
+	$('live').checked = !!extras.live;
+	$('liveRow').hidden = !Object.keys(extras.alerts || {}).length;
 }
 
 function showList() {
 	editing = null;
 	$('formView').hidden = true;
+	$('testView').hidden = true;
 	$('listView').hidden = false;
-	$('list').replaceChildren(...routers.map(r => el('div', { class: 'row' },
+	settings();
+	$('list').replaceChildren(...routers.map(r => el('div', { class: 'row', id: 'r-' + r.id },
 		el('button', { class: 'tap', type: 'button', onclick: () => RH.open(r.id) },
-			el('span', { class: 'ic' }, icon('router')),
+			el('span', { class: 'ic' }, icon('router'), el('span', { class: 'dot wait' })),
 			el('span', { class: 'main' },
 				el('span', { class: 'label' }, r.name),
-				el('span', { class: 'sub' }, r.user + ' @ ' + r.addr + (r.noPassword ? ' · no password' : r.hasPassword ? '' : ' · password not saved')))),
+				el('span', { class: 'sub' }, r.user + ' @ ' + r.addr + (r.noPassword ? ' · no password' : r.hasPassword ? '' : ' · password not saved')),
+				el('span', { class: 'sub state' }, ''))),
 		el('button', { class: 'icon-btn', type: 'button', 'aria-label': 'SSH', title: 'SSH', onclick: () => RH.ssh(r.id) }, icon('term')),
 		el('button', { class: 'icon-btn', type: 'button', 'aria-label': 'Edit', title: 'Edit', onclick: () => showForm(r) }, icon('edit')))));
 	window.scrollTo(0, 0);
+	drawDots();
 }
+/* asks the routers, and fetches what the alerts brought */
+function look() { if (routers.length) { RH.look(); if (Object.keys(extras.alerts || {}).length) RH.fetch(); } }
 
 function showForm(r) {
 	editing = r || {};
@@ -144,6 +232,8 @@ function showForm(r) {
 	$('port').value = adding || r.sshPort === 22 ? '' : r.sshPort;
 	$('keyRow').hidden = adding || !r.hostKey;
 	$('key').textContent = adding ? '' : (r.hostKey || '');
+	$('moreGroup').hidden = adding;
+	$('alerts').checked = !adding && !!(extras.alerts || {})[r.id];
 	$('delGroup').hidden = adding;
 	$('cancel').hidden = adding && !routers.length;
 	$('err').textContent = '';
@@ -217,19 +307,82 @@ $('del').onclick = async () => {
 	routers.length ? showList() : showForm(null);
 };
 
+$('lock').onchange = e => { const on = e.target.checked; e.target.checked = !on; RH.lock(on); };
+$('live').onchange = e => { RH.live(e.target.checked); extras.live = e.target.checked; };
+$('alerts').onchange = e => {
+	const on = e.target.checked;
+	e.target.checked = false;
+	RH.alerts(editing.id, on);
+	if (!on && extras.alerts) delete extras.alerts[editing.id];
+};
+$('rescue').onclick = () => RH.rescue(editing.id);
+
+/* ---------- is it the phone, the WiFi or the line? ---------- */
+let testing = null;
+async function startTest() {
+	let r = routers[0];
+	if (routers.length > 1) r = routers.find(x => dots[x.id] === 'on') || r;
+	testing = r;
+	$('listView').hidden = true; $('testView').hidden = false;
+	$('testLead').textContent = r ? `Tested from this phone, through ${r.name}.` : 'Tested from this phone.';
+	$('testBox').replaceChildren(el('div', { class: 'verdict' }, 'Looking at your phone…'));
+	$('testAgain').hidden = true;
+	window.scrollTo(0, 0);
+	RH.test(r ? r.id : '');
+}
+window.testStep = s => { if ($('testAgain').hidden) $('testBox').firstChild.textContent = { router: 'Asking the router 10 times…', line: 'Asking the internet 10 times…', names: 'Looking up website names…' }[s] || 'Testing…'; };
+/* numbers -> what it means: [title, advice, rows] */
+function judge(o) {
+	const rows = [], add = (ic, state, label, sub) => rows.push({ ic, state, label, sub });
+	if (!o.wifi) return ['It\'s the phone: not on WiFi', 'Turn on WiFi and join your home network, then test again.', rows];
+	const t = x => `${x.ms} ms, slowest ${x.max} ms`, lost = x => x.n - x.ok;
+	const weak = o.rssi !== undefined && o.rssi < -72, slowLink = o.speed !== undefined && o.speed > 0 && o.speed < 30;
+	if (o.rssi !== undefined) add('wifi', weak ? 'warn' : 'on', o.rssi >= -60 ? 'Strong WiFi signal' : o.rssi >= -72 ? 'Good WiFi signal' : o.rssi >= -80 ? 'Weak WiFi signal' : 'Very weak WiFi signal',
+		`${o.rssi} dBm · ${o.speed} Mbit/s · ${o.mhz > 5900 ? '6 GHz' : o.mhz > 4900 ? '5 GHz' : '2.4 GHz'}`);
+	const r = o.router, l = o.line, names = o.names || [], nOk = names.filter(n => n.ok).length;
+	const rBad = r && r.ok === 0, rPoor = r && r.ok > 0 && (lost(r) > 0 || r.ms > 60 || r.max > 400);
+	if (r) add('router', rBad ? 'off' : rPoor ? 'warn' : 'on', rBad ? 'The router doesn\'t answer' : lost(r) ? `The router missed ${lost(r)} of ${r.n}` : rPoor ? 'The router answers slowly' : 'The router answers quickly', rBad ? '' : t(r));
+	const lBad = !l || l.ok === 0, lPoor = !lBad && (lost(l) > 0 || l.ms > 150 || l.max > 1000);
+	add('globe', lBad ? 'off' : lPoor ? 'warn' : 'on', lBad ? 'The internet doesn\'t answer' : lost(l) ? `The internet missed ${lost(l)} of ${l.n}` : lPoor ? 'The internet answers slowly' : 'The internet answers quickly', lBad ? '' : t(l));
+	if (names.length) add('globe', nOk ? (nOk < names.length || names.some(n => n.ms > 1500) ? 'warn' : 'on') : 'off', nOk ? (names.some(n => n.ms > 1500) ? 'Website names are found slowly' : 'Website names are found') : 'Website names aren\'t found', o.dns ? `Private DNS on this phone: ${o.dns}` : '');
+	if (o.vpn) add('phone', 'warn', 'A VPN is on in this phone', 'It can slow things down. This test went around it.');
+	if (rBad && lBad) return [weak ? 'It\'s the WiFi: too weak here' : 'It\'s the router or its WiFi', weak ? 'Move closer to the router and test again.' : 'The phone is on WiFi, but nothing answers. Is this the right WiFi? Turn the phone\'s WiFi off and on, then look whether the router is on.', rows];
+	if (rBad) return ['The internet works, but this router doesn\'t answer', 'You may be on another WiFi than the one of this router.', rows];
+	if (rPoor && (weak || slowLink)) return ['It\'s the WiFi: a weak signal', 'The way from the phone to the router is already slow. Move closer, or use the 5 GHz network near the router and 2.4 GHz far away.', rows];
+	if (rPoor) return ['It\'s the WiFi', 'The way from the phone to the router is already slow or loses data, though the signal is fine. Often the channel is too busy: try another one under Wireless in Router Home.', rows];
+	if (lBad) return ['It\'s the line', 'The WiFi is fine, but the internet doesn\'t answer. Open Router Home and run the Connection check to see why.', rows];
+	if (!nOk && names.length) return o.dns ? ['It\'s the phone: Private DNS', `This phone asks ${o.dns} for website names, and gets no answer. Set Private DNS to Automatic in Android\'s network settings.`, rows]
+		: ['Website names aren\'t found', 'The internet itself works. Run the Connection check in Router Home: it finds out why and can fix it.', rows];
+	if (lPoor) return ['It\'s the line', 'The WiFi is fast, but the internet behind the router is slow. Is someone downloading? Router Home shows who uses the most.', rows];
+	if (weak) return ['It works, but the WiFi is weak here', 'Expect slow downloads and drops in this place.', rows];
+	return ['Everything is fine from here', o.vpn ? 'If something is still slow, try it with the phone\'s VPN off.' : 'If one app or website is slow, the problem is at its end.', rows];
+}
+window.testDone = json => {
+	let o = {}; try { o = JSON.parse(json); } catch (e) { }
+	const [title, text, rows] = judge(o);
+	$('testBox').replaceChildren(el('div', { class: 'verdict' }, title, el('p', {}, text)),
+		el('div', { class: 'group result', style: rows.length ? '' : 'display:none' }, ...rows.map(r => el('div', { class: 'row' }, el('span', { class: 'ic' }, icon(r.ic), el('span', { class: 'dot ' + r.state })), el('span', { class: 'main' }, el('span', { class: 'label' }, r.label), r.sub ? el('span', { class: 'sub' }, r.sub) : null)))));
+	$('testAgain').hidden = false;
+};
+$('test').onclick = $('testAgain').onclick = startTest;
+$('testBack').onclick = showList;
+
 /* called by the app */
 window.refresh = () => {
 	load();
+	look();
+	if (!$('testView').hidden) return;
 	if (!editing) routers.length ? showList() : showForm(null);
 };
 window.back = () => {
 	if (closeSheet) { closeSheet(); return true; }
-	if (editing && routers.length) { showList(); return true; }
+	if (!$('testView').hidden || (editing && routers.length)) { showList(); return true; }
 	return false;
 };
 
 load();
 routers.length ? showList() : showForm(null);
+look();
 </script>
 </body>
 </html>

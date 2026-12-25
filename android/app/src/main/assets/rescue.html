@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cut">
+<title>Repair</title>
+<script src="theme.js"></script>
+<link rel="stylesheet" href="app.css">
+<style>
+.found { padding: 14px 16px; position: relative; }
+.found + .found::before { content: ""; position: absolute; top: 0; left: 16px; right: 0; border-top: 1px solid var(--line); }
+.found b { display: block; } .found p { color: var(--muted); margin: 4px 0 0; font-size: 14px; }
+.found .btn { margin-top: 10px; }
+.found.bad b { color: var(--offline); } .found.warn b { color: var(--warn); }
+.state { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 14px 16px; margin-bottom: 14px; font-weight: 560; overflow-wrap: anywhere; }
+.state.bad { border-color: color-mix(in srgb, var(--offline) 50%, var(--line)); }
+pre { white-space: pre-wrap; overflow-wrap: anywhere; font: 12.5px/1.5 var(--mono); margin: 8px 0 0; font-weight: 400; color: var(--muted); }
+.row .sub { white-space: normal; }
+button.row:disabled { opacity: .5; }
+</style>
+</head>
+<body>
+<main>
+	<h1 class="page-title" id="title">Repair</h1>
+	<p class="lead">Works over SSH, also when Router Home's page doesn't open.</p>
+	<div class="state" id="state" hidden></div>
+	<div class="group" id="found" style="margin-bottom:14px" hidden></div>
+	<div class="btn-col" style="margin:0 0 14px"><button class="btn wide" id="check" type="button">Find the problem</button></div>
+	<h2 class="section-title">Or choose yourself</h2>
+	<div class="group" id="acts"></div>
+	<div class="btn-col">
+		<button class="btn wide secondary" id="open" type="button">Open Router Home</button>
+		<button class="btn wide secondary" id="ssh" type="button">Open the terminal</button>
+		<button class="btn wide secondary" id="close" type="button">Back</button>
+	</div>
+</main>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const name = decodeURIComponent(location.hash.slice(1)) || 'your router';
+$('title').textContent = 'Repair ' + name;
+const el = (t, a, ...k) => { const e = document.createElement(t); for (const x in a || {}) x.startsWith('on') ? e[x] = a[x] : e.setAttribute(x, a[x]); for (const c of k) if (c != null) e.append(c); return e; };
+
+/* action: [label, what it does, question before it] */
+const ACTS = [
+	['page', 'Restart Router Home\'s page', 'When the page doesn\'t open'],
+	['dns', 'Start website names again', 'Restarts dnsmasq: names and addresses for your devices'],
+	['goback', 'Go back to the last working settings', 'Undoes what was changed since the internet last worked', 'Settings changed since then are put back. The network reloads, so the connection may drop for a moment. You can undo this.'],
+	['undo', 'Undo the last “Go back”', 'Brings the settings from before it back', 'The settings from before the last “Go back” return.'],
+	['reboot', 'Restart the router', 'Takes about 2 minutes', 'Everyone at home is offline for about 2 minutes.']
+];
+let busy = null;
+function say(text, bad, out) { $('state').hidden = false; $('state').className = 'state' + (bad ? ' bad' : ''); $('state').replaceChildren(text, ...(out ? [el('pre', {}, out)] : [])); window.scrollTo(0, 0); }
+function run(action, arg, text) {
+	if (busy) return;
+	busy = action;
+	document.querySelectorAll('button').forEach(b => b.disabled = !['close', 'ssh', 'open'].includes(b.id));
+	if (action !== 'fix') $('found').hidden = true;
+	say(text);
+	RR.run(action, arg || '');
+}
+function ask(title, text, yes, then) {
+	const back = el('div', { class: 'sheet-backdrop', onclick: e => { if (e.target === back) back.remove(); } }, el('div', { class: 'sheet' }, el('div', { class: 'grabber' }), el('h2', {}, title), el('p', {}, text),
+		el('div', { class: 'actions' }, el('button', { class: 'btn secondary', type: 'button', onclick: () => back.remove() }, 'Cancel'), el('button', { class: 'btn', type: 'button', onclick: () => { back.remove(); then(); } }, yes))));
+	document.body.append(back);
+}
+const check = () => run('check', '', 'Looking for the problem… This takes up to a minute.');
+$('acts').append(...ACTS.map(([a, l, sub, q]) => el('button', { class: 'row', type: 'button', onclick: () => { const go = () => run(a, '', l + '…'); q ? ask(l + '?', q, a === 'reboot' ? 'Restart' : 'Go on', go) : go(); } },
+	el('span', { class: 'main' }, el('span', { class: 'label' }, l), el('span', { class: 'sub' }, sub)))));
+
+function found(list) {
+	$('found').hidden = !list.length;
+	$('found').replaceChildren(...list.map(c => el('div', { class: 'found ' + c.level }, el('b', {}, c.title), c.text ? el('p', {}, c.text) : null,
+		c.fix && c.fix !== 'lan_move' && /^[A-Za-z0-9_.:-]{1,80}$/.test(c.fix) ? el('button', { class: 'btn small', type: 'button', onclick: () => ask((c.fix_label || 'Fix it') + '?', 'The router does it, tests again, and takes it back when it didn\'t help.', c.fix_label || 'Fix it', () => run('fix', c.fix, (c.fix_label || 'Fixing') + '… This takes up to a minute.')) }, c.fix_label || 'Fix it') : null)));
+}
+/* called by the app */
+window.result = (action, exit, out) => {
+	busy = null;
+	document.querySelectorAll('button').forEach(b => b.disabled = false);
+	out = (out || '').trim();
+	if (exit === -1) {
+		if (/dropped|too long/.test(out) && ['fix', 'goback', 'undo'].includes(action)) return say('The connection dropped, which is normal when the network restarts. The router finishes this by itself. Wait a minute, then tap “Find the problem”.');
+		return say(out || 'No connection to the router.', true);
+	}
+	if (action === 'check') {
+		let r = null; try { r = JSON.parse(out); } catch (e) { }
+		if (!r || !r.checks) return say(/not found/.test(out) || exit === 127 ? 'Router Home isn\'t installed on this router, or it is too old for this check. The buttons below still work.' : 'The check gave no clear answer.', true, out.slice(0, 600));
+		const l = r.checks.filter(c => c.level === 'bad' || c.level === 'warn').sort((a, b) => (a.level === 'bad' ? 0 : 1) - (b.level === 'bad' ? 0 : 1));
+		found(l);
+		const bad = l.filter(c => c.level === 'bad').length;
+		return say(bad ? (bad === 1 ? 'Found the problem.' : `Found ${bad} problems. Start with the first one.`) : r.net === 'online' ? 'The internet works on the router. If only the page doesn\'t open, tap “Restart Router Home\'s page”.' : 'The internet doesn\'t work, and the check found no reason on this router.', !!bad);
+	}
+	if (action === 'fix') {
+		let r = null; try { r = JSON.parse(out); } catch (e) { }
+		if (r && r.helped !== false && r.ok) $('found').hidden = true;
+		return say((r && r.message) || 'Done.', !!(r && (r.ok === false || r.helped === false)), r ? '' : out.slice(0, 600));
+	}
+	if (exit !== 0) return say(/no saved settings/.test(out) ? 'There are no saved working settings on this router yet.' : /nothing to undo/.test(out) ? 'There is nothing to undo.' : 'That didn\'t work.', true, /no saved|nothing to undo/.test(out) ? '' : out.slice(0, 600));
+	say({ page: 'The page runs again. Try “Open Router Home”.', dns: 'Website names work again.', goback: 'The last working settings are back. Give the network a minute.', undo: 'Undone. Give the network a minute.', reboot: 'The router restarts now. That takes about 2 minutes.' }[action] || 'Done.');
+};
+$('check').onclick = check;
+$('open').onclick = () => RR.open();
+$('ssh').onclick = () => RR.ssh();
+$('close').onclick = () => RR.close();
+</script>
+</body>
+</html>

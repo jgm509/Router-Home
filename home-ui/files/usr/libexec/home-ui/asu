@@ -12,13 +12,11 @@
 # apps for "Keep apps", sysupgrade keeping settings). Nothing is flashed here.
 
 . /usr/share/libubox/jshn.sh
-RUN=/tmp/home-ui
-mkdir -p "$RUN"
+. /usr/share/home-ui/lib.sh
 SERVER="$(uci -q get home-ui.asu.server)"; SERVER="${SERVER:-https://sysupgrade.openwrt.org}"
 OUT=/tmp/firmware.bin
 VER="$(cat /usr/share/home-ui/version 2>/dev/null)"
 
-have() { command -v "$1" >/dev/null 2>&1; }
 pm() { if have apk; then echo apk; else echo opkg; fi; }
 
 need_curl() {

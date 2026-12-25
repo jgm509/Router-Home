@@ -1,0 +1,112 @@
+#!/bin/sh
+# Router Home: some changes throw your own phone off: a new WiFi password, a channel that waits for radar, a
+# new router address. The page can't confirm those in time, so the router would put the old settings back.
+# Here the router itself confirms, as soon as it sees that the change works.
+#   apply-watch wifi <seconds> <section,section>   a device joined one of these WiFi networks with the new details
+#   apply-watch radio <seconds> <radio>            the radio is on the air
+#   apply-watch address <seconds> <a.b.c.d/bits> [old a.b.c.d/bits]   a device uses an address of the new network
+#   apply-watch state                              pending | kept | undone | none
+# The page's session id, which "uci confirm" needs, comes in a file only root can read (never as an argument).
+. /usr/share/home-ui/lib.sh
+SNAP=${SNAP:-/var/run/rpcd/snapshot-files}	# rpcd keeps the old settings here until the change is confirmed
+CFG=${CFG_DIR:-/etc/config}
+ST="$RUN/apply.state"
+SIDF="$RUN/apply.sid"
+uptime_s() { cut -d. -f1 /proc/uptime; }
+pending() { [ -n "$(ls -A "$SNAP" 2>/dev/null)" ]; }
+
+if [ "$1" = state ]; then
+	s="$(cat "$ST" 2>/dev/null)"
+	[ "$s" = pending ] && ! kill -0 "$(cat "$RUN/apply.pid" 2>/dev/null)" 2>/dev/null && s=none
+	echo "{\"state\":\"${s:-none}\"}"; exit 0
+fi
+
+kind="$1"; secs="$2"; arg="$3"; old="$4"
+echo $$ > "$RUN/apply.pid"; echo pending > "$ST"
+sid="$(cat "$SIDF" 2>/dev/null)"; rm -f "$SIDF"
+# the page applies right after it started this
+i=0; until pending; do i=$((i + 1)); [ $i -ge 20 ] && { echo none > "$ST"; exit 0; }; sleep 1; done
+T0="$(uptime_s)"; end=$((T0 + secs + 5))
+sleep 1		# all files are written now
+( cd "$CFG" && md5sum $(ls -A "$SNAP") ) > "$RUN/apply.sum" 2>/dev/null
+
+ws() { ubus call network.wireless status 2>/dev/null; }
+# somebody joined after the change, with the new name and password
+joined() {
+	local s d w ifn since n
+	since=$(( $(uptime_s) - T0 - 3 )); [ $since -gt 0 ] || return 1
+	w="$(ws)"
+	for s in $(echo "$arg" | tr ',' ' '); do
+		d="$(uci -q get "wireless.$s.device")"; [ -n "$d" ] || continue
+		[ "$(echo "$w" | jsonfilter -e "@.$d.interfaces[@.section='$s'].config.ssid" 2>/dev/null)" = "$(uci -q get "wireless.$s.ssid")" ] || continue
+		[ "$(echo "$w" | jsonfilter -e "@.$d.interfaces[@.section='$s'].config.key" 2>/dev/null)" = "$(uci -q get "wireless.$s.key")" ] || continue
+		ifn="$(echo "$w" | jsonfilter -e "@.$d.interfaces[@.section='$s'].ifname" 2>/dev/null)"; [ -n "$ifn" ] || continue
+		n="$(iw dev "$ifn" station dump 2>/dev/null | awk -v m="$since" '
+			/^Station/ { a = 0 } /^[ \t]*authorized:/ { a = ($2 == "yes") } /^[ \t]*connected time:/ { if (a && $3 < m) n++ } END { print n + 0 }')"
+		[ "${n:-0}" -gt 0 ] && return 0
+	done
+	return 1
+}
+on_air() {
+	local w ifn
+	w="$(ws)"
+	[ "$(uci -q get "wireless.$arg.disabled")" = 1 ] && { [ "$(echo "$w" | jsonfilter -e "@.$arg.up" 2>/dev/null)" != true ]; return; }
+	[ "$(echo "$w" | jsonfilter -e "@.$arg.up" 2>/dev/null)" = true ] && [ "$(echo "$w" | jsonfilter -e "@.$arg.pending" 2>/dev/null)" != true ] || return 1
+	for ifn in $(echo "$w" | jsonfilter -e "@.$arg.interfaces[*].ifname" 2>/dev/null); do
+		case "$(ubus call "hostapd.$ifn" get_status 2>/dev/null | jsonfilter -e '@.status' 2>/dev/null)" in ENABLED) return 0 ;; ?*) continue ;; esac
+		iw dev "$ifn" info 2>/dev/null | grep -q '^[[:space:]]*channel ' && return 0
+	done
+	# a radio with no network on it has nothing to put on the air
+	[ -z "$(echo "$w" | jsonfilter -e "@.$arg.interfaces[*].ifname" 2>/dev/null)" ]
+}
+reached() {
+	local ip
+	for ip in $(ip -4 neigh show dev "$(lan_dev)" 2>/dev/null | awk '/REACHABLE/ {print $1}'); do cidr_hit "$ip/32" "$arg" && return 0; done
+	return 1
+}
+
+# Devices keep their old address until they reconnect: switch WiFi off and on, and the cable ports too
+renew_all() {
+	local p ports="" br
+	br="$(lan_dev)"
+	for p in /sys/class/net/"$br"/brif/*; do
+		p="${p##*/}"; [ -e "/sys/class/net/$p" ] || continue
+		[ -d "/sys/class/net/$p/wireless" ] || [ -e "/sys/class/net/$p/phy80211" ] || ports="$ports $p"
+	done
+	wifi down >/dev/null 2>&1
+	for p in $ports; do ip link set dev "$p" down; done
+	sleep 3
+	for p in $ports; do ip link set dev "$p" up; done
+	wifi up >/dev/null 2>&1
+}
+
+moved=""
+while pending; do
+	if [ "$kind" = address ] && [ -z "$moved" ] && [ "$(lan_ip)" = "${arg%%/*}" ]; then
+		moved=1; sleep 2; /etc/init.d/dnsmasq restart >/dev/null 2>&1; renew_all
+	fi
+	[ $(( $(uptime_s) - T0 )) -ge 3 ] && case "$kind" in wifi) joined ;; radio) on_air ;; address) [ -n "$moved" ] && reached ;; *) false ;; esac && {
+		ubus call uci confirm "{\"ubus_rpc_session\":\"$sid\"}" >/dev/null 2>&1 && {
+			echo kept > "$ST"; logger -t home-ui "the $kind change works, kept"; break; }
+	}
+	[ "$(uptime_s)" -lt $end ] || break
+	sleep 2
+done
+# confirmed by the page, or undone when the time ran out: look at the settings themselves
+if [ "$(cat "$ST")" = pending ]; then
+	sleep 1
+	if ( cd "$CFG" && md5sum -c "$RUN/apply.sum" ) >/dev/null 2>&1; then echo kept > "$ST"
+	else
+		echo undone > "$ST"; logger -t home-ui "nobody could use the $kind change in time: the old settings are back"
+		[ -n "$moved" ] && { sleep 4; /etc/init.d/dnsmasq restart >/dev/null 2>&1; renew_all; }
+	fi
+fi
+# Tailscale shares the home network by its address: share the new one
+if [ "$(cat "$ST")" = kept ] && [ "$kind" = address ] && [ -n "$old" ] && have tailscale; then
+	n2net() { local b="${1#*/}" n; n="$(ip2n "$1")"; echo "$(n2ip $(( n >> (32 - b) << (32 - b) )))/$b"; }
+	r="$(t 5 tailscale debug prefs 2>/dev/null | jsonfilter -e '@.AdvertiseRoutes[*]' 2>/dev/null | tr '\n' ',' | sed 's/,$//')"
+	case ",$r," in *",$(n2net "$old"),"*)
+		r="$(echo ",$r," | sed "s#,$(n2net "$old"),#,$(n2net "$arg"),#; s/^,//; s/,$//")"
+		t 10 tailscale set --advertise-routes="$r" >/dev/null 2>&1 ;; esac
+fi
+rm -f "$RUN/apply.sum" "$RUN/apply.pid"

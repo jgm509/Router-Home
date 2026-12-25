@@ -2,14 +2,30 @@
 # Router Home: remember the last working settings, go back to them when a
 # change breaks the internet (/etc/config/home-ui-guard)
 START=99
+STOP=89
 USE_PROCD=1
 
+# a random name for this router, so the app can tell routers with the same address apart
+name_tag() {
+	local f=/etc/home-ui/id
+	mkdir -p /etc/home-ui
+	[ -s $f ] || head -c 8 /dev/urandom | hexdump -v -e '1/1 "%02x"' > $f
+	cmp -s $f /www/home/id.txt || { cp $f /www/home/id.txt; chmod 644 /www/home/id.txt; }
+}
+
 start_service() {
+	name_tag
 	[ "$(uci -q get home-ui-guard.main.enabled)" = 0 ] && return 0
 	procd_open_instance
 	procd_set_param command /usr/libexec/home-ui/goodconf watch
 	procd_set_param respawn 3600 5 0
 	procd_close_instance
+}
+
+# the router goes down in order: a start without this note was a power cut or a crash
+shutdown() {
+	mkdir -p /etc/home-ui; : > /etc/home-ui/restart-asked
+	stop
 }
 
 service_triggers() {

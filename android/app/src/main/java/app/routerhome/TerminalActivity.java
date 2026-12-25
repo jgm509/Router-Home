@@ -206,19 +206,22 @@ public class TerminalActivity extends Activity {
 		keyRow = new LinearLayout(this);
 		keyRow.setOrientation(LinearLayout.HORIZONTAL);
 		keyRow.setPadding(dp(8), dp(7), dp(8), dp(7));
+		addKey("Cmds", this::commands);
+		addKey("Copy", () -> copyOutput(false)).setOnLongClickListener(v -> { copyOutput(true); return true; });
 		addKey("Esc", () -> key(KeyEvent.KEYCODE_ESCAPE));
 		addKey("Tab", () -> key(KeyEvent.KEYCODE_TAB));
 		ctrlKey = addKey("Ctrl", () -> setCtrl(!ctrl));
-		addKey("↑", () -> key(KeyEvent.KEYCODE_DPAD_UP));
-		addKey("↓", () -> key(KeyEvent.KEYCODE_DPAD_DOWN));
-		addKey("←", () -> key(KeyEvent.KEYCODE_DPAD_LEFT));
-		addKey("→", () -> key(KeyEvent.KEYCODE_DPAD_RIGHT));
+		repeats(addKey("↑", () -> key(KeyEvent.KEYCODE_DPAD_UP)), KeyEvent.KEYCODE_DPAD_UP);
+		repeats(addKey("↓", () -> key(KeyEvent.KEYCODE_DPAD_DOWN)), KeyEvent.KEYCODE_DPAD_DOWN);
+		repeats(addKey("←", () -> key(KeyEvent.KEYCODE_DPAD_LEFT)), KeyEvent.KEYCODE_DPAD_LEFT);
+		repeats(addKey("→", () -> key(KeyEvent.KEYCODE_DPAD_RIGHT)), KeyEvent.KEYCODE_DPAD_RIGHT);
 		for (String ch : new String[] { "|", "-", "/", "~" }) addKey(ch, () -> tsession.writeCodePoint(false, ch.codePointAt(0)));
 		addKey("Home", () -> key(KeyEvent.KEYCODE_MOVE_HOME));
 		addKey("End", () -> key(KeyEvent.KEYCODE_MOVE_END));
-		addKey("PgUp", () -> key(KeyEvent.KEYCODE_PAGE_UP));
-		addKey("PgDn", () -> key(KeyEvent.KEYCODE_PAGE_DOWN));
+		repeats(addKey("PgUp", () -> key(KeyEvent.KEYCODE_PAGE_UP)), KeyEvent.KEYCODE_PAGE_UP);
+		repeats(addKey("PgDn", () -> key(KeyEvent.KEYCODE_PAGE_DOWN)), KeyEvent.KEYCODE_PAGE_DOWN);
 		addKey("Paste", this::paste);
+		addKey("Clear", this::clearAll);
 		keyBar.addView(keyRow);
 		root.addView(keyBar);
 
@@ -243,6 +246,53 @@ public class TerminalActivity extends Activity {
 		keyRow.addView(b, l);
 		keys.add(b);
 		return b;
+	}
+
+	/** Hold the key: it goes on by itself, first slowly, then faster. A short tap still moves one step. */
+	private void repeats(Button b, int keyCode) {
+		final int[] n = { 0 };
+		final Runnable[] go = new Runnable[1];
+		go[0] = () -> {
+			// from here on a sliding finger doesn't scroll the bar away
+			if (n[0]++ == 0) {
+				b.getParent().requestDisallowInterceptTouchEvent(true);
+				b.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);
+			}
+			key(keyCode);
+			b.postDelayed(go[0], n[0] < 12 ? 70 : 30);
+		};
+		b.setOnTouchListener((v, e) -> {
+			switch (e.getActionMasked()) {
+			case MotionEvent.ACTION_DOWN:
+				n[0] = 0;
+				b.removeCallbacks(go[0]);
+				b.postDelayed(go[0], 350);
+				return false;
+			case MotionEvent.ACTION_UP:
+				b.removeCallbacks(go[0]);
+				if (n[0] == 0) return false;
+				// it was held: no extra step for letting go
+				b.setPressed(false);
+				MotionEvent c = MotionEvent.obtain(e);
+				c.setAction(MotionEvent.ACTION_CANCEL);
+				v.onTouchEvent(c);
+				c.recycle();
+				return true;
+			case MotionEvent.ACTION_CANCEL:
+				b.removeCallbacks(go[0]);
+				return false;
+			default:
+				return false;
+			}
+		});
+	}
+
+	/** Empties the screen and everything above it; what is typed on the line stays (Ctrl+L draws it again). */
+	private void clearAll() {
+		if (tsession.getEmulator() == null) return;
+		tsession.getEmulator().clearHistory();
+		tsession.writeCodePoint(false, 12);
+		term.onScreenUpdated();
 	}
 
 	private View sizeButton(String label, int step) {
@@ -318,7 +368,7 @@ public class TerminalActivity extends Activity {
 	/** A key from the bar, with Ctrl if it's on. */
 	private void key(int keyCode) {
 		int mod = ctrl ? KeyHandler.KEYMOD_CTRL : 0;
-		setCtrl(false);
+		if (ctrl) setCtrl(false);
 		term.handleKeyCode(keyCode, mod);
 	}
 
@@ -327,7 +377,119 @@ public class TerminalActivity extends Activity {
 		ClipData c = cm == null ? null : cm.getPrimaryClip();
 		if (c == null || c.getItemCount() == 0) return;
 		CharSequence t = c.getItemAt(0).coerceToText(this);
-		if (t != null && tsession.getEmulator() != null) tsession.getEmulator().paste(t.toString());
+		if (t == null || tsession.getEmulator() == null) return;
+		String s = t.toString().replace("\r\n", "\n");
+		// several lines at the prompt: the shell would start the first one while the rest is still coming in
+		if (s.trim().indexOf('\n') > 0 && atPrompt()) {
+			new Sheet(this, "Paste " + s.trim().split("\n").length + " lines?",
+					"Run together sends them as one block: first all lines arrive, then they run in order, and their output isn't mixed up with the typing.")
+					.detail(s.trim().length() > 400 ? s.trim().substring(0, 400) + "…" : s.trim())
+					.show("Run together", false, "Cancel", yes -> { if (yes) runText(s); });
+			return;
+		}
+		tsession.getEmulator().paste(s);
+	}
+
+	/* ---------------- saved commands ---------------- */
+
+	private static final java.util.regex.Pattern PROMPT = java.util.regex.Pattern.compile("^\\S*@\\S+:.*?[#$] ?(.*)$");
+
+	/** An empty shell prompt, not a program like vi. */
+	private boolean atPrompt() {
+		com.termux.terminal.TerminalEmulator e = tsession.getEmulator();
+		if (e == null || e.isAlternateBufferActive()) return false;
+		String l = e.getScreen().getSelectedText(0, e.getCursorRow(), tsession.getColumns(), e.getCursorRow());
+		java.util.regex.Matcher m = PROMPT.matcher(l == null ? "" : l.trim());
+		return m.matches() && m.group(1).trim().isEmpty();
+	}
+
+	/** One line as typed; several as one block, so the shell has them all before it starts. */
+	static String asInput(String text) {
+		String s = text.replace("\r", "").replaceAll("\\s+$", "").replaceAll("^\\n+", "");
+		if (s.indexOf('\n') < 0) return s + "\r";
+		return "{\r" + s.replace('\n', '\r') + "\r}\r";
+	}
+
+	private void runText(String text) {
+		if (!text.trim().isEmpty()) tsession.write(asInput(text));
+		term.requestFocus();
+	}
+
+	private org.json.JSONArray saved() {
+		try {
+			String v = prefs().getString("cmds", null);
+			if (v != null) return new org.json.JSONArray(v);
+			// a few to start with
+			return new org.json.JSONArray()
+					.put(new JSONObject().put("name", "Last log lines").put("text", "logread | tail -n 40"))
+					.put(new JSONObject().put("name", "Devices with an address").put("text", "cat /tmp/dhcp.leases"))
+					.put(new JSONObject().put("name", "Kernel log").put("text", "dmesg | tail -n 40"));
+		} catch (org.json.JSONException e) {
+			return new org.json.JSONArray();
+		}
+	}
+
+	private void commands() {
+		org.json.JSONArray a = saved();
+		Sheet s = new Sheet(this, "Commands", a.length() == 0 ? "Save the commands you use often." : "Tap one to run it.");
+		for (int i = 0; i < a.length(); i++) {
+			JSONObject o = a.optJSONObject(i);
+			int at = i;
+			s.item(o.optString("name"), o.optString("text"), () -> runText(o.optString("text")), () -> editCommand(at));
+		}
+		s.show("Add", false, "Close", yes -> { if (yes) editCommand(-1); });
+	}
+
+	private void editCommand(int at) {
+		org.json.JSONArray a = saved();
+		JSONObject o = at < 0 ? null : a.optJSONObject(at);
+		Sheet s = new Sheet(this, o == null ? "New command" : "Change command", null);
+		EditText nm = s.field("Name", o == null ? "" : o.optString("name"), false);
+		EditText tx = s.field("Command (more lines are fine)", o == null ? "" : o.optString("text"), true);
+		if (o != null) s.danger("Delete this command", () -> { a.remove(at); keep(a); commands(); });
+		s.show("Save", false, yes -> {
+			String t = tx.getText().toString().trim(), n = nm.getText().toString().trim();
+			if (yes && !t.isEmpty()) try {
+				JSONObject x = new JSONObject().put("name", n.isEmpty() ? t.split("\n")[0] : n).put("text", t);
+				if (o == null) a.put(x); else a.put(at, x);
+				keep(a);
+			} catch (org.json.JSONException ignored) { }
+			commands();
+		});
+		(o == null ? nm : tx).requestFocus();
+	}
+
+	private void keep(org.json.JSONArray a) {
+		prefs().edit().putString("cmds", a.toString()).apply();
+	}
+
+	/** From the last command with its output, or everything. */
+	static String lastOutput(String all) {
+		String[] l = all.split("\n", -1);
+		int end = l.length;
+		while (end > 0 && (l[end - 1].trim().isEmpty() || empty(l[end - 1]))) end--;
+		for (int i = end - 1; i >= 0; i--) {
+			java.util.regex.Matcher m = PROMPT.matcher(l[i]);
+			if (m.matches() && !m.group(1).trim().isEmpty())
+				return String.join("\n", java.util.Arrays.copyOfRange(l, i, end));
+		}
+		return String.join("\n", java.util.Arrays.copyOfRange(l, 0, end));
+	}
+
+	private static boolean empty(String line) {
+		java.util.regex.Matcher m = PROMPT.matcher(line);
+		return m.matches() && m.group(1).trim().isEmpty();
+	}
+
+	private void copyOutput(boolean everything) {
+		if (tsession.getEmulator() == null) return;
+		String all = tsession.getEmulator().getScreen().getTranscriptText();
+		String s = everything ? all.trim() : lastOutput(all).trim();
+		ClipboardManager cm = getSystemService(ClipboardManager.class);
+		if (cm == null || s.isEmpty()) return;
+		cm.setPrimaryClip(ClipData.newPlainText("SSH", s));
+		int n = s.split("\n").length;
+		android.widget.Toast.makeText(this, (n == 1 ? "1 line copied" : n + " lines copied") + (everything ? "" : ". Hold Copy for everything."), android.widget.Toast.LENGTH_SHORT).show();
 	}
 
 	private void showKeyboard() {

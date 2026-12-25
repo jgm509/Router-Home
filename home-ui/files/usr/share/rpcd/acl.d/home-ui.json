@@ -28,7 +28,10 @@
 					"upnp_status",
 					"pkg_status",
 					"guard_info",
-					"update_check"
+					"outages",
+					"update_check",
+					"net_test",
+					"apply_state"
 				],
 				"luci-rpc": [
 					"getHostHints",
@@ -66,7 +69,6 @@
 					"changes"
 				],
 				"file": [
-					"exec",
 					"stat",
 					"read"
 				],
@@ -95,18 +97,6 @@
 				],
 				"/tmp/backup.tar.gz": [
 					"read"
-				],
-				"/sbin/sysupgrade *": [
-					"exec"
-				],
-				"/sbin/firstboot *": [
-					"exec"
-				],
-				"/sbin/ifup *": [
-					"exec"
-				],
-				"/sbin/ifdown *": [
-					"exec"
 				],
 				"/tmp/home-ui-update.tar.gz": [
 					"read"
@@ -158,7 +148,8 @@
 					"update_install",
 					"update_set",
 					"asu",
-					"plus"
+					"plus",
+					"apply_watch"
 				],
 				"luci": [
 					"setPassword",
@@ -181,6 +172,7 @@
 					"commit"
 				],
 				"file": [
+					"exec",
 					"remove",
 					"write"
 				],
@@ -226,6 +218,18 @@
 				],
 				"/tmp/home-ui-speed.bin": [
 					"write"
+				],
+				"/sbin/sysupgrade *": [
+					"exec"
+				],
+				"/sbin/firstboot *": [
+					"exec"
+				],
+				"/sbin/ifup *": [
+					"exec"
+				],
+				"/sbin/ifdown *": [
+					"exec"
 				]
 			},
 			"cgi-io": [

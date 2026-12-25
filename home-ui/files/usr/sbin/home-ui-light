@@ -12,7 +12,7 @@ config_get INTERVAL main interval 15
 HOSTS=""
 add_host() { HOSTS="$HOSTS $1"; }
 config_list_foreach main check_host add_host
-[ -n "$HOSTS" ] || HOSTS="1.1.1.1 8.8.8.8 9.9.9.9"
+# no hosts chosen: the same internet test as everywhere else
 
 OK="$(light_ok)"; BAD="$(light_bad)"
 [ -n "$OK$BAD" ] || { logger -t home-ui-light "no status LED found"; exit 0; }
@@ -31,6 +31,7 @@ show() {
 
 online() {
 	[ -n "$(ip route show default 2>/dev/null)$(ip -6 route show default 2>/dev/null)" ] || return 1
+	[ -n "$HOSTS" ] || { /usr/libexec/home-ui/nettest ok 20; return; }
 	for h in $HOSTS; do ping -c 1 -W 3 "$h" >/dev/null 2>&1 && return 0; done
 	return 1
 }

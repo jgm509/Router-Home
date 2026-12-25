@@ -1,4 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Router Home</string>
+    <string name="refresh">Look again</string>
+    <string name="ssh">SSH</string>
+    <string name="widget_about">Shows which of your routers are online</string>
 </resources>

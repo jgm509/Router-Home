@@ -534,6 +534,23 @@ public final class TerminalEmulator {
         return mCellHeightPixels;
     }
 
+    /* Router Home: OpenWrt's "clear" only empties the visible screen, so the old lines came back when the phone's
+     * keyboard closed. When that command is on the line as Enter is pressed, the lines above the screen go too.
+     * Programs that redraw the screen the same way, like top, leave them alone. */
+    private boolean mClearAll;
+    private static final java.util.regex.Pattern CLEAR = java.util.regex.Pattern.compile("(^|.*[#$%>;&]) *(clear|reset) *$");
+
+    public void enterPressed() {
+        if (mScreen != mMainBuffer) return;
+        String line = mScreen.getSelectedText(0, mCursorRow, mColumns, mCursorRow);
+        mClearAll = line != null && CLEAR.matcher(line.trim()).matches();
+    }
+
+    /** Empties the lines above the screen. */
+    public void clearHistory() {
+        mMainBuffer.clearTranscript();
+    }
+
     public boolean isAlternateBufferActive() {
         return mScreen == mAltBuffer;
     }
@@ -2188,6 +2205,11 @@ public final class TerminalEmulator {
                 setCursorCol(nextTabStop(getArg0(1)));
                 break;
             case 'J': // "${CSI}${0,1,2,3}J" - Erase in Display (ED)
+                // Router Home: the "clear" command also empties the scrollback (see enterPressed)
+                if (mClearAll && mScreen == mMainBuffer && (getArg0(0) == 2 || (getArg0(0) == 0 && mCursorRow == 0 && mCursorCol == 0))) {
+                    mClearAll = false;
+                    mMainBuffer.clearTranscript();
+                }
                 // ED ignores the scrolling margins.
                 switch (getArg0(0)) {
                     case 0: // Erase from the active position to the end of the screen, inclusive (default).

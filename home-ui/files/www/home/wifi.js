@@ -104,6 +104,29 @@ App.register('wifi', {
 	}
 });
 
+/* the new WiFi details, to keep before the change (a phone on this WiFi drops off right after) */
+function newDetails(d) {
+	const { h, sheet, qrSvg, hint, btn } = App;
+	return new Promise(resolve => {
+		let ok = false;
+		sheet('Your new WiFi details', close => h('div',
+			h('dl', { class: 'kv' }, h('dt', 'Network'), h('dd', d.ssid), h('dt', 'Password'), h('dd', { class: 'mono' }, d.encryption === 'none' ? 'No password' : d.key)),
+			qrSvg(WifiShare.code(d)),
+			hint('Every device on this WiFi must join again with these details, this phone too if it uses it. A screenshot helps: then you can also scan the code from another phone.'),
+			hint('If no device joins within 5 minutes, the old details come back.'),
+			h('div', { class: 'actions' }, btn('Cancel', close, 'secondary'), btn('Save', () => { ok = true; close(); }))), { onClose: () => resolve(ok) });
+	});
+}
+
+/* how long a 5 GHz radio must listen for radar on this channel and width, in seconds */
+function radarWait(ch, width) {
+	if (!(+ch >= 36 && +ch <= 144)) return 0;
+	const span = width / 5, start = (+ch < 100 ? 36 : 100) + Math.floor((+ch - (+ch < 100 ? 36 : 100)) / span) * span;
+	const used = []; for (let c = start; c < start + span; c += 4) used.push(c);
+	/* weather radar (5600-5650 MHz): 10 minutes in many countries */
+	return used.some(c => c >= 120 && c <= 128) ? 600 : used.some(DFS_5G) ? 60 : 0;
+}
+
 function openNetwork(ssid, secs, state, reload) {
 	const { h, row, group, field, input, password, select, toggle, btn, busy, uci, sheet, confirm, sectionTitle, hint, note } = App;
 	const first = secs.find(s => (state.cfg[s.device] || {}).band !== '6g') || secs[0];
@@ -125,6 +148,10 @@ function openNetwork(ssid, secs, state, reload) {
 			if (!n) throw new Error('Enter a network name');
 			if (sec.value !== 'none' && (key.value.length < 8 || key.value.length > 63)) throw new Error('The password needs 8 to 63 characters');
 			if (!bandToggles.some(b => b.t.checked)) throw new Error('Turn on at least one band, or delete the network');
+			/* a new name, password or security throws every device off this WiFi: show the new details first */
+			const details = { ssid: n, key: key.value, encryption: sec.value, hidden: hidden.checked ? '1' : '0' };
+			const changed = n !== ssid || sec.value !== secVal || (sec.value !== 'none' && key.value !== (first.key || ''));
+			if (changed && !await newDetails(details)) return;
 			const tmpl = Object.assign({}, first);
 			for (const b of bandToggles) {
 				const is6 = b.r.band === '6g';
@@ -140,7 +167,8 @@ function openNetwork(ssid, secs, state, reload) {
 					await uci.addWifi(Object.assign({ device: b.r.name, mode: 'ap', network: tmpl.network || 'lan' }, vals));
 				}
 			}
-			if (await uci.apply('Saving… WiFi restarts for a few seconds')) { close(); reload(); }
+			const mine = bandToggles.filter(b => b.s && b.t.checked).map(b => b.s['.name']).join(',');
+			if (await uci.apply('Saving… WiFi restarts for a few seconds', changed && mine ? { wait: 300, wifi: details, watch: 'wifi', arg: mine } : { wait: 90 })) { close(); reload(); }
 		}));
 		const del = btn('Delete network', async () => {
 			if (!await confirm(`Delete “${ssid}”?`, 'Devices using it will be disconnected.', 'Delete', true)) return;
@@ -171,23 +199,28 @@ function openAddNetwork(state, reload) {
 	const { h, row, group, field, input, password, select, toggle, btn, busy, uci, sheet, sectionTitle, hint } = App;
 	const name = input({ placeholder: 'For example: Home-Guest', maxlength: 32 });
 	const [key, peek] = password('', { minlength: 8, maxlength: 63 });
-	const sec = select(SECURITY.slice(0, 3), 'sae-mixed');
+	const sec = select(SECURITY, 'sae-mixed', { onchange: () => { keyField.hidden = sec.value === 'none'; openHint.hidden = sec.value !== 'none'; } });
+	const keyField = field('Password', [key, peek]);
+	const openHint = hint(h('span', 'Without a password, anyone nearby can join your home network and see your devices. For visitors, add a ', h('a', { href: '#/network/lans' }, 'guest network'), ' instead.'));
+	openHint.hidden = true;
 	const t = state.radios.map(r => ({ r, t: toggle(r.band !== '6g', null, r.bandName) }));
 	sheet('Add a network', close => {
 		const save = btn('Create network', () => busy(save, async () => {
-			const n = name.value.trim();
+			const n = name.value.trim(), open = sec.value === 'none';
 			if (!n) throw new Error('Enter a network name');
-			if (key.value.length < 8) throw new Error('The password needs at least 8 characters');
+			if (!open && (key.value.length < 8 || key.value.length > 63)) throw new Error('The password needs 8 to 63 characters');
 			if (!t.some(x => x.t.checked)) throw new Error('Pick at least one band');
 			for (const x of t) if (x.t.checked) {
 				const is6 = x.r.band === '6g';
-				await uci.addWifi({ device: x.r.name, mode: 'ap', network: 'lan', ssid: n, key: key.value,
-					encryption: is6 ? 'sae' : sec.value, ieee80211w: is6 ? '2' : undefined });
+				/* 6 GHz requires WPA3 (or open with OWE) */
+				await uci.addWifi({ device: x.r.name, mode: 'ap', network: 'lan', ssid: n, key: open ? undefined : key.value,
+					encryption: open ? (is6 ? 'owe' : 'none') : is6 ? 'sae' : sec.value, ieee80211w: is6 ? '2' : undefined });
 			}
 			if (await uci.apply('Creating network…')) { close(); reload(); }
 		}));
 		return h('div',
-			h('div', { class: 'group' }, field('Network name', name), field('Security', sec), field('Password', [key, peek])),
+			h('div', { class: 'group' }, field('Network name', name), field('Security', sec), keyField),
+			openHint,
 			sectionTitle('Bands'),
 			group(...t.map(x => row({ icon: 'antenna', label: x.r.bandName, right: x.t }))),
 			hint('The new network joins your home network, so its devices can see each other and your other devices.'),
@@ -226,7 +259,9 @@ async function openRadio(r, state, reload) {
 			await uci.set('wireless', r.name, vals);
 			if (!pow.value && c.txpower) await uci.unset('wireless', r.name, ['txpower']);
 			if (country.value !== c.country) for (const o of state.radios) if (o.name !== r.name) await uci.set('wireless', o.name, { country: country.value });
-			if (await uci.apply('Saving… this radio restarts for a few seconds')) { close(); reload(); }
+			const radar = r.band === '5g' && enabled.checked ? radarWait(chanSel.value, width) : 0;
+			const auto = r.band === '5g' && enabled.checked && chanSel.value === 'auto';
+			if (await uci.apply('Saving… this radio restarts for a few seconds', { wait: radar ? radar + 120 : auto ? 95 : 60, watch: 'radio', arg: r.name })) { close(); reload(); }
 		}));
 		return h('div',
 			group(row({ icon: 'power', label: 'Radio on', sub: 'Turning it off removes this band from every network', right: enabled })),

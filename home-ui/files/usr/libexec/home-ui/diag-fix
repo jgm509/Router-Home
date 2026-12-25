@@ -1,97 +1,324 @@
 #!/bin/sh
-# Router Home: one-tap fixes offered by "diagnose". Prints JSON.
-say() { printf '{"ok":%s,"message":"%s"}\n' "$1" "$2"; exit 0; }
+# Router Home: the one-tap fixes offered by "diagnose".
+#   diag-fix <id>     do it, test again, and take it back when it didn't help. Prints JSON:
+#                     {"ok":true|false,"helped":true|false,"message":"…"}
+# A fix never says it worked without looking.
+. /usr/share/home-ui/lib.sh
+JOBS=${JOBS:-/usr/libexec/home-ui}
+PUBLIC_DNS="1.1.1.1 9.9.9.9 8.8.8.8"
+PT="$RUN/fix.undo"
+MSG=""; VERIFY=1; TIME=16; UNDO=""
 log() { logger -t home-ui "connection check: $*"; }
+say() { printf '{"ok":%s,"helped":%s,"message":"%s"}\n' "$1" "${3:-$1}" "$(jesc "$2")"; rm -rf "$PT"; exit 0; }
+name_ok() { case "$1" in ''|*[!a-zA-Z0-9_.-]*) say false "bad name" ;; esac; }
 dm="$(uci -q show dhcp | sed -n "s/^dhcp\.\([^.=]*\)=dnsmasq$/\1/p" | head -n1)"
+score() { local s r; "$JOBS/nettest" >/dev/null 2>&1; read -r s r < "$RUN/net.state" 2>/dev/null; case "$s" in online) "$JOBS/homeside" ok >/dev/null 2>&1 && echo 4 || echo 3 ;; nodns) echo 2 ;; portal) echo 1 ;; *) echo 0 ;; esac; }
 
-case "$1" in
-dns_default)
-	# OpenWrt's normal name service: dnsmasq on port 53, asking the provider's DNS
+# stop whatever else sits on dnsmasq's port
+free_53() {
+	local p s
+	p="$(port_owner 53 udp)"
+	case "$p" in ''|dnsmasq) return ;; esac
+	s="$(svc_of "$p")"; [ -n "$s" ] && { svc "$s" stop; svc "$s" disable; echo "$p"; }
+}
+# the servers that answer right now, best first
+good_public() {
+	local s g=""
+	for s in $PUBLIC_DNS; do ( rm -f "$RUN/pub.$s"; dns_ask "$s" && : > "$RUN/pub.$s" ) & done; wait
+	for s in $PUBLIC_DNS; do [ -f "$RUN/pub.$s" ] && g="$g $s"; rm -f "$RUN/pub.$s"; done
+	echo $g
+}
+
+fix_dns_default() {
+	local s i x off g keep=""
+	# it only stopped? Then start it, and leave the settings alone
+	if ! pidof dnsmasq >/dev/null 2>&1; then
+		svc dnsmasq enable; svc dnsmasq restart; sleep 3
+		dns_ask 127.0.0.1 && { MSG="It runs again. Your settings weren't touched."; log "dnsmasq started again"; return; }
+	fi
+	# an encrypted DNS app puts the servers from before back by itself when it stops: let it, then reset
+	[ -x /etc/init.d/https-dns-proxy ] && /etc/init.d/https-dns-proxy enabled 2>/dev/null && { svc https-dns-proxy stop; svc https-dns-proxy disable; off=" https-dns-proxy is off."; }
 	[ -n "$dm" ] || { uci add dhcp dnsmasq >/dev/null; dm="$(uci -q show dhcp | sed -n "s/^dhcp\.\([^.=]*\)=dnsmasq$/\1/p" | head -n1)"; }
-	for o in port noresolv server cachesize; do uci -q delete "dhcp.$dm.$o"; done
+	for x in $(uci -q get "dhcp.$dm.server"); do case "$x" in /*) keep="$keep $x" ;; esac; done	# servers for one domain stay
+	for x in port noresolv server cachesize; do uci -q delete "dhcp.$dm.$x"; done
+	for x in $keep; do uci add_list "dhcp.$dm.server=$x"; done
 	uci commit dhcp
-	for s in adguardhome AdGuardHome; do [ -x /etc/init.d/$s ] && ! pidof AdGuardHome >/dev/null && /etc/init.d/$s disable 2>/dev/null; done
-	/etc/init.d/dnsmasq enable 2>/dev/null; /etc/init.d/dnsmasq restart >/dev/null 2>&1
-	/etc/init.d/odhcpd restart >/dev/null 2>&1
-	log "name lookups reset to dnsmasq on port 53"
-	say true "Name lookups are back to OpenWrt's normal setup." ;;
-agh_dnsmasq)
-	[ -n "$dm" ] && uci set dhcp.$dm.port=54 && uci commit dhcp
-	/etc/init.d/dnsmasq restart >/dev/null 2>&1; sleep 2
-	log "dnsmasq moved to port 54 (AdGuard Home on 53)"
-	say true "dnsmasq runs on port 54 again, next to AdGuard Home." ;;
-agh_off)
-	for s in adguardhome AdGuardHome; do [ -x /etc/init.d/$s ] && { /etc/init.d/$s stop; /etc/init.d/$s disable; } >/dev/null 2>&1; done
-	exec "$0" dns_default ;;
-agh_start)
-	for s in adguardhome AdGuardHome; do [ -x /etc/init.d/$s ] && { /etc/init.d/$s enable; /etc/init.d/$s restart; } >/dev/null 2>&1; done
-	sleep 4
-	say true "AdGuard Home started." ;;
-agh_bind)
-	# AdGuard Home: also answer on 127.0.0.1 so the router itself can use it
-	done_=""
-	for y in /etc/adguardhome.yaml /etc/AdGuardHome/AdGuardHome.yaml /opt/AdGuardHome/AdGuardHome.yaml /etc/adguardhome/adguardhome.yaml; do
-		[ -f "$y" ] || continue
-		grep -qE '^[[:space:]]*-[[:space:]]*(0\.0\.0\.0|127\.0\.0\.1)[[:space:]]*$' "$y" && { done_=1; continue; }
-		cp "$y" "$y.home-ui.bak"
-		awk '{print} /^[[:space:]]*bind_hosts:[[:space:]]*$/ && !x {getline n; print n; match(n,/^[[:space:]]*/); printf "%s- 127.0.0.1\n", substr(n,1,RLENGTH); x=1}' "$y.home-ui.bak" > "$y" && done_=1
-	done
-	[ -n "$done_" ] || say false "AdGuard Home's settings file was not found. In AdGuard Home → Settings → DNS settings, let it listen on all addresses (0.0.0.0)."
-	for s in adguardhome AdGuardHome; do [ -x /etc/init.d/$s ] && /etc/init.d/$s restart >/dev/null 2>&1; done
-	sleep 4
-	log "AdGuard Home now also answers on 127.0.0.1"
-	say true "AdGuard Home now answers the router too (the old settings file is kept as .home-ui.bak)." ;;
-dhcp_opt6)
-	for o in $(uci -q get dhcp.lan.dhcp_option); do case "$o" in 6,*) uci del_list dhcp.lan.dhcp_option="$o" ;; esac; done
-	uci commit dhcp; /etc/init.d/dnsmasq restart >/dev/null 2>&1
-	say true "Devices now use the router for name lookups (they pick it up when they reconnect)." ;;
-sta160)
-	/usr/libexec/home-ui/sta160; sleep 2
-	say true "Applied. It is applied again every time the WiFi connection comes up." ;;
-fw_uplink)
-	up=""; for i in $(ubus list 'network.interface.*' | sed 's/^network\.interface\.//'); do
-		ifstatus "$i" | jsonfilter -e '@.route[@.target="0.0.0.0"].nexthop' >/dev/null 2>&1 && [ "$(ifstatus "$i" | jsonfilter -e '@.proto')" != wireguard ] && { up="$i"; break; }; done
-	z=""; for s in $(uci -q show firewall | sed -n "s/^firewall\.\([^.=]*\)=zone$/\1/p"); do [ "$(uci -q get firewall.$s.name)" = wan ] && z="$s"; done
-	[ -n "$z" ] || { z="$(uci add firewall zone)"; uci set firewall.$z.name=wan; uci set firewall.$z.input=REJECT; uci set firewall.$z.output=ACCEPT; uci set firewall.$z.forward=REJECT; }
-	[ -n "$up" ] && { uci -q get firewall.$z.network | tr ' ' '\n' | grep -qx "$up" || uci add_list firewall.$z.network="$up"; }
-	uci set firewall.$z.masq=1; uci set firewall.$z.mtu_fix=1
-	f=0; for s in $(uci -q show firewall | sed -n "s/^firewall\.\([^.=]*\)=forwarding$/\1/p"); do
-		[ "$(uci -q get firewall.$s.src)" = lan ] && [ "$(uci -q get firewall.$s.dest)" = wan ] && { uci -q delete firewall.$s.enabled; f=1; }; done
-	[ $f = 1 ] || { s="$(uci add firewall forwarding)"; uci set firewall.$s.src=lan; uci set firewall.$s.dest=wan; }
-	uci commit firewall; /etc/init.d/firewall reload >/dev/null 2>&1
-	log "internet zone repaired"
-	say true "The internet zone is set up again." ;;
-vpn_off|proton_off)
-	# every burrow tunnel that is on: disconnect takes it down, turns it off and releases its routing and kill switch
+	x="$(free_53)"; [ -n "$x" ] && off="$off $x is off."
+	# "use the provider's DNS" switched off with nothing else chosen: on again
+	for i in $(wan_ifaces); do [ "$(uci -q get "network.$i.peerdns")" = 0 ] && [ -z "$(uci -q get "network.$i.dns")" ] && { uci -q delete "network.$i.peerdns"; uci commit network; ubus call network reload >/dev/null 2>&1; }; done
+	svc dnsmasq enable; svc dnsmasq restart; svc odhcpd restart
+	sleep 3
+	if dns_ask 127.0.0.1; then MSG="Website names work again, through your provider's DNS.$off"; log "name lookups reset"; return; fi
+	pidof dnsmasq >/dev/null 2>&1 || { x="$(dnsmasq_why)"; MSG="dnsmasq still doesn't start.${x:+ It said: $x.}"; return 1; }
+	g="$(good_public)"
+	[ -n "$g" ] || { MSG="No DNS server answers, not even the public ones. The connection itself has a problem, or the provider blocks them."; return 1; }
+	for s in $g; do uci add_list "dhcp.$dm.server=$s"; done
+	uci set "dhcp.$dm.noresolv=1"; uci commit dhcp; svc dnsmasq restart; sleep 2
+	set -- $g
+	MSG="Your provider's DNS doesn't answer, so the router now asks $1${2:+ and $2}.$off You can change that on the DNS page."
+	log "provider's DNS is dead: using $g"
+}
+
+fix_vpn_off() {
+	local i d o app id nm n=0 off="" ups
 	for i in $(uci -q show burrow | sed -n "s/^burrow\.\([^.=]*\)=instance$/\1/p"); do
-		[ "$(uci -q get burrow.$i.enabled)" = 1 ] || continue
-		ubus -t 60 call burrow disconnect "{\"instance\":\"$i\"}" >/dev/null 2>&1 || { uci -q set burrow.$i.enabled=0; uci -q commit burrow; }
+		[ "$(uci -q get "burrow.$i.enabled")" = 1 ] || continue
+		# disconnect takes it down, turns it off and releases its routing and kill switch
+		ubus -t 60 call burrow disconnect "{\"instance\":\"$i\"}" >/dev/null 2>&1 || { uci -q set "burrow.$i.enabled=0"; uci -q commit burrow; }
+		off="$off, the VPN “$i”"
+	done
+	# then whatever else still carries the traffic, until it leaves by an internet line
+	ups=" $(uplinks | cut -d'|' -f4 | tr '\n' ' ') "
+	while [ $n -lt 6 ]; do
+		n=$((n + 1)); d="$(out_dev)"
+		case "$ups" in *" $d "*) break ;; esac
+		o="$(dev_owner "$d")"; app="${o%%|*}"; id="${o#*|}"; id="${id%%|*}"; nm="${o##*|}"
+		case "$app" in
+		tailscale) t 10 tailscale set --exit-node= >/dev/null 2>&1 || { svc tailscale stop; svc tailscale disable; }; off="$off, Tailscale's exit node" ;;
+		zerotier) for i in $(zerotier-cli listnetworks 2>/dev/null | awk 'NR>1{print $3}'); do zerotier-cli set "$i" allowDefault=0; done >/dev/null 2>&1; off="$off, ZeroTier's default route" ;;
+		netbird) netbird down >/dev/null 2>&1; svc netbird stop; svc netbird disable; off="$off, NetBird" ;;
+		openvpn) svc openvpn stop; svc openvpn disable; off="$off, OpenVPN" ;;
+		'') [ -n "$d" ] || break; ip route del default dev "$d" 2>/dev/null || break; off="$off, the route through $d" ;;
+		*) uci set "network.$id.auto=0" 2>/dev/null && uci commit network; ifdown "$id" >/dev/null 2>&1; off="$off, $nm" ;;
+		esac
+		sleep 2
+		# the line's own route was replaced by the VPN's: only a reconnect brings it back
+		[ -n "$(out_dev)" ] || { i="$(uplinks | head -n1 | cut -d'|' -f2)"; [ -n "$i" ] && ifup "$i" >/dev/null 2>&1; sleep 6; }
 	done
 	fw4 reload >/dev/null 2>&1
-	say true "The VPN tunnels are off. Turn them back on from the VPN page after signing in." ;;
-goback)
-	/usr/libexec/home-ui/goodconf restore >/dev/null 2>&1 && say true "The last working settings are back." || say false "There are no saved working settings yet." ;;
-newip:*)
-	# a different DHCP client ID makes the upstream router treat this as a
-	# new device with a new address (some routers, like ISP hubs, stop
-	# answering an address after their settings change)
-	n="${1#newip:}"; case "$n" in *[!a-zA-Z0-9_.-]*|'') say false "bad name" ;; esac
-	[ "$(uci -q get network.$n.proto)" = dhcp ] || say false "Only works for connections that get their address automatically."
-	id="01$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')"
-	uci set network.$n.clientid="$id"; uci commit network
+	d="$(out_dev)"
+	case "$ups" in *" $d "*) ;; *) MSG="Traffic still doesn't leave by your internet line${d:+ (it goes to $d)}.${off:+ Turned off: ${off#, }.}"; return 1 ;; esac
+	[ -n "$off" ] || { MSG="No VPN carries your traffic, so nothing was turned off."; return 1; }
+	MSG="Turned off: ${off#, }. Turn it back on from the VPN page."; log "VPNs off:${off#,}"
+}
+
+fix_fw_uplink() {
+	local up z s f=0 k
+	if [ "$1" != force ] && k="$(killswitch)" && [ -n "$k" ]; then
+		VERIFY=0; MSG="Home devices may only go out through the VPN ($k). That is a kill switch, so nothing was opened. Fix or turn off the VPN instead."; return 1
+	fi
+	up="$(uplinks | head -n1 | cut -d'|' -f2)"
+	z="$( [ -n "$up" ] && zone_of "$up")"	# already in a zone: work with that one, an interface belongs to one zone only
+	[ -n "$z" ] || for s in $(uci -q show firewall | sed -n "s/^firewall\.\([^.=]*\)=zone$/\1/p"); do [ "$(uci -q get "firewall.$s.name")" = wan ] && z="$s"; done
+	[ -n "$z" ] || { z="$(uci add firewall zone)"; uci set "firewall.$z.name=wan"; uci set "firewall.$z.input=REJECT"; uci set "firewall.$z.output=ACCEPT"; uci set "firewall.$z.forward=REJECT"; }
+	[ -n "$up" ] && [ -z "$(zone_of "$up")" ] && uci add_list "firewall.$z.network=$up"
+	uci set "firewall.$z.masq=1"; uci set "firewall.$z.mtu_fix=1"
+	k="$(uci -q get "firewall.$z.name")"
+	for s in $(uci -q show firewall | sed -n "s/^firewall\.\([^.=]*\)=forwarding$/\1/p"); do
+		[ "$(uci -q get "firewall.$s.src")" = lan ] && [ "$(uci -q get "firewall.$s.dest")" = "$k" ] && { uci -q delete "firewall.$s.enabled"; f=1; }; done
+	[ $f = 1 ] || { s="$(uci add firewall forwarding)"; uci set "firewall.$s.src=lan"; uci set "firewall.$s.dest=$k"; }
+	uci commit firewall; svc firewall reload; VERIFY=0
+	MSG="Home devices may use “$up” again."; log "internet zone repaired"
+}
+
+fix_newip() {
+	local n="$1" id a b
+	name_ok "$n"
+	[ "$(uci -q get "network.$n.proto")" = dhcp ] || say false "Only works for connections that get their address automatically."
+	b="$(ifstatus "$n" 2>/dev/null | jsonfilter -e '@["ipv4-address"][0].address' 2>/dev/null)"
+	# a different DHCP client ID makes the upstream router treat this as a new device (some routers, like
+	# ISP hubs, stop answering an address after their settings change)
+	id="$(rand_hex 6)"; [ ${#id} = 12 ] || say false "The router could not make a new ID."
+	uci set "network.$n.clientid=01$id"; uci commit network
 	ifdown "$n" 2>/dev/null; sleep 2; ifup "$n"; sleep 12
-	[ -x /usr/libexec/home-ui/sta160 ] && /usr/libexec/home-ui/sta160
+	[ -x "$JOBS/sta160" ] && "$JOBS/sta160"
 	a="$(ifstatus "$n" 2>/dev/null | jsonfilter -e '@["ipv4-address"][0].address' 2>/dev/null)"
 	log "asked the upstream router for a new address on $n: ${a:-none yet}"
-	say true "New address: ${a:-not yet, wait a moment and check again}." ;;
-ifup:*)
-	n="${1#ifup:}"; case "$n" in *[!a-zA-Z0-9_.-]*|'') say false "bad name" ;; esac
-	uci -q delete network.$n.disabled; [ "$(uci -q get network.$n.auto)" = 0 ] && uci -q delete network.$n.auto
-	uci commit network
-	sec="$(uci -q show wireless | sed -n "s/^wireless\.\([^.]*\)\.network='$n'$/\1/p" | head -n1)"
-	[ -n "$sec" ] && [ "$(uci -q get wireless.$sec.disabled)" = 1 ] && { uci -q delete wireless.$sec.disabled; uci commit wireless; wifi reload >/dev/null 2>&1; }
-	ifdown "$n" 2>/dev/null; sleep 2; ifup "$n"; sleep 12
-	[ -x /usr/libexec/home-ui/sta160 ] && /usr/libexec/home-ui/sta160
-	say true "Reconnected $n." ;;
-*) say false "unknown fix" ;;
-esac
+	if [ -z "$a" ]; then MSG="The upstream router hasn't given a new address yet."
+	elif [ "$a" = "$b" ]; then MSG="The upstream router gave the same address again ($a)."
+	else MSG="New address: $a."; fi
+}
+
+# rules that send lookups from home devices somewhere else: settings, scripts, and tables of removed apps
+fix_dns_redirect() {
+	local s r tb ch h n=0
+	for s in $(uci -q show firewall | sed -n "s/^firewall\.\([^.=]*\)=redirect$/\1/p"); do
+		case " $(uci -q get "firewall.$s.src_dport") " in *" 53 "*|*" 853 "*) uci -q delete "firewall.$s"; n=$((n + 1)) ;; esac; done
+	[ $n -gt 0 ] && { uci commit firewall; svc firewall reload; }
+	# what is left was made by a program: take the rule itself out
+	while [ $n -lt 12 ]; do
+		r="$("$JOBS/fwsim" nat "$(lan_dev)" "$(lan_ip | sed 's/\.[0-9]*$/.250/')" "$(lan_ip)" udp 53)"
+		case "$r" in redirect*) ;; *) break ;; esac
+		tb="$(echo "$r" | cut -d'|' -f4)"; ch="$(echo "$r" | cut -d'|' -f5)"
+		h="$(nft -a list chain $tb "$ch" 2>/dev/null | grep -E 'dport.*(53|domain)|jump|dnat|redirect' | grep -E 'dnat|redirect' | sed -n 's/.*# handle \([0-9]*\)$/\1/p' | head -n1)"
+		[ -n "$h" ] && nft delete rule $tb "$ch" handle "$h" 2>/dev/null || break
+		n=$((n + 1))
+	done
+	[ $n -gt 0 ] || { MSG="No such rule was found any more."; return 1; }
+	MSG="Lookups from home devices go to the router again."; log "removed $n DNS redirect(s)"
+}
+
+do_fix() {
+	local s o y n
+	case "$1" in
+	dns_default) fix_dns_default ;;
+	vpn_off|proton_off) fix_vpn_off ;;
+	fw_uplink) fix_fw_uplink ;;
+	fw_uplink_force) fix_fw_uplink force ;;
+	newip:*) fix_newip "${1#newip:}" ;;
+	agh_dnsmasq)
+		[ -n "$dm" ] && uci set "dhcp.$dm.port=54" && uci commit dhcp
+		svc dnsmasq restart; sleep 2; VERIFY=0
+		[ "$(port_owner 54 udp)" = dnsmasq ] || { MSG="dnsmasq still doesn't start. The log (More → Fix a problem → System log, filter: dnsmasq) says why."; return 1; }
+		MSG="dnsmasq runs again on port 54, next to AdGuard Home. Devices get addresses again."; log "dnsmasq moved to port 54 (AdGuard Home on 53)" ;;
+	agh_off)
+		for s in adguardhome AdGuardHome; do svc $s stop; svc $s disable; done
+		fix_dns_default; MSG="AdGuard Home is off. $MSG" ;;
+	agh_start)
+		for s in adguardhome AdGuardHome; do svc $s enable; svc $s restart; done
+		sleep 5; pidof AdGuardHome >/dev/null || { MSG="AdGuard Home doesn't start. The log (More → Fix a problem → System log, filter: adguard) says why."; return 1; }
+		MSG="AdGuard Home runs again." ;;
+	agh_bind)
+		# AdGuard Home: also answer on 127.0.0.1 so the router itself can use it
+		o=""
+		for y in /etc/adguardhome.yaml /etc/AdGuardHome/AdGuardHome.yaml /opt/AdGuardHome/AdGuardHome.yaml /etc/adguardhome/adguardhome.yaml; do
+			[ -f "$y" ] || continue
+			grep -qE '^[[:space:]]*-[[:space:]]*(0\.0\.0\.0|127\.0\.0\.1)[[:space:]]*$' "$y" && { o=1; continue; }
+			cp "$y" "$y.home-ui.bak"
+			awk '{print} /^[[:space:]]*bind_hosts:[[:space:]]*$/ && !x {getline n; print n; match(n,/^[[:space:]]*/); printf "%s- 127.0.0.1\n", substr(n,1,RLENGTH); x=1}' "$y.home-ui.bak" > "$y" && o=1
+		done
+		[ -n "$o" ] || say false "AdGuard Home's settings file was not found. In AdGuard Home → Settings → DNS settings, let it listen on all addresses (0.0.0.0)."
+		for s in adguardhome AdGuardHome; do svc $s restart; done
+		sleep 5; VERIFY=0
+		dns_ask 127.0.0.1 || { MSG="AdGuard Home still doesn't answer the router itself."; return 1; }
+		log "AdGuard Home now also answers on 127.0.0.1"; MSG="AdGuard Home now answers the router too (the old settings file is kept as .home-ui.bak)." ;;
+	dhcp_opt6)
+		for o in $(uci -q get dhcp.lan.dhcp_option); do case "$o" in 6,*) uci del_list "dhcp.lan.dhcp_option=$o" ;; esac; done
+		uci commit dhcp; svc dnsmasq restart; VERIFY=0
+		MSG="Devices now use the router for name lookups (they pick it up when they reconnect)." ;;
+	sta160) "$JOBS/sta160"; sleep 2; MSG="Applied. It is applied again every time the WiFi connection comes up." ;;
+	goback)
+		VERIFY=0; "$JOBS/goodconf" restore >/dev/null 2>&1 || { MSG="There are no saved working settings yet."; return 1; }
+		MSG="The last working settings are back." ;;
+	ifup:*)
+		n="${1#ifup:}"; name_ok "$n"
+		uci -q delete "network.$n.disabled"; [ "$(uci -q get "network.$n.auto")" = 0 ] && uci -q delete "network.$n.auto"
+		uci commit network
+		s="$(uci -q show wireless | sed -n "s/^wireless\.\([^.]*\)\.network='$n'$/\1/p" | head -n1)"
+		[ -n "$s" ] && [ "$(uci -q get "wireless.$s.disabled")" = 1 ] && { uci -q delete "wireless.$s.disabled"; uci commit wireless; wifi reload >/dev/null 2>&1; }
+		ifdown "$n" 2>/dev/null; sleep 2; ifup "$n"; sleep 12
+		[ -x "$JOBS/sta160" ] && "$JOBS/sta160"
+		[ "$(ifstatus "$n" 2>/dev/null | jsonfilter -e '@.up' 2>/dev/null)" = true ] || { MSG="“$n” doesn't come up."; return 1; }
+		MSG="“$n” is connected again." ;;
+	app_off:*)
+		n="${1#app_off:}"; name_ok "$n"; o="$(app_name "$n")"; [ -n "$o" ] || say false "unknown app"; y=""
+		for s in $(app_by 1 "$n" | cut -d'|' -f4); do
+			[ -x "$INITD/$s" ] || continue
+			"$INITD/$s" enabled 2>/dev/null && UNDO="$UNDO svc $s enable;"; UNDO="$UNDO svc $s start;"; svc "$s" stop; svc "$s" disable; y=1
+		done
+		[ -n "$y" ] || { MSG="$o isn't installed."; return 1; }
+		sleep 1; svc firewall restart	# its rules go, OpenWrt's own come back
+		pidof dnsmasq >/dev/null 2>&1 || svc dnsmasq restart
+		case " $(app_by 1 "$n" | cut -d'|' -f6) " in *" dns "*|*" dnsup "*) sleep 2; dns_ask 127.0.0.1 || { fix_dns_default; MSG="$o is off. $MSG"; return; } ;; esac
+		MSG="$o is off."; log "$o turned off" ;;
+	table_off:*)
+		s="${1#table_off:}"; n="${s#*:}"; s="${s%%:*}"; name_ok "$n"; case "$s" in ip|ip6|inet|bridge|netdev) ;; *) say false "bad name" ;; esac
+		[ "$n" = fw4 ] && say false "That is OpenWrt's own firewall."
+		nft list table "$s" "$n" > "$RUN/fix.table" 2>/dev/null || { MSG="That table is gone already."; return 1; }
+		nft delete table "$s" "$n" 2>/dev/null; UNDO="nft -f $RUN/fix.table;"
+		MSG="The firewall table “$n” is removed until the next restart."; log "removed the table $s $n" ;;
+	dns_redirect) fix_dns_redirect ;;
+	fw_input)
+		n="$(uci add firewall rule)"
+		uci set "firewall.$n.name=Allow-Home-DNS"; uci set "firewall.$n.src=lan"; uci set "firewall.$n.dest_port=53 67"; uci set "firewall.$n.proto=tcp udp"; uci set "firewall.$n.target=ACCEPT"
+		uci commit firewall; svc firewall reload; MSG="Home devices may ask the router for names and addresses again." ;;
+	wg_restart:*)
+		n="${1#wg_restart:}"; name_ok "$n"; VERIFY=0
+		ifdown "$n" >/dev/null 2>&1; sleep 2; ifup "$n" >/dev/null 2>&1; o=0
+		while [ $o -lt 15 ]; do sleep 3; o=$((o + 3)); s="$(wg show "$n" latest-handshakes 2>/dev/null | awk '$2 > m {m = $2} END {print m + 0}')"
+			[ "${s:-0}" -gt $(($(date +%s) - 60)) ] && { MSG="“$n” is connected: its server answers."; return 0; }; done
+		MSG="“$n” started again, but its server still doesn't answer."; return 1 ;;
+	ts_exit_off)
+		t 10 tailscale set --exit-node= >/dev/null 2>&1 || { MSG="Tailscale didn't accept that. Turn it off on the VPN page."; return 1; }
+		MSG="The exit node isn't used any more. Tailscale stays on."; TIME=8 ;;
+	ts_lan)
+		VERIFY=0; t 10 tailscale set --exit-node-allow-lan-access=true >/dev/null 2>&1 || { MSG="Tailscale didn't accept that."; return 1; }; MSG="The home network is allowed again." ;;
+	ts_noroutes)
+		VERIFY=0; t 10 tailscale set --accept-routes=false >/dev/null 2>&1 || { MSG="Tailscale didn't accept that."; return 1; }
+		MSG="Networks shared by others on Tailscale aren't used any more. The devices themselves still are." ;;
+	mwan_open)
+		for s in $(uci -q show mwan3 | sed -n "s/^mwan3\.\([^.=]*\)=policy$/\1/p"); do uci set "mwan3.$s.last_resort=default"; done
+		uci commit mwan3; svc mwan3 restart; sleep 4; TIME=12; MSG="When mwan3 thinks no line works, traffic now goes out the normal way instead of nowhere." ;;
+	rom_dnsmasq)
+		VERIFY=0; svc dnsmasq stop
+		rom_back dnsmasq || { svc dnsmasq start; MSG="This firmware has no copy of its own to put back. Install the full firmware again (More, This router, Updates)."; return 1; }
+		svc dnsmasq enable; svc dnsmasq restart; sleep 4
+		if dns_ask 127.0.0.1; then MSG="The firmware's own dnsmasq is back and works. Your settings weren't touched."; log "dnsmasq: the firmware's version put back"
+		else x="$(dnsmasq_why)"; MSG="The firmware's own dnsmasq is back, but names still aren't found.${x:+ It said: $x}"; return 1; fi ;;
+	resolv)
+		VERIFY=0; f="${RESOLV:-/tmp/resolv.conf}"; cp -P "$f" "$RUN/resolv.old" 2>/dev/null; rm -f "$f"
+		printf 'search %s\nnameserver 127.0.0.1\nnameserver ::1\n' "$(uci -q get "dhcp.$dm.domain" || echo lan)" > "$f"
+		if names_ok; then MSG="The router can look up names again."; log "resolv.conf reset"
+		else rm -f "$f"; cp -P "$RUN/resolv.old" "$f" 2>/dev/null; MSG="That didn't help, so it was taken back."; return 1; fi ;;
+	mtu:*)
+		n="${1#mtu:}"; o="${n##*:}"; n="${n%:*}"; name_ok "$n"; VERIFY=0
+		case "$o" in ''|*[!0-9]*) say false "bad size" ;; esac; [ "$o" -ge 1280 ] && [ "$o" -le 1500 ] || say false "bad size"
+		case "$(uci -q get "network.$n.proto")" in
+		'') say false "That connection isn't set up here." ;;
+		pppoe|pptp|l2tp|wireguard|amneziawg|openconnect|modemmanager|qmi|mbim|ncm) uci set "network.$n.mtu=$o" ;;
+		*)	y="$(ifstatus "$n" 2>/dev/null | jsonfilter -e '@.l3_device' 2>/dev/null)"
+			if [ -e "/sys/class/net/$y/phy80211" ]; then	# WiFi has no size setting: ask both ends of each connection for smaller packets
+				name_ok "$y"; f="${NFTD:-/etc/nftables.d}/90-router-home-size.nft"; mkdir -p "${f%/*}"
+				{ echo "# Router Home: large packets got lost on $y ($o bytes fit). Delete this file to undo."
+				for s in forward output input; do
+					echo "chain home_ui_size_$s {"; echo "	type filter hook $s priority -140; policy accept;"
+					for x in oifname iifname; do case "$s$x" in outputiifname|inputoifname) continue ;; esac
+						echo "	$x \"$y\" meta nfproto ipv4 tcp flags syn tcp option maxseg size set $((o - 40))"
+						echo "	$x \"$y\" meta nfproto ipv6 tcp flags syn tcp option maxseg size set $((o - 60))"; done
+					echo "}"; done; } > "$f"
+				svc firewall reload; sleep 2
+				if big_ok; then MSG="Large packets arrive now ($o bytes)."; log "size on $y: $o"; return; fi
+				rm -f "$f"; svc firewall reload; MSG="That didn't help, so it was taken back."; return 1
+			fi
+			s="$(uci -q show network | sed -n "s/^network\.\(.*\)\.name='$y'$/\1/p" | head -n1)"
+			[ -n "$s" ] || { s="$(uci add network device)"; uci set "network.$s.name=$y"; }
+			uci set "network.$s.mtu=$o" ;;
+		esac
+		s="$(zone_of "$n")"; [ -n "$s" ] && { uci set "firewall.$s.mtu_fix=1"; uci commit firewall; svc firewall reload; }
+		uci commit network; ubus call network reload >/dev/null 2>&1; sleep 3; ifup "$n" >/dev/null 2>&1; sleep 10
+		y=""; big_ok && y=1
+		if [ -n "$y" ]; then MSG="Large packets arrive now ($o bytes)."; else "$JOBS/goodconf" from "$PT" >/dev/null 2>&1; MSG="That didn't help, so it was taken back."; return 1; fi ;;
+	ipv6_off)
+		VERIFY=0; o=""
+		for n in $(uci -q show network | sed -n "s/^network\.\([^.=]*\)\.proto='dhcpv6'$/\1/p"); do uci set "network.$n.disabled=1"; o=1; done
+		for n in $(wan_ifaces); do case "$(uci -q get "network.$n.proto")" in pppoe|modemmanager|qmi|mbim|ncm) uci set "network.$n.ipv6=0"; o=1 ;; esac; done
+		for s in ra dhcpv6; do uci set "dhcp.lan.$s=disabled"; done
+		uci commit network; uci commit dhcp; ubus call network reload >/dev/null 2>&1; svc odhcpd restart
+		MSG="IPv6 is off. Devices notice within a few minutes, or when they join again. “Go back” under Last working settings turns it on again." ;;
+	dhcp_on)
+		VERIFY=0; uci -q delete dhcp.lan.ignore; uci commit dhcp; svc dnsmasq restart; svc odhcpd restart; MSG="The home network hands out addresses again." ;;
+	dhcp_more)
+		VERIFY=0; o="$(ifstatus lan 2>/dev/null | jsonfilter -e '@["ipv4-address"][0].mask' 2>/dev/null)"; o="${o:-24}"
+		if [ "$o" -le 24 ]; then uci set dhcp.lan.start=20; uci set dhcp.lan.limit=230; fi
+		uci set dhcp.lan.leasetime=2h; uci commit dhcp
+		# addresses of devices that sent no name, use a private address and aren't here now
+		y=" $(ip neigh show dev "$(lan_dev)" 2>/dev/null | awk '/REACHABLE|DELAY|PROBE/ {for (i = 1; i < NF; i++) if ($i == "lladdr") print tolower($(i + 1))}' | tr '\n' ' ')"
+		s="$(awk -v K="$y" 'substr($2, 2, 1) ~ /[26aeAE]/ && $4 == "*" && !index(K, " " tolower($2) " ") {print $2}' /tmp/dhcp.leases 2>/dev/null | tr '\n' ' ')"
+		[ -n "$s" ] && "$JOBS/plus" forget "$s" >/dev/null 2>&1
+		svc dnsmasq restart; MSG="There is room again: up to 230 devices, and an address is free again after 2 hours instead of 12." ;;
+	clock)
+		VERIFY=0; o="$("$JOBS/nettest" date)"; [ -n "$o" ] || { MSG="No web server told the time."; return 1; }
+		date -s "@$o" >/dev/null 2>&1; svc sysntpd restart; MSG="The clock is right again: $(date '+%F %H:%M')." ;;
+	ct_more)
+		VERIFY=0; o="$(cat /proc/sys/net/netfilter/nf_conntrack_max)"; o=$((o * 2)); [ $o -gt 262144 ] && o=262144; is_small && [ $o -gt 32768 ] && o=32768
+		echo $o > /proc/sys/net/netfilter/nf_conntrack_max; echo "net.netfilter.nf_conntrack_max=$o" > /etc/sysctl.d/90-home-ui-connections.conf
+		MSG="There is room for $o connections now. See which device makes so many under More → Usage → Live connections." ;;
+	*) say false "unknown fix" ;;
+	esac
+}
+
+# what the situation was, and how to get back to it
+before="$(score)"
+"$JOBS/goodconf" point "$PT" >/dev/null 2>&1
+do_fix "$1"; rc=$?
+[ "$VERIFY" = 1 ] || say "$([ $rc = 0 ] && echo true || echo false)" "$MSG"
+# test again: a connection can need a few seconds
+[ $rc = 0 ] || TIME=0
+n=0; while :; do after="$(score)"; [ "$after" = 4 ] || [ $n -ge $TIME ] && break; sleep 4; n=$((n + 4)); done
+if [ "$after" -gt "$before" ] || [ "$after" = 4 ]; then
+	[ "$after" = 4 ] && say true "$MSG The internet works." || say true "$MSG That helped, but it isn't complete yet: check again."
+fi
+# no better than before: take the change back, so it can't get in the way later
+"$JOBS/goodconf" from "$PT" >/dev/null 2>&1; [ -n "$UNDO" ] && eval "$UNDO" >/dev/null 2>&1
+log "fix $1 didn't help, taken back"
+say true "$MSG The internet still doesn't work, so that change was taken back." false

@@ -12,8 +12,8 @@ const Plus = (() => {
 		return r;
 	}
 	const head = (page, title, sub) => {
-		const { h, icon } = App;
-		page.append(h('a', { class: 'hint back-link', href: '#/more' }, icon('back'), 'More'), h('h1', { class: 'page-title' }, title));
+		const { h, icon } = App, [to, name] = App.backTo('#/more', 'More');
+		page.append(h('a', { class: 'hint back-link', href: to }, icon('back'), name), h('h1', { class: 'page-title' }, title));
 		if (sub) page.append(h('p', { class: 'hint', style: { margin: '-6px 4px 12px' } }, sub));
 	};
 	const hmOk = v => /^([01][0-9]|2[0-3]):[0-5][0-9]$/.test(v);
@@ -54,30 +54,46 @@ const Plus = (() => {
 		head(page, 'Alerts', 'Messages on your phone when something happens at home.');
 		const a = (await hu()).alerts || {};
 		const on = toggle(a.enabled === '1', null, 'Alerts');
+		/* phones with the Router Home app: they have a channel of their own, encrypted */
+		const phoneBox = h('div'), inApp = window.RouterHomeApp && RouterHomeApp.alertsSetup;
+		async function drawPhones() {
+			const l = ((await must('phones').catch(() => null)) || {}).phones || [];
+			phoneBox.replaceChildren(
+				l.length ? group(...l.map(p => row({ icon: 'phone', label: p.name, sub: 'Gets alerts, also away from home', right: h('span', { style: { display: 'flex', gap: '8px' } },
+					(() => { const b = btn('Test', () => busy(b, async () => { await must('phone-test', { a: p.id }); App.toast('Sent. Look at your phone.'); }), 'small secondary'); return b; })(),
+					(() => { const b = btn('Remove', () => busy(b, async () => { if (!await App.confirm(`Stop alerts to ${p.name}?`, 'That phone gets no more messages from this router.', 'Stop', true)) return; await must('phone-remove', { a: p.id }); drawPhones(); }), 'small secondary'); return b; })()) }))) : null,
+				inApp ? h('div', { class: 'btn-row' }, btn(l.length ? 'Set up this phone again' : 'Turn on for this phone', () => RouterHomeApp.alertsSetup(), l.length ? 'secondary' : '')) : null,
+				hint(inApp ? 'This phone makes its own secret channel and key, and hands them to the router through SSH. Messages are encrypted, so nobody else can read them.'
+					: l.length ? 'Messages are encrypted: only these phones can read them.' : 'With the Router Home app for Android you get alerts without any setup: open this router in the app, and it asks.'));
+		}
+		drawPhones(); window.phonesChanged = drawPhones;
 		const topic = input({ value: a.ntfy_topic || '', placeholder: 'e.g. home-' + Math.random().toString(36).slice(2, 10) });
 		const server = input({ value: a.ntfy_server || '', placeholder: 'https://ntfy.sh' });
 		const tok = input({ value: a.tg_token || '', placeholder: '123456:ABC…', type: 'password' });
 		const chat = input({ value: a.tg_chat || '', placeholder: '123456789' });
 		const t = k => toggle(a[k] !== '0', null, k);
-		const nd = t('new_device'), inet = t('internet'), vpn = t('vpn'), fw = t('firmware');
+		const nd = t('new_device'), np = t('new_private'), inet = t('internet'), vpn = t('vpn'), fw = t('firmware');
 		const go = btn('Save', () => busy(go, async () => {
 			await save('alerts', 'alerts', { enabled: on.checked ? '1' : '0', ntfy_topic: topic.value.trim(), ntfy_server: server.value.trim(),
-				tg_token: tok.value.trim(), tg_chat: chat.value.trim(), new_device: nd.checked ? '1' : '0', internet: inet.checked ? '1' : '0',
+				tg_token: tok.value.trim(), tg_chat: chat.value.trim(), new_device: nd.checked ? '1' : '0', new_private: np.checked ? '1' : '0', internet: inet.checked ? '1' : '0',
 				vpn: vpn.checked ? '1' : '0', firmware: fw.checked ? '1' : '0' });
 			App.toast('Saved');
 		}));
 		const test = btn('Send a test', () => busy(test, async () => { await must('alert-test'); App.toast('Sent. Check your phone.'); }), 'secondary');
 		page.append(
-			group(row({ icon: 'phone', label: 'Send alerts', right: on })),
+			sectionTitle('Router Home app'), phoneBox,
 			sectionTitle('What to tell you'),
 			group(row({ icon: 'devices', label: 'A new device joins', sub: 'The first time a device is seen', right: nd }),
+				row({ icon: 'phone', label: 'Also devices with a private address', sub: 'Turn off if a phone uses a new address on every connection', right: np }),
 				row({ icon: 'globe', label: 'The internet comes back after an outage', sub: 'With how long it was down', right: inet }),
 				row({ icon: 'vpn', label: 'A VPN tunnel drops', right: vpn }),
 				row({ icon: 'refresh', label: 'A new OpenWrt version is out', sub: 'Checked once a day', right: fw })),
-			sectionTitle('ntfy (easiest)'),
+			sectionTitle('Other ways'),
+			group(row({ icon: 'phone', label: 'Also send to ntfy or Telegram', right: on })),
+			h('h3', { class: 'section-title' }, 'ntfy'),
 			h('div', { class: 'group' }, field('Topic', topic), field('Server (optional)', server)),
 			hint('Install the free ntfy app, subscribe to the same topic, done. Pick a topic nobody can guess: anyone who knows it can read the messages.'),
-			sectionTitle('Telegram (optional)'),
+			h('h3', { class: 'section-title' }, 'Telegram'),
 			h('div', { class: 'group' }, field('Bot token', tok), field('Chat id', chat)),
 			hint('Make a bot with @BotFather, send it a message, then find your chat id with @userinfobot.'),
 			h('div', { class: 'actions' }, test, go));
@@ -256,7 +272,7 @@ const Plus = (() => {
 	/* ======================= other routers and mesh nodes ======================= */
 	async function routers(page) {
 		const { h, row, group, note, hint } = App;
-		head(page, 'Routers on this network', 'Other OpenWrt routers and access points at home, and this router\'s mesh neighbours.');
+		head(page, 'Other routers', 'Other OpenWrt routers and access points at home, and this router\'s mesh neighbours.');
 		const box = h('div', h('div', { class: 'skeleton' }));
 		page.append(box, hint('Found by asking every device on the home network whether it answers like an OpenWrt router (LuCI or Router Home).'));
 		const r = await px('aps');
@@ -277,7 +293,7 @@ const Plus = (() => {
 	/* ======================= two internet connections ======================= */
 	async function wan2(page) {
 		const { h, row, group, select, seg, btn, busy, hint, note, sectionTitle, uci } = App;
-		head(page, 'Two internet connections', 'Use a second connection (a phone, a modem, another line) as a backup, or both at once.');
+		head(page, 'Two internet lines', 'Use a second connection (a phone, a modem, another line) as a backup, or both at once.');
 		const st = await px('mwan-status') || {};
 		const net = await uci.load('network');
 		/* the internet connections: the networks of the wan zone (IPv4 ones; wan6 rides with wan) */
@@ -374,7 +390,9 @@ const Plus = (() => {
 		if (!radios.length) { page.append(note('This router\'s WiFi chips cannot do mesh (802.11s).', 'warn')); return; }
 		/* 3.4.2: the radio that brings the internet in over WiFi can't carry a mesh too; it is marked and not picked first */
 		const free = radios.filter(r => !r.uplink);
-		const radioSel = () => select(radios.map(r => [r.name, `${r.band === '5g' ? '5 GHz' : r.band === '6g' ? '6 GHz' : '2.4 GHz'} (${r.name}, channel ${r.channel || 'auto'})${r.uplink ? ' · WiFi uplink, not for mesh' : ''}`]),
+		const band = r => r.band === '5g' ? '5 GHz' : r.band === '6g' ? '6 GHz' : '2.4 GHz';
+		const bandName = r => `${band(r)}${radios.filter(x => x.band === r.band).length > 1 ? ' ' + r.name : ''}${r.uplink ? ': brings the internet in' : r.channel && r.channel !== 'auto' ? ` · ch ${r.channel}` : ''}`;
+		const radioSel = () => select(radios.map(r => [r.name, bandName(r), !!r.uplink && free.length > 0]),
 			(free.find(r => r.band === '5g') || free[0] || radios.find(r => r.band === '5g') || radios[0]).name);
 		if (radios.some(r => r.uplink)) page.append(hint('This router gets its internet over WiFi. That radio can\'t carry a mesh too (it would lose the internet connection), so use the other radio. The routers in a mesh must all use the same band.'));
 		for (const m of st.meshes || []) {
@@ -406,7 +424,7 @@ const Plus = (() => {
 		const r1 = radioSel(), id = input({ value: 'home-mesh', maxlength: 32 }), key = App.password('', { autocomplete: 'new-password' });
 		const mk = btn('Create the mesh', () => busy(mk, async () => {
 			const r = await must('mesh-create', { a: r1.value, b: id.value.trim(), c: key[0].value });
-			await App.confirm('Mesh created', `Copy this join code and paste it on the other router (Router Home → More → Mesh WiFi → Join):\n\n${r.code}${r.note ? '\n\n' + r.note : ''}${r.warning ? '\n\n' + r.warning + '\n\nIf the internet does not come back within a minute and a half, the mesh is removed again by itself.' : ''}`, 'OK');
+			await App.confirm('Mesh created', `Copy this join code and paste it on the other router (Router Home → More → WiFi & networks → Mesh WiFi → Join):\n\n${r.code}${r.note ? '\n\n' + r.note : ''}${r.warning ? '\n\n' + r.warning + '\n\nIf the internet does not come back within a minute and a half, the mesh is removed again by itself.' : ''}`, 'OK');
 			location.reload();
 		}));
 		/* join */
@@ -420,7 +438,7 @@ const Plus = (() => {
 		}));
 		page.append(sectionTitle('Main router: create a mesh'), h('div', { class: 'group' }, row({ icon: 'wifi', label: 'Radio', right: r1 }), field('Mesh name', id), field('Mesh password (8+ characters)', key)),
 			h('div', { class: 'actions' }, mk),
-			sectionTitle('Other router: join a mesh'), h('div', { class: 'group' }, field('Join code', code), row({ icon: 'wifi', label: 'Radio (same band as the main router)', right: r2 }),
+			sectionTitle('Other router: join a mesh'), h('div', { class: 'group' }, field('Join code', code), row({ icon: 'wifi', label: 'Radio', sub: 'Same band as the main router', right: r2 }),
 				row({ icon: 'antenna', label: 'Make this router an access point', sub: 'Recommended: one network, addresses from the main router', right: apMode }),
 				row({ icon: 'wifi', label: 'Use the main router\'s WiFi name and password', sub: 'Phones move between the routers by themselves. Leaving the mesh puts this router\'s own back.', right: sameWifi })),
 			h('div', { class: 'actions' }, jn),
@@ -436,22 +454,5 @@ const Plus = (() => {
 	});
 
 	/* the rows on the More page */
-	function moreRows() {
-		const { row, group, h } = App;
-		return [h('div', { class: 'more-label' }, 'Home network extras'),
-			group(
-				row({ icon: 'phone', label: 'Alerts', sub: 'New device, internet down, VPN dropped, new firmware', href: '#/plus/alerts' }),
-				row({ icon: 'wifi', label: 'WiFi schedule', sub: 'WiFi off at night', href: '#/plus/wifisched' }),
-				row({ icon: 'clock', label: 'Screen time', sub: 'Daily internet allowance per device', href: '#/plus/screentime' }),
-				row({ icon: 'link', label: 'Mesh WiFi', sub: 'Create or join a mesh with another router', href: '#/plus/mesh' }),
-				row({ icon: 'antenna', label: 'Routers on this network', sub: 'Other OpenWrt routers, access points and mesh nodes', href: '#/plus/routers' }),
-				row({ icon: 'globe', label: 'Two internet connections', sub: 'Backup or both at once', href: '#/plus/wan2' }),
-				row({ icon: 'shield', label: 'Block countries', sub: 'Refuse connections from chosen countries', href: '#/plus/geo' }),
-				App.info.usb === false ? null : row({ icon: 'storage', label: 'USB drive sharing', sub: 'Share a drive with the home network', href: '#/plus/usb' })),
-			group(
-				row({ icon: 'interfaces', label: 'Live connections', sub: 'What each device is talking to', href: '#/plus/conns' }),
-				row({ icon: 'chart', label: 'Usage history', sub: 'Hour by hour, per device', href: '#/plus/bwhist' }),
-				row({ icon: 'gauge', label: 'Speed to the router', sub: 'Find weak WiFi spots', href: '#/plus/lanspeed' }))];
-	}
-	return { moreRows };
+	return {};
 })();

@@ -4,63 +4,48 @@
 
 const More = (() => {
 	const sx = (action, p) => App.call('home-ui', 'sysx', Object.assign({ action }, p || {}));
-	const head = (page, title, right) => {
-		const { h, icon } = App;
-		page.append(h('a', { class: 'hint back-link', href: '#/more' }, icon('back'), 'More'), h('h1', { class: 'page-title' }, title));
+	const head = (page, title, right, top) => {
+		const { h, icon } = App, [to, name] = top ? ['#/more', 'More'] : App.backTo('#/more', 'More');
+		page.append(h('a', { class: 'hint back-link', href: to }, icon('back'), name), h('h1', { class: 'page-title' }, title));
 		if (right) { right.classList.add('bar-right'); page.append(right); }
 	};
 	const card = (title, ic, ...body) => App.h('div', { class: 'card' }, title ? App.h('div', { class: 'card-head ruled' }, App.icon(ic || 'box'), App.h('span', { class: 'grow' }, title)) : null, ...body);
 	const kv = pairs => App.h('dl', { class: 'kv tight' }, pairs.filter(Boolean).map(([k, v]) => [App.h('dt', k), App.h('dd', v)]));
 	const needPlugin = page => {
 		if (App.info.plugin) return false;
-		page.append(App.note('This page needs the Router Home service on the router. Update Router Home from System → Update Router Home.', 'warn'));
+		page.append(App.note('This page needs the Router Home service on the router. Update Router Home under More → This router → Updates.', 'warn'));
 		return true;
 	};
 
-	/* ======================= index ======================= */
-	async function index(page) {
-		const { h, row, group, info, call } = App;
-		const fan = await call('home-ui', 'fan_status');
-		const sub = h('span', fan && fan.available ? fanSummary(fan) : '');
-		const lbl = t => h('div', { class: 'more-label' }, t);
-		page.append(
-			h('h1', { class: 'page-title' }, 'More'),
-			lbl('Router'),
-			group(
-				row({ icon: 'system', label: 'System settings', sub: 'Name, time zone, password, updates, backup, reset', href: '#/system' }),
-				row({ icon: 'palette', label: 'Appearance', sub: Theme.name(), href: '#/more/appearance' }),
-				row({ icon: 'power', label: 'Restart router', sub: 'Perform a system restart', onClick: async () => {
-					if (!await App.confirm('Restart the router?', 'The internet will be down for about a minute.', 'Restart')) return;
-					await call('system', 'reboot'); App.toast('Restarting…');
-				} })),
-			lbl('Monitoring & tools'),
-			group(
-				row({ icon: 'gauge', label: 'System monitoring', sub: 'Live CPU, memory, load and temperatures', href: '#/more/monitor' }),
-				row({ icon: 'storage', label: 'Storage', sub: 'Space used, mount points', href: '#/more/storage' }),
-				row({ icon: 'chart', label: 'Realtime charts', sub: 'Live traffic, CPU and memory graphs', href: '#/more/charts' }),
-				row({ icon: 'tools', label: 'Network tools', sub: 'Ping, traceroute, DNS lookup, speed test, routes and ARP', href: '#/more/tools' })),
-			h('p', { class: 'hint', style: { margin: '6px 16px 0' } }, 'Internet settings (DNS, VPN, firewall, guest networks, data usage, mobile, security check) are under ',
-				h('a', { href: '#/network' }, 'Interfaces'), '.'),
-			typeof Plus !== 'undefined' ? Plus.moreRows() : null,
-			lbl('Hardware'),
-			group(
-				fan && fan.available ? row({ icon: 'fan', label: 'Fan', sub, onClick: () => openFan(() => call('home-ui', 'fan_status').then(f => { sub.textContent = fanSummary(f); })) }) :
-					row({ icon: 'fan', label: 'Fan', sub: fan && fan.missing ? `Needs ${fan.missing}` : 'No controllable fan found', disabled: true }),
-				row({ icon: 'light', label: 'Lights', sub: 'Every LED, night mode', href: '#/more/lights' }),
-				info.iot ? row({ icon: 'antenna', label: 'Thread, Bluetooth & Zigbee', sub: 'Smart-home radio: Thread border router, Bluetooth LE, Zigbee', href: '#/more/iot' }) : null),
-			lbl('Software'),
-			group(
-				row({ icon: 'services', label: 'Services & schedules', sub: 'Start, stop, run at boot, scheduled tasks', href: '#/more/services' }),
-				row({ icon: 'package', label: 'Packages', sub: 'Installed apps, find and install, updates', href: '#/more/packages' }),
-				row({ icon: 'log', label: 'System log', sub: 'Recent messages from the router', onClick: () => openLog() }),
-				(App.info.luci ? row({ icon: 'system', label: 'Advanced settings (LuCI)', sub: 'Every option, for experts', href: '/cgi-bin/luci/', target: '_blank' }) : null))
-		);
+	/* ======================= index: one screen ======================= */
+	function index(page) {
+		const { h, icon, input, group } = App;
+		const q = input({ type: 'search', class: 'find', placeholder: 'Search settings', 'aria-label': 'Search settings', autocomplete: 'off' });
+		const body = h('div');
+		const tiles = h('div', { class: 'gtiles' }, App.GROUPS.map(([id, name, sub, ic]) =>
+			h('a', { class: 'gtile', href: id === 'router' ? '#/system' : '#/more/' + id }, h('span', { class: 'ic' }, icon(ic)), h('span', { class: 't' }, name), h('span', { class: 's' }, sub))));
+		const last = App.recent.list().slice(0, 3);
+		const chips = last.length > 1 ? h('div', { class: 'recent' }, h('span', 'Last used'), last.map(p => h('a', { class: 'chip', href: '#/' + p[2] }, p[0]))) : null;
+		const draw = () => {
+			const hits = App.findPages(q.value);
+			body.replaceChildren(...(q.value.trim() ? [hits.length ? group(...hits.map(p => App.pageRow(p))) : App.noHit()] : [chips, tiles].filter(Boolean)));
+		};
+		q.oninput = draw; draw();
+		page.append(h('h1', { class: 'page-title' }, 'More'), q, body);
+	}
+
+	/* one group: its pages, a few words each */
+	function groupPage(page, g) {
+		const { h, group, row, info } = App;
+		head(page, g[1], null, true);
+		page.append(group(...App.pagesIn(g[0]).map(p => App.pageRow(p)),
+			g[0] === 'expert' && info.luci ? row({ icon: 'system', label: 'LuCI', sub: 'Every option, for experts', href: '/cgi-bin/luci/', target: '_blank' }) : null));
 	}
 
 	/* ======================= monitoring ======================= */
 	async function monitor(page) {
 		const { h, every, fmt, info, icon } = App;
-		head(page, 'System monitoring');
+		head(page, 'Router health');
 		if (needPlugin(page)) return;
 		const b = info.boardinfo || {};
 		page.append(h('p', { class: 'hint', style: { textAlign: 'center', marginTop: '-4px' } }, `${info.hostname || 'Router'} · ${b.model || ''}`));
@@ -137,7 +122,7 @@ const More = (() => {
 	/* ======================= realtime charts ======================= */
 	async function charts(page) {
 		const { h, seg, every, call, info, select } = App;
-		head(page, 'Realtime charts');
+		head(page, 'Live charts');
 		let ms = 2000, win = 60;
 		const devs = await call('network.device', 'status', {}) || {};
 		const ifs = await Data.interfaces();
@@ -272,7 +257,7 @@ const More = (() => {
 								h('span', { style: { color: 'var(--accent)', fontWeight: 600 } }, `↓ ${fmt.rateText(+e.down_bps || 0)} · ↑ ${fmt.rateText(+e.up_bps || 0)} · ${Math.round(+e.ping_ms || 0)} ms`))));
 					})(),
 					s.state === 'failed' ? App.note(s.message || 'The test did not work.', 'bad') : null,
-					s.state === 'failed' && /curl/.test(s.message || '') ? h('p', { class: 'hint', style: { margin: '10px 0 0' } }, 'Install curl from System settings → Software, then try again.') : null));
+					s.state === 'failed' && /curl/.test(s.message || '') ? h('p', { class: 'hint', style: { margin: '10px 0 0' } }, 'Install curl from More → Advanced → Apps, then try again.') : null));
 			if (s.state === 'running') setTimeout(() => { if (tool === 'speed') drawSpeed(); }, 1000);
 		}
 
@@ -480,7 +465,7 @@ const More = (() => {
 				}));
 				return h('div', kinds, h('div', { class: 'group', style: { marginTop: '12px' } }, fTime, fEvery, fDay, fCustom, field('Command', cmd)),
 					h('div', { class: 'quick' }, [['Restart the router', 'reboot'], ['Restart WiFi', 'wifi'], ['Reconnect the internet', 'ifup wan']].map(([l, v]) => h('button', { type: 'button', onclick: () => { cmd.value = v; } }, l))),
-					App.hint('Commands run as the administrator, so double-check them. The time is the router\'s time zone (System settings).'),
+					App.hint('Commands run as the administrator, so double-check them. The time is the router\'s time zone (More → This router → Name, time & password).'),
 					h('div', { class: 'actions' }, btn('Cancel', close, 'secondary'), save));
 			});
 		}
@@ -492,9 +477,10 @@ const More = (() => {
 	async function packages(page) {
 		const { h, btn, busy, icon, seg, toast, confirm, sleep } = App;
 		const refresh = h('button', { class: 'icon-btn', type: 'button', 'aria-label': 'Refresh package lists', onclick: () => job('update', [], 'Refreshing the package lists…') }, icon('refresh'));
-		head(page, 'Packages', refresh);
+		head(page, 'Apps', refresh);
 		if (needPlugin(page)) return;
-		let tab = 'installed', inst = null, upg = null, mgr = '';
+		let found = null;	/* the last search, so the list stays where it is after an install */
+		let tab = 'installed', inst = null, upg = null, fw = [], mgr = '';
 		const search = h('input', { class: 'search', type: 'search', placeholder: 'Search installed packages…' });
 		const tabs = seg([['installed', 'Installed'], ['find', 'Find & install'], ['updates', 'Updates']], tab, v => { tab = v; search.value = ''; draw(); });
 		const body = h('div', h('div', { class: 'skeleton' }));
@@ -507,7 +493,7 @@ const More = (() => {
 		const item = (p, action) => h('div', { class: 'citem', style: { cursor: 'default' } },
 			h('span', { class: 'bub', style: { background: 'color-mix(in srgb, var(--good) 14%, transparent)', color: 'var(--good)' } }, icon('package')),
 			h('span', { class: 'main' }, h('div', { class: 't' }, p.name, p.user ? h('span', { class: 'pill acc' }, 'Added') : null),
-				h('div', { class: 's', style: { whiteSpace: 'normal' } }, [p.version ? (p.from ? `${p.from} → ${p.version}` : p.version) : null, p.description].filter(Boolean).join(' · '))),
+				h('div', { class: 's desc', onclick: e => e.currentTarget.classList.toggle('open') }, [p.version ? (p.from ? `${p.from} → ${p.version}` : p.version) : null, p.description].filter(Boolean).join(' · '))),
 			action);
 
 		async function draw() {
@@ -525,10 +511,16 @@ const More = (() => {
 			} else if (tab === 'find') {
 				search.placeholder = 'Find a package, e.g. luci-app, wireguard…';
 				if (q.length < 2) return body.replaceChildren(h('div', { class: 'card empty' }, 'Type at least 2 letters to search the OpenWrt package lists.'));
-				body.replaceChildren(h('div', { class: 'skeleton' }));
-				const r = await sx('pkg-search', { text: q });
-				if (r && r.error) return body.replaceChildren(App.note(r.error, 'warn'));
-				const res = (r && r.packages) || [];
+				if (!found || found.q !== q) {
+					body.replaceChildren(h('div', { class: 'skeleton' }));
+					const r = await sx('pkg-search', { text: q });
+					if (r && r.error) return body.replaceChildren(App.note(r.error, 'warn'));
+					if (search.value.trim() !== q || tab !== 'find') return;	/* typed on meanwhile */
+					/* the app with that very name first, then names that start with it */
+					const w = q.toLowerCase(), rank = n => n === w ? 0 : n.startsWith(w) ? 1 : n.includes(w) ? 2 : 3;
+					found = { q, res: ((r && r.packages) || []).sort((a, b) => rank(a.name.toLowerCase()) - rank(b.name.toLowerCase())) };
+				}
+				const res = found.res;
 				if (!inst) { const x = await sx('pkg-list'); inst = (x && x.packages) || []; label(); }
 				const have = new Set(inst.map(p => p.name));
 				body.replaceChildren(res.length ? h('div', { class: 'cards' }, res.map(p => item(p, have.has(p.name) ? h('span', { class: 'pill' }, 'Installed') :
@@ -536,19 +528,23 @@ const More = (() => {
 					: h('div', { class: 'card empty' }, 'Nothing found. If you never refreshed the package lists, tap ', icon('refresh'), ' at the top first.'));
 			} else {
 				search.placeholder = 'Search updates…';
-				if (!upg) { body.replaceChildren(h('div', { class: 'skeleton' })); const r = await sx('pkg-upgradable'); upg = (r && r.packages) || []; label(); }
-				const shown = upg.filter(p => !q || p.name.includes(q.toLowerCase()));
-				body.replaceChildren(App.note('Updating single packages is fine for apps you added. For the core system, updating the whole firmware (System settings → Update firmware) is safer.', 'warn'),
+				if (!upg) { body.replaceChildren(h('div', { class: 'skeleton' })); const r = await sx('pkg-upgradable'); const core = new Set(r && r.core || []); upg = (r && r.packages) || []; fw = upg.filter(p => core.has(p.name)); upg = upg.filter(p => !core.has(p.name)); label(); }
+				const hit = p => !q || p.name.includes(q.toLowerCase()), shown = upg.filter(hit), sys = fw.filter(hit);
+				body.replaceChildren(...[
 					shown.length ? h('div', { class: 'cards' }, shown.map(p => item(p, h('button', { class: 'btn small outline', type: 'button', onclick: () => job('upgrade', [p.name], `Updating ${p.name}…`) }, 'Update'))))
-						: h('div', { class: 'card empty' }, 'Everything is up to date (as of the last list refresh).'));
+						: h('div', { class: 'card empty' }, sys.length ? 'Your apps are up to date (as of the last list refresh).' : 'Everything is up to date (as of the last list refresh).'),
+					sys.length ? [App.sectionTitle('Parts of the firmware'),
+						App.group(App.row({ icon: 'refresh', label: 'Update OpenWrt', sub: `${sys.length} newer part${sys.length === 1 ? '' : 's'}, updated together`, onClick: () => { location.hash = '#/system/updates'; } })),
+						App.hint('These only fit together. Updating one alone can stop the router from starting, so there is no button for that.'),
+						h('details', { class: 'group', style: { padding: '10px 14px' } }, h('summary', `Show the ${sys.length}`), h('div', { class: 'sub', style: { marginTop: '8px', overflowWrap: 'anywhere' } }, sys.map(p => `${p.name} ${p.version}`).join(' · ')))] : null].flat().filter(Boolean));
 			}
 		}
 
 		async function job(trigger, names, title) {
 			const r = await sx('pkg', { trigger, names: names.join(' ') });
 			if (r && r.error) return toast(r.error === 'busy' ? 'Another package job is running' : r.error, { bad: true });
-			const msg = h('p', { style: { margin: '4px 2px' } }, title), log = h('pre', { class: 'out' }, '');
-			const s = App.sheet('Packages', h('div', h('div', { style: { display: 'flex', alignItems: 'center', gap: '10px' } }, h('span', { class: 'spinner' }), msg), log), { modal: true });
+			const msg = h('p', { style: { margin: '4px 2px' } }, title), log = h('pre', { class: 'out wrap' }, '');
+			const s = App.sheet('Apps', h('div', h('div', { style: { display: 'flex', alignItems: 'center', gap: '10px' } }, h('span', { class: 'spinner' }), msg), log), { modal: true });
 			for (let i = 0; i < 400; i++) {
 				await sleep(1500);
 				const st = await sx('pkg-status');
@@ -557,8 +553,19 @@ const More = (() => {
 				if (st.log) log.textContent = st.log;
 				if (st.state === 'done' || st.state === 'failed') {
 					s.close();
-					toast(st.state === 'done' ? ({ update: 'Package lists refreshed', install: 'Installed', remove: 'Removed', upgrade: 'Updated' }[trigger]) : st.message, st.state === 'done' ? null : { bad: true });
-					inst = null; upg = null; draw();
+					const ok = st.state === 'done', done = { update: 'Package lists refreshed', install: 'Installed', remove: 'Removed', upgrade: 'Updated' }[trigger];
+					/* it worked, but a script inside the package or an older problem was reported */
+					if (ok && st.message && st.message !== 'Done') App.sheet(done, h('div', h('p', { style: { margin: '4px 2px 12px' } }, `${names.join(', ')}: that worked. The router also reported this:`), h('pre', { class: 'out wrap' }, st.message)));
+					else if (ok) toast(done);
+					else App.sheet('It didn\'t work', close => h('div',
+						h('p', { style: { margin: '4px 2px 12px' } }, (names.length ? names.join(', ') + ': ' : '') + st.message),
+						st.log ? h('details', { style: { margin: '0 2px 4px' } }, h('summary', 'What the router said'), h('pre', { class: 'out wrap' }, st.log)) : null,
+						h('div', { class: 'actions' }, btn('Close', close, 'secondary'),
+							st.help === 'system/updates' ? btn('Open updates', () => { close(); location.hash = '#/system/updates'; })
+								: st.help === 'network/check' ? btn('Connection check', () => { close(); location.hash = '#/network/check'; })
+									: null)));
+					inst = null; upg = null; if (trigger === 'update') found = null;
+					draw();
 					return;
 				}
 			}
@@ -641,7 +648,7 @@ const More = (() => {
 	/* ======================= appearance ======================= */
 	function appearance(page) {
 		const { h, icon } = App;
-		head(page, 'Appearance');
+		head(page, 'Colors');
 		const PV = { light: ['#ffffff', '#f3f5f7', '#ffffff'], dark: ['#1f2226', '#16181b', '#1f2226'], black: ['#101113', '#000000', '#101113'], midnight: ['#142130', '#0c1520', '#142130'] };
 		const modes = h('div', { class: 'theme-grid' });
 		const accents = h('div', { class: 'accent-row' });
@@ -760,11 +767,11 @@ const More = (() => {
 				const card = h('div', { class: 'card' },
 					h('p', { style: { margin: '0 0 6px' } }, `The radio runs the ${fwName[0].toLowerCase()} (${fwName[1]}). Router Home needs these programs for it:`),
 					h('ul', { style: { margin: '0 0 10px', paddingLeft: '20px' } }, st.missing.map(m => h('li', m))),
-					st.firmware === 'rcp' ? h('p', { class: 'hint', style: { margin: '0 0 10px' } }, 'Install it from System → Software (openthread-br), then come back.') :
+					st.firmware === 'rcp' ? h('p', { class: 'hint', style: { margin: '0 0 10px' } }, 'Install it under More → Advanced → Apps (openthread-br), then come back.') :
 						st.firmware === 'multipan' ? h('p', { class: 'hint', style: { margin: '0 0 10px' } }, 'Build them into the firmware from source (cpcd 4.9.1, otbr-agent with the CPC bus from Simplicity SDK 2025.6, cpc-hci-bridge, zigbeed), or install the packages, then come back.') :
 						h('p', { class: 'hint', style: { margin: '0 0 10px' } }, 'Build them into the firmware from source (packages cpcd, otbr-cpc and cpc-hci-bridge), or install your own iotkit.tar.gz below.'));
 				if (st.firmware === 'stock') {
-					const file = h('input', { type: 'file', accept: '.tar.gz,.tgz' });
+					const file = App.filePick({ accept: '.tar.gz,.tgz' });
 					const go = btn('Install', () => busy(go, async () => {
 						const fl = file.files[0]; if (!fl) throw new Error('Choose your iotkit.tar.gz');
 						await upload(fl, '/tmp/home-ui-iot.tar.gz');
@@ -944,6 +951,9 @@ const More = (() => {
 			if (s === 'lights') return lights(page);
 			if (s === 'appearance') return appearance(page);
 			if (s === 'iot') return iotPage(page);
+			const g = App.GROUPS.find(x => x[0] === s);
+			if (s === 'router') { location.replace('#/system'); return; }
+			if (g) return groupPage(page, g);
 			return index(page);
 		}
 	});

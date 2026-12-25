@@ -134,6 +134,7 @@ public final class TerminalSession extends TerminalOutput {
     public void write(byte[] data, int offset, int count) {
         Link l = mLink;
         if (l == null || count <= 0) return;
+        if (count == 1 && data[offset] == '\r' && mEmulator != null) mEmulator.enterPressed();
         byte[] copy = new byte[count];
         System.arraycopy(data, offset, copy, 0, count);
         l.send(copy);

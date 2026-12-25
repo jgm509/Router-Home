@@ -22,7 +22,7 @@ import android.widget.TextView;
 
 /**
  * Router Home's bottom sheet, as a native dialog: a title, some text, optional
- * content and two buttons. Used by the SSH terminal for its questions.
+ * content and buttons. Used wherever the app itself asks something.
  */
 final class Sheet {
 	interface Answer { void done(boolean yes); }
@@ -32,6 +32,7 @@ final class Sheet {
 	private final Dialog dialog;
 	private final LinearLayout body;
 	private boolean answered;
+	private LinearLayout list;
 
 	Sheet(Activity a, String title, String text) {
 		this.a = a;
@@ -73,6 +74,87 @@ final class Sheet {
 		return this;
 	}
 
+	/** A text field in a group of its own. */
+	EditText field(String labelText, String value, boolean lines) {
+		LinearLayout group = new LinearLayout(a);
+		group.setOrientation(LinearLayout.VERTICAL);
+		group.setBackground(round(c.surface, dp(18)));
+		group.setPadding(dp(16), dp(10), dp(16), dp(4));
+		group.addView(text(labelText, 13, c.muted));
+		EditText e = new EditText(a);
+		e.setInputType(InputType.TYPE_CLASS_TEXT | (lines ? InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS : InputType.TYPE_TEXT_FLAG_CAP_SENTENCES));
+		if (lines) {
+			e.setTypeface(Typeface.MONOSPACE);
+			e.setMaxLines(8);
+		}
+		e.setText(value);
+		e.setTextColor(c.ink);
+		e.setTextSize(TypedValue.COMPLEX_UNIT_SP, lines ? 14 : 16.5f);
+		e.setBackground(null);
+		e.setPadding(0, dp(4), 0, dp(8));
+		group.addView(e, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+		body.addView(group, wrap(dp(4), dp(6)));
+		return e;
+	}
+
+	/** A list to choose from: a tap closes the sheet and runs it; a second button when edit is given. */
+	Sheet item(String label, String sub, Runnable tap, Runnable edit) {
+		if (list == null) {
+			list = new LinearLayout(a);
+			list.setOrientation(LinearLayout.VERTICAL);
+			android.widget.ScrollView sv = new android.widget.ScrollView(a) {
+				@Override
+				protected void onMeasure(int w, int h) {
+					// long lists scroll inside the sheet
+					super.onMeasure(w, View.MeasureSpec.makeMeasureSpec((int) (a.getResources().getDisplayMetrics().heightPixels * .45f), View.MeasureSpec.AT_MOST));
+				}
+			};
+			sv.setBackground(round(c.surface, dp(18)));
+			sv.setClipToOutline(true);
+			sv.addView(list);
+			body.addView(sv, wrap(dp(4), 0));
+		} else {
+			View line = new View(a);
+			line.setBackgroundColor(c.line);
+			list.addView(line, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1));
+		}
+		LinearLayout row = new LinearLayout(a);
+		row.setGravity(Gravity.CENTER_VERTICAL);
+		row.setPadding(dp(16), dp(11), dp(8), dp(11));
+		LinearLayout main = new LinearLayout(a);
+		main.setOrientation(LinearLayout.VERTICAL);
+		TextView t = text(label, 15.5f, c.ink);
+		t.setTypeface(Typeface.DEFAULT_BOLD);
+		main.addView(t);
+		if (sub != null && !sub.isEmpty()) {
+			TextView s = text(sub, 12.5f, c.muted);
+			s.setMaxLines(2);
+			s.setEllipsize(android.text.TextUtils.TruncateAt.END);
+			main.addView(s);
+		}
+		row.addView(main, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+		row.setOnClickListener(v -> { answered = true; dialog.dismiss(); tap.run(); });
+		if (edit != null) {
+			TextView e = text("Edit", 14, c.accent);
+			e.setTypeface(Typeface.DEFAULT_BOLD);
+			e.setPadding(dp(12), dp(10), dp(12), dp(10));
+			e.setOnClickListener(v -> { answered = true; dialog.dismiss(); edit.run(); });
+			row.addView(e);
+		}
+		list.addView(row);
+		return this;
+	}
+
+	/** A quiet red line under the content, such as "Delete". */
+	Sheet danger(String label, Runnable tap) {
+		TextView t = text(label, 15, c.bad);
+		t.setTypeface(Typeface.DEFAULT_BOLD);
+		t.setPadding(dp(4), dp(12), dp(4), 0);
+		t.setOnClickListener(v -> { answered = true; dialog.dismiss(); tap.run(); });
+		body.addView(t, wrap(0, 0));
+		return this;
+	}
+
 	/** A password field and a "remember" box, in a Router Home group. */
 	EditText password(CheckBox[] keep) {
 		LinearLayout group = new LinearLayout(a);
@@ -108,15 +190,20 @@ final class Sheet {
 
 	/** Shows it with Cancel and the given button; answer runs once. */
 	void show(String yes, boolean danger, Answer answer) {
+		show(yes, danger, "Cancel", answer);
+	}
+
+	/** The same with another word for "no", or without that button (null). */
+	void show(String yes, boolean danger, String noLabel, Answer answer) {
 		LinearLayout row = new LinearLayout(a);
 		row.setOrientation(LinearLayout.HORIZONTAL);
-		Button no = button("Cancel", c.surface, c.ink, true);
+		Button no = button(noLabel == null ? "" : noLabel, c.surface, c.ink, true);
 		Button ok = button(yes, danger ? c.bad : c.accent, danger ? Color.WHITE : c.accentInk, false);
 		LinearLayout.LayoutParams l1 = new LinearLayout.LayoutParams(0, dp(46), 1);
 		l1.rightMargin = dp(5);
 		LinearLayout.LayoutParams l2 = new LinearLayout.LayoutParams(0, dp(46), 1);
-		l2.leftMargin = dp(5);
-		row.addView(no, l1);
+		l2.leftMargin = noLabel == null ? 0 : dp(5);
+		if (noLabel != null) row.addView(no, l1);
 		row.addView(ok, l2);
 		body.addView(row, wrap(dp(18), 0));
 

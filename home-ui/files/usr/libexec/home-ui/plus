@@ -10,23 +10,22 @@
 #   plus alert-test            send a test message
 #   plus screentime            today's minutes per limited device
 #   plus wifi <off|on>         the WiFi schedule's action (cron)
+#   plus wifi-now              switch WiFi off again when it's night by the schedule
 #   plus conns                 live connections (conntrack)
 #   plus bwhist                hourly use per device (last 7 days, since the last restart)
 #   plus speed-prep | speed-clean
 #   plus aps                   other OpenWrt routers and mesh nodes on the home network
-#   plus mwan-status | mwan-apply <primary> <backup> <failover|balance> <w1> <w2> | mwan-off
+#   plus mwan-status | mwan-apply <primary> <backup> <failover|balance> <w1> <w2> | mwan-off | mwan-fix
 #   plus geo-status | geo-apply "<cc cc …>" <both 0|1> | geo-off
 #   plus usb-status | usb-share <path> <name> <on 0|1> <guest 0|1> | usb-user <name> <password>
 #   plus mesh-status | mesh-create <radio> <id> <key> | mesh-join <code> <radio> <ap 0|1> | mesh-leave | mesh-wpad
 
 . /usr/share/libubox/jshn.sh
-RUN=/tmp/home-ui
-mkdir -p "$RUN"
+. /usr/share/home-ui/lib.sh
 CRON=${CRON:-/etc/crontabs/root}
 SELF=/usr/libexec/home-ui/plus
 VER="$(cat /usr/share/home-ui/version 2>/dev/null)"
 
-have() { command -v "$1" >/dev/null 2>&1; }
 cfg() { uci -q get "home-ui.$1"; }
 err() { printf '{"error":"%s"}\n' "$1"; exit 0; }
 ok() { echo '{"ok":true}'; exit 0; }
@@ -34,18 +33,28 @@ log() { logger -t home-ui "$*"; }
 hm_ok() { echo "$1" | grep -qE '^([01][0-9]|2[0-3]):[0-5][0-9]$'; }
 pkgs_installed() { if have apk; then apk info 2>/dev/null; else opkg list-installed 2>/dev/null | cut -d' ' -f1; fi; }
 pkg_add() { if have apk; then apk update >/dev/null 2>&1; apk add "$@" >/dev/null 2>&1; else opkg update >/dev/null 2>&1; opkg install "$@" >/dev/null 2>&1; fi; }
+name_of_ip() {	# a name given to an address (for devices that never tell theirs)
+	local s
+	for s in $(uci -q -X show dhcp | sed -n "s/^dhcp\.\([^.=]*\)=domain$/\1/p"); do [ "$(uci -q get dhcp.$s.ip)" = "$1" ] && uci -q get dhcp.$s.name; done
+}
 name_of_mac() {	# the name Router Home or DHCP knows for a MAC
 	local m="$1" n
 	n="$(uci -q show dhcp | grep -i "mac='$m'" | head -n1 | sed 's/^dhcp\.\([^.]*\)\..*/\1/')"
 	[ -n "$n" ] && n="$(uci -q get dhcp.$n.name)"
 	[ -n "$n" ] || n="$(awk -v m="$m" 'tolower($2)==tolower(m){print $4; exit}' /tmp/dhcp.leases 2>/dev/null)"
 	[ "$n" = "*" ] && n=""
+	[ -n "$n" ] || n="$(ip -4 neigh show 2>/dev/null | awk -v m="$m" '{for (i = 1; i < NF; i++) if ($i == "lladdr" && tolower($(i + 1)) == tolower(m)) print $1}' | while read -r a; do name_of_ip "$a"; done | head -n1)"
 	echo "${n:-$m}"
 }
 
 # ---------------- alerts ----------------
+PHONES="${PHONES:-/etc/home-ui/phones}"
+alerts_on() { [ "$(cfg alerts.enabled)" = 1 ] || [ -s "$PHONES" ]; }
 send() {	# send <title> <text>
+	# the Router Home app, when a phone was set up with it
+	[ -s "$PHONES" ] && "${JOBS:-/usr/libexec/home-ui}/phones" send "$1" "$2"
 	[ "$(cfg alerts.enabled)" = 1 ] || return 0
+	[ -n "$(cfg alerts.ntfy_topic)$(cfg alerts.tg_token)" ] || return 0
 	have curl || return 1
 	local srv topic tok chat
 	srv="$(cfg alerts.ntfy_server)"; srv="${srv:-https://ntfy.sh}"; topic="$(cfg alerts.ntfy_topic)"
@@ -68,6 +77,8 @@ watch_devices() {
 	new="$(grep -vxFf "$known" "$seen")"
 	[ -n "$new" ] || return
 	for m in $new; do
+		# phones with a new private address on every connection would send one each time
+		[ "$(cfg alerts.new_private)" = 0 ] && case "$m" in ?[26ae]:*) continue ;; esac
 		ip="$(awk -v m="$m" 'tolower($2)==m{print $3; exit}' /tmp/dhcp.leases 2>/dev/null)"
 		send "New device on the network" "$(name_of_mac "$m") ($m${ip:+, $ip}) just joined. If you don't know it, pause it in Router Home → Clients."
 	done
@@ -76,11 +87,12 @@ watch_devices() {
 
 watch_internet() {
 	local st="$RUN/inet.state" down_since
-	if ping -c1 -W2 1.1.1.1 >/dev/null 2>&1 || ping -c1 -W2 8.8.8.8 >/dev/null 2>&1 || ping -c1 -W2 9.9.9.9 >/dev/null 2>&1; then
+	if "${JOBS:-/usr/libexec/home-ui}/nettest" ok 60; then
 		if [ -f "$st" ]; then
 			down_since="$(cat "$st")"; rm -f "$st"
 			mins=$(( ($(date +%s) - down_since) / 60 ))
-			[ $mins -ge 2 ] && send "Internet is back" "It was down for about $mins minutes (since $(date -d "@$down_since" +%H:%M 2>/dev/null || echo "$down_since"))."
+			why="$(cut -d'|' -f2 "$RUN/outage.cause" 2>/dev/null)"; [ -n "$why" ] || why="$(tail -n 1 /etc/home-ui/outages 2>/dev/null | awk -F'|' -v n="$(date +%s)" 'n - $2 < 300 {print $5}')"
+			[ $mins -ge 2 ] && send "Internet is back" "It was down for about $mins minutes (since $(date -d "@$down_since" +%H:%M 2>/dev/null || echo "$down_since")).${why:+ Cause: $why.}"
 		fi
 	else
 		[ -f "$st" ] || date +%s > "$st"
@@ -132,7 +144,7 @@ mesh_members() {
 	json_add_array members
 	json_add_object ""; json_add_boolean me 1; json_add_string role "$myrole"
 	json_add_string name "$(uci -q get system.@system[0].hostname)"
-	json_add_string ip "$(ip -4 addr show br-lan 2>/dev/null | awk '/inet /{sub(/\/.*/,"",$2); print $2; exit}')"
+	json_add_string ip "$(lan_ip)"
 	json_close_object
 	for m in $(sort -u "$RUN/meshm"); do
 		mid="$(echo "$m" | cut -d: -f2-5)"
@@ -147,6 +159,15 @@ mesh_members() {
 		json_close_object
 	done
 	json_close_array
+}
+
+# mwan3 empties routing tables when it stops, Tailscale's too: Tailscale only fills it again when it starts
+ts_routes() {
+	pidof tailscaled >/dev/null || return 0
+	[ -n "$(ip route show table 52 2>/dev/null)$(ip -6 route show table 52 2>/dev/null)" ] && return 0
+	[ "$(tailscale status --json 2>/dev/null | jsonfilter -e '@.BackendState' 2>/dev/null)" = Running ] || return 0
+	/etc/init.d/tailscale restart >/dev/null 2>&1
+	log "Tailscale's routes were gone, restarted it"
 }
 
 # is radio $1 also a WiFi client (wwan: the internet comes in over WiFi)? from the settings,
@@ -198,7 +219,7 @@ fix_device_rules() {
 
 # 3.4.1: an internet connection (an interface of the wan zone) went down / came back
 hotplug_alert() {	# hotplug ifdown|ifup <interface>
-	[ "$(cfg alerts.enabled)" = 1 ] && [ "$(cfg alerts.internet)" != 0 ] || return 0
+	alerts_on && [ "$(cfg alerts.internet)" != 0 ] || return 0
 	local act="$1" ifc="$2" f="$RUN/ifdown.$2" z secs
 	local nets=""
 	for z in $(uci -q show firewall | sed -n "s/^firewall\.\([^.]*\)\.name='wan'$/\1/p"); do nets="$nets $(uci -q get "firewall.$z.network")"; done
@@ -239,7 +260,7 @@ watch_firmware() {
 	[ -n "$v" ] || return
 	[ "$(cat "$last" 2>/dev/null)" = "$v" ] && return
 	mkdir -p /etc/home-ui; echo "$v" > "$last"
-	send "Firmware update available" "OpenWrt $v is available for this router. Install it from Router Home → System → Update firmware → Check for updates."
+	send "Firmware update available" "OpenWrt $v is available for this router. Install it from Router Home → More → This router → Updates."
 }
 
 # ---------------- screen time ----------------
@@ -354,6 +375,20 @@ wifi_sched() {	# wifi_sched off|on: the chosen networks (every access point when
 	log "WiFi schedule: networks $1"
 }
 
+# 3.3.0: what the schedule wants right now (after settings came back from a copy, or a restart)
+wifi_now() {
+	[ "$(cfg wifisched.enabled)" = 1 ] || return 0
+	local off on now days d
+	off="$(cfg wifisched.off)"; on="$(cfg wifisched.on)"; days="$(cfg wifisched.days)"; days="${days:-*}"
+	hm_ok "$off" && hm_ok "$on" || return 0
+	now=$((1$(date +%H%M) - 10000)); off=$((1${off%:*}${off#*:} - 10000)); on=$((1${on%:*}${on#*:} - 10000)); d="$(date +%w)"
+	# the night belongs to the day it started on
+	if [ $off -gt $on ] && [ $now -lt $on ]; then d=$(( (d + 6) % 7 )); fi
+	case ",$days," in *",*,"*|*",$d,"*) ;; *) return 0 ;; esac
+	if [ $off -lt $on ]; then [ $now -ge $off ] && [ $now -lt $on ]; else [ $now -ge $off ] || [ $now -lt $on ]; fi && wifi_sched off
+	return 0
+}
+
 case "$1" in
 hotplug)
 	mkdir -p "$RUN"; hotplug_alert "$2" "$3" ;;
@@ -361,7 +396,8 @@ apply)
 	echo 1 > /proc/sys/net/netfilter/nf_conntrack_acct 2>/dev/null
 	fix_device_rules
 	apply_cron
-	[ "$(cfg alerts.enabled)" = 1 ] && ! have curl && pkg_add curl
+	[ "$(cfg alerts.enabled)" = 1 ] && [ -n "$(cfg alerts.ntfy_topic)$(cfg alerts.tg_token)" ] && ! have curl && pkg_add curl
+	( "$SELF" mwan-fix & ) >/dev/null 2>&1 </dev/null
 	ok ;;
 
 watch)
@@ -374,7 +410,8 @@ watch)
 	trap 'rmdir "$RUN/watch.lock" 2>/dev/null' EXIT
 	# byte counts per connection, for screen time on cable devices and the connections page
 	[ "$(cat /proc/sys/net/netfilter/nf_conntrack_acct 2>/dev/null)" = 1 ] || echo 1 > /proc/sys/net/netfilter/nf_conntrack_acct 2>/dev/null
-	if [ "$(cfg alerts.enabled)" = 1 ]; then
+	if alerts_on; then
+		[ -s "$PHONES" ] && ( "${JOBS:-/usr/libexec/home-ui}/phones" beat & ) >/dev/null 2>&1 </dev/null
 		[ "$(cfg alerts.new_device)" != 0 ] && watch_devices
 		[ "$(cfg alerts.internet)" != 0 ] && watch_internet
 		[ "$(cfg alerts.vpn)" != 0 ] && watch_vpn
@@ -383,6 +420,12 @@ watch)
 	[ -n "$(uci -q get home-ui.screentime.limit)" ] && watch_screentime
 	[ "$(date +%M)" = 00 ] && watch_bwhist
 	exit 0 ;;
+
+phones-on)	# the first phone was set up: the minute job has to run
+	grep -q "$SELF watch" "$CRON" 2>/dev/null || apply_cron ;;
+phones) "${JOBS:-/usr/libexec/home-ui}/phones" list ;;
+phone-remove) "${JOBS:-/usr/libexec/home-ui}/phones" remove "$2"; ok ;;
+phone-test) "${JOBS:-/usr/libexec/home-ui}/phones" test "$2" && ok; err "The message could not be sent. Does the internet work?" ;;
 
 alert-test)
 	have curl || pkg_add curl
@@ -403,6 +446,7 @@ screentime)
 	done
 	json_close_array; json_dump ;;
 
+wifi-now) wifi_now; ok ;;
 wifi) case "$2" in off|on) wifi_sched "$2"; ok ;; *) err "off or on" ;; esac ;;
 
 # 3.2.6: forget devices from "Seen before" (forget "<mac> <mac> …"): their DHCP lease, saved name and
@@ -422,6 +466,12 @@ forget)
 		dns=1
 	fi
 	fw=0; dh=0
+	# a name that goes with the address of a device that is here now (it has no lease)
+	for ip in $(ip -4 neigh show 2>/dev/null | awk -v L=" $macs " '{for (i = 1; i < NF; i++) if ($i == "lladdr" && index(L, " " tolower($(i + 1)) " ")) print $1}'); do
+		for s in $(uci -q -X show dhcp | sed -n "s/^dhcp\.\([^.=]*\)=domain$/\1/p"); do
+			[ "$(uci -q get dhcp.$s.home_ui)" = 1 ] && [ "$(uci -q get dhcp.$s.ip)" = "$ip" ] && { uci -q delete dhcp.$s; dh=1; }
+		done
+	done
 	for s in $(uci -q -X show dhcp | sed -n "s/^dhcp\.\([^.=]*\)=host$/\1/p"); do
 		for m in $macs; do
 			uci -q get dhcp.$s.mac | tr 'A-Z' 'a-z' | tr ' ' '\n' | grep -qx "$m" || continue
@@ -445,9 +495,10 @@ forget)
 	done
 	uci commit dhcp; uci commit firewall; uci commit home-ui
 	# its entries in the router's neighbour list (IPv4 and IPv6), found by MAC: a device seen only there
-	# (no lease, no saved name) is listed under "Seen before" too
+	# (no lease, no saved name) is listed under "Seen before" too. ("flush", not "del": OpenWrt's own ip has no
+	# "del", and the kernel never drops old entries by itself while there are fewer than 128)
 	{ ip -4 neigh show 2>/dev/null; ip -6 neigh show 2>/dev/null; } | awk -v L=" $macs " '{ for (i = 1; i < NF; i++) if ($i == "lladdr" && index(L, " " tolower($(i + 1)) " ")) for (j = 1; j < NF; j++) if ($j == "dev") print $1, $(j + 1) }' |
-		while read -r ip dv; do ip neigh del "$ip" dev "$dv" 2>/dev/null; done
+		while read -r ip dv; do ip neigh flush to "$ip" dev "$dv" >/dev/null 2>&1; done
 	[ -n "$dns" ] && /etc/init.d/dnsmasq start >/dev/null 2>&1 || { [ "$dh" = 1 ] && /etc/init.d/dnsmasq reload >/dev/null 2>&1; }
 	[ "$fw" = 1 ] && fw4 reload >/dev/null 2>&1
 	log "forgot $(echo $macs | wc -w) device(s)"
@@ -456,7 +507,7 @@ forget)
 conns)
 	[ -r /proc/net/nf_conntrack ] || err "Connection tracking is not readable on this router"
 	# ip -> name from the leases
-	awk '{print $3, $4}' /tmp/dhcp.leases 2>/dev/null > "$RUN/names"
+	{ awk '$4 != "*" {print $3, $4}' /tmp/dhcp.leases 2>/dev/null; for s in $(uci -q -X show dhcp | sed -n "s/^dhcp\.\([^.=]*\)=domain$/\1/p"); do echo "$(uci -q get dhcp.$s.ip) $(uci -q get dhcp.$s.name)"; done; } > "$RUN/names"
 	head -n 3000 /proc/net/nf_conntrack | awk -v names="$RUN/names" '
 		BEGIN { while ((getline l < names) > 0) { split(l, a, " "); if (a[2] != "*") nm[a[1]] = a[2] }; printf "{\"conns\":[" }
 		{ proto = $3; st = ""; s = ""; d = ""; sp = ""; dp = ""; b = 0; n = 0
@@ -494,8 +545,7 @@ speed-prep)
 speed-clean) rm -f "$RUN/speed.bin" /www/home/speed.bin /tmp/home-ui-speed.bin /tmp/home-ui-speed-dl.bin; ok ;;
 
 aps)
-	lan="$(uci -q get network.lan.device)"; lan="${lan:-br-lan}"
-	me="$(ip -4 addr show "$lan" 2>/dev/null | awk '/inet /{sub(/\/.*/,"",$2); print $2; exit}')"
+	lan="$(lan_dev)"; me="$(lan_ip)"
 	: > "$RUN/aps"
 	# 3.4.7: every device that got an address too, not only the ones this router talked to lately
 	for ip in $( { ip neigh show dev "$lan" 2>/dev/null | awk '!/FAILED|INCOMPLETE/ && $1 ~ /\./ {print $1}'; awk '{print $3}' /tmp/dhcp.leases 2>/dev/null; } | sort -u | head -n 96); do
@@ -555,16 +605,27 @@ mwan-apply)
 	[ -x /etc/init.d/mwan3 ] || pkg_add mwan3
 	[ -x /etc/init.d/mwan3 ] || err "mwan3 could not be installed (is the router online?)"
 	[ -f /etc/config/mwan3 ] && [ ! -f /etc/config/mwan3.home-ui-orig ] && cp /etc/config/mwan3 /etc/config/mwan3.home-ui-orig
+	# Three things keep mwan3 from cutting the house off:
+	# - mask 0x1F00 (28 lines at most) instead of 0x3F00: when mwan3 stops it empties every routing table up to
+	#   that number, and Tailscale's is table 52
+	# - last_resort default: when no test answers, traffic still takes the normal route instead of being blocked
+	# - where ping is blocked, the lines are tested with a name lookup
+	track=ping
+	/usr/libexec/home-ui/nettest state 60 >/dev/null 2>&1; read -r st x x pg web x < "$RUN/net.state" 2>/dev/null
+	[ "$pg" = 0 ] && [ "$web" = 1 ] && track=nslookup
+	ts=""; have tailscale && ts="	list rt_table_lookup '52'"
 	cat > /etc/config/mwan3 <<-EOF
 	# written by Router Home (two internet connections); the original is in mwan3.home-ui-orig
 	config globals 'globals'
-		option mmx_mask '0x3F00'
+		option mmx_mask '0x1F00'
+	$ts
 
 	config interface '$p'
 		option enabled '1'
 		list track_ip '1.1.1.1'
 		list track_ip '8.8.8.8'
 		list track_ip '9.9.9.9'
+		option track_method '$track'
 		option family 'ipv4'
 		option reliability '1'
 
@@ -573,6 +634,7 @@ mwan-apply)
 		list track_ip '1.1.1.1'
 		list track_ip '8.8.8.8'
 		list track_ip '9.9.9.9'
+		option track_method '$track'
 		option family 'ipv4'
 		option reliability '1'
 
@@ -589,7 +651,13 @@ mwan-apply)
 	config policy 'home_ui_policy'
 		list use_member 'home_ui_p'
 		list use_member 'home_ui_b'
-		option last_resort 'unreachable'
+		option last_resort 'default'
+
+	# addresses of Tailscale devices never go to an internet line
+	config rule 'tailnet'
+		option dest_ip '100.64.0.0/10'
+		option use_policy 'default'
+		option family 'ipv4'
 
 	config rule 'https'
 		option sticky '1'
@@ -610,10 +678,12 @@ mwan-apply)
 	uci set home-ui.mwan=mwan; uci set home-ui.mwan.primary="$p"; uci set home-ui.mwan.backup="$b"; uci set home-ui.mwan.mode="$mode"; uci commit home-ui
 	/etc/init.d/network reload >/dev/null 2>&1
 	/etc/init.d/mwan3 enable >/dev/null 2>&1; /etc/init.d/mwan3 restart >/dev/null 2>&1
+	ts_routes
 	log "two internet connections: $mode with $p and $b"
 	ok ;;
 mwan-off)
 	[ -x /etc/init.d/mwan3 ] && { /etc/init.d/mwan3 stop; /etc/init.d/mwan3 disable; } >/dev/null 2>&1
+	ts_routes
 	[ -f /etc/config/mwan3.home-ui-orig ] && mv /etc/config/mwan3.home-ui-orig /etc/config/mwan3
 	for k in p b; do
 		n="$(uci -q get home-ui.mwan.$( [ $k = p ] && echo primary || echo backup ))"; v="$(uci -q get home-ui.mwan.orig_metric_$k)"
@@ -622,6 +692,14 @@ mwan-off)
 	uci commit network; ( /etc/init.d/network reload >/dev/null 2>&1 & )
 	uci -q delete home-ui.mwan; uci commit home-ui
 	ok ;;
+mwan-fix)
+	# settings written by Router Home 3.2.8 and older blocked all traffic when ping failed, and emptied
+	# Tailscale's routes: write them again (once, after an update)
+	grep -q "written by Router Home" /etc/config/mwan3 2>/dev/null && grep -q "last_resort 'unreachable'" /etc/config/mwan3 || exit 0
+	sed -i "s/option mmx_mask '0x3F00'/option mmx_mask '0x1F00'/; s/option last_resort 'unreachable'/option last_resort 'default'/" /etc/config/mwan3
+	/etc/init.d/mwan3 enabled && { /etc/init.d/mwan3 restart >/dev/null 2>&1; ts_routes; }
+	log "two internet connections: a failed test no longer blocks all traffic"
+	exit 0 ;;
 
 # ---------------- country blocking (banIP) ----------------
 geo-status)

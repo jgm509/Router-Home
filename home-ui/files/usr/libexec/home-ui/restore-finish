@@ -75,7 +75,7 @@ put_back() {	# staged dir; copies everything in it to /
 # package source must not hold everything else back
 online() {
 	[ -n "$(ip route show default 2>/dev/null)$(ip -6 route show default 2>/dev/null)" ] || return 1
-	ping -c 1 -W 3 1.1.1.1 >/dev/null 2>&1 || ping -c 1 -W 3 8.8.8.8 >/dev/null 2>&1 || ping -c 1 -W 3 9.9.9.9 >/dev/null 2>&1 || return 1
+	/usr/libexec/home-ui/nettest state 5 | grep -q '"state":"\(online\|nodns\)"' || return 1
 	nslookup downloads.openwrt.org >/dev/null 2>&1 && return 0
 	# the internet answers but names don't: the router's own DNS server may
 	# not be there yet (AdGuard Home and others are among the apps being
@@ -190,7 +190,15 @@ done < "$R/nonfeed.txt"
 #    need the reboot that brought us here before they are up)
 want="$(cat "$R/feed.txt" "$R/deps.txt" 2>/dev/null | sort -u)"
 missing=""
-for n in $want; do [ -n "$(installed_version "$n")" ] || missing="$missing $n"; done
+wifid="$(case $PM in apk) sed -n 's/^P://p' /lib/apk/db/installed ;; opkg) sed -n 's/^Package: //p' /usr/lib/opkg/status ;; esac 2>/dev/null | grep -E '^(wpad|hostapd|wpa-supplicant)(-|$)' | grep -v '^hostapd-\(common\|utils\)' | head -n1)"
+kept=""
+for n in $want; do
+	# the firmware brings its own WiFi program, and two can't be installed: keep the one that fits this firmware
+	case "$n" in wpad|wpad-*|hostapd|hostapd-basic*|hostapd-mbedtls|hostapd-openssl|hostapd-wolfssl|wpa-supplicant*)
+		[ -n "$wifid" ] && [ "$wifid" != "$n" ] && { kept=" WiFi uses the firmware's own $wifid."; log "$n: kept the firmware's $wifid (only one can be installed)"; continue; } ;; esac
+	[ -n "$(installed_version "$n")" ] || missing="$missing $n"
+done
+[ -n "$kept" ] && [ "$wifid" != "${wifid#wpad-basic}" ] && uci -q show wireless 2>/dev/null | grep -q "\.mode='mesh'" && kept="$kept Your mesh needs the full one: open Wireless → Mesh to swap it."
 if [ -n "$missing" ]; then
 	state running "Waiting for internet to reinstall:$missing"
 	tries=0
@@ -228,8 +236,8 @@ rm -f /lib/upgrade/keep.d/home-ui-restore
 /etc/init.d/home-ui-restore disable 2>/dev/null; rm -f /etc/init.d/home-ui-restore
 note=""
 [ $changed = 1 ] && note=" The router restarts in a few seconds so everything starts cleanly."
-if [ -n "$failed" ]; then state done "Restored. Could not reinstall:$failed.$note"
-else state done "Everything was restored.$note"; fi
+if [ -n "$failed" ]; then state done "Restored. Could not reinstall:$failed.$kept$note"
+else state done "Everything was restored.$kept$note"; fi
 date > "$R/done"
 log "restore finished${failed:+ (not reinstalled:$failed)}"
 rm -f /tmp/home-ui-restore.pid

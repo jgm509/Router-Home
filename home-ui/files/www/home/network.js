@@ -53,7 +53,88 @@ const Net = (() => {
 		return [(net >>> 24) & 255, (net >>> 16) & 255, (net >>> 8) & 255, net & 255].join('.') + '/' + m;
 	}
 
-	return { friendly, ipv4, addToZone, removeFromZones, freeName, lanSubnet };
+	/* ---------- addresses ---------- */
+	const list = v => [].concat(v || []).join(' ').split(/\s+/).filter(Boolean);
+	const validIp = a => /^\d{1,3}(\.\d{1,3}){3}$/.test(a || '') && a.split('.').every(x => +x <= 255);
+	const ip2n = a => a.split('.').reduce((n, x) => n * 256 + (+x), 0);
+	const n2ip = n => [24, 16, 8, 0].map(s => Math.floor(n / 2 ** s) % 256).join('.');
+	/* "255.255.255.0", "24" or "/24" -> 24; null when it isn't a mask */
+	function maskBits(m) {
+		m = String(m == null ? '' : m).trim().replace(/^\//, '');
+		if (/^\d{1,2}$/.test(m)) return +m <= 32 ? +m : null;
+		if (!validIp(m)) return null;
+		const b = ip2n(m).toString(2).padStart(32, '0');
+		return !/^1*0*$/.test(b) ? null : b.indexOf('0') < 0 ? 32 : b.indexOf('0');
+	}
+	const bitsMask = b => n2ip(b ? 2 ** 32 - 2 ** (32 - b) : 0);
+	/* first and last number of the range an address is in */
+	function range(ip, bits) { const size = 2 ** (32 - bits), a = Math.floor(ip2n(ip) / size) * size; return [a, a + size - 1]; }
+	/* "192.168.1.1/24" -> { ip, bits }; bits when there is none: 32 */
+	function cidr(s, bits) { const [ip, b] = String(s).split('/'); return { ip, bits: b != null && b !== '' ? +b : bits == null ? 32 : bits }; }
+	function overlap(a, b) {
+		a = cidr(a); b = cidr(b);
+		if (!validIp(a.ip) || !validIp(b.ip)) return false;
+		const [a0, a1] = range(a.ip, a.bits), [b0, b1] = range(b.ip, b.bits);
+		return a0 <= b1 && b0 <= a1;
+	}
+	/* the addresses in an interface's settings: "option" or "list" (OpenWrt 25.12), with or without /24 */
+	const addrsOf = cfg => list(cfg && cfg.ipaddr).map(a => cidr(a, maskBits(cfg.netmask) == null ? 24 : maskBits(cfg.netmask))).filter(a => validIp(a.ip));
+
+	const isVpn = p => /^(wireguard|amneziawg|openvpn|openconnect|vpnc|openfortivpn|sstp|softether|tailscale|zerotier|unet|xfrm)$|^(gre|vti)/.test(p || '');
+
+	/* every address range the router knows about: home, separate networks, internet lines, VPNs (also the
+	 * networks behind them), Docker: [{ name, label, cidr }] */
+	async function ranges(netcfg, ifaces) {
+		const [nc, ifs, devs] = await Promise.all([netcfg || uci.load('network'), ifaces || Data.interfaces(), call('luci-rpc', 'getNetworkDevices')]);
+		const out = [], seen = new Set();
+		const add = (name, label, ip, bits) => {
+			const c = `${ip}/${bits}`;
+			if (!validIp(ip) || !(bits >= 8) || /^(127|0)\./.test(ip) || seen.has(name + c)) return;
+			seen.add(name + c); out.push({ name, label, cidr: c, ip, bits });
+		};
+		for (const i of uci.sections(nc, 'interface')) {
+			const n = i['.name'], label = friendly({ interface: n, proto: i.proto }, i);
+			for (const a of addrsOf(i)) add(n, label, a.ip, a.bits);
+			for (const a of list(i.addresses)) { const c = cidr(a); add(n, label, c.ip, c.bits); }
+			if (isVpn(i.proto)) for (const p of uci.sections(nc, `${i.proto}_${n}`)) for (const a of list(p.allowed_ips)) { const c = cidr(a); add(n, label, c.ip, c.bits); }
+		}
+		const own = new Set();
+		for (const i of ifs) {
+			for (const d of [i.device, i.l3_device]) if (d) own.add(d);
+			for (const a of i['ipv4-address'] || []) add(i.interface, friendly(i, nc[i.interface]), a.address, a.mask);
+		}
+		for (const d in devs || {}) if (!own.has(d)) for (const a of (devs[d] && devs[d].ipaddrs) || [])
+			add(d, /^docker|^br-[0-9a-f]{12}$/.test(d) ? 'Docker' : /^tailscale/.test(d) ? 'Tailscale' : d, a.address, maskBits(a.netmask) || 32);
+		return out;
+	}
+	/* a free home-style range, as the router's own address in it */
+	function freeNet(used) {
+		const free = a => !used.some(u => overlap(u.cidr, a + '/24'));
+		for (let t = 10; t <= 250; t += 10) if (free(`192.168.${t}.1`)) return `192.168.${t}.1`;
+		for (let t = 1; t < 255; t++) if (free(`10.77.${t}.1`)) return `10.77.${t}.1`;
+		return null;
+	}
+
+	/* the interfaces that bring the internet in (the wan zone, without VPNs) */
+	async function lines(netcfg) {
+		const fw = await uci.load('firewall');
+		const z = uci.sections(fw, 'zone').find(s => s.name === 'wan') || {};
+		return list(z.network).filter(n => netcfg[n] && !isVpn(netcfg[n].proto));
+	}
+	/* A VPN that carries everything needs its own place in the route list. With the same priority as the internet
+	 * line it replaces the line's route: when the VPN stops, no way out is left. So: the VPN 5, the lines 10, 20… */
+	const VPN_METRIC = '5';
+	const metricOf = c => +(c && c.metric) || 0;
+	async function vpnClash(netcfg, vpn) { return (await lines(netcfg)).filter(n => netcfg[n].proto !== 'dhcpv6').some(n => metricOf(netcfg[n]) === metricOf(vpn)); }
+	async function roomForVpn(netcfg) {
+		const ups = (await lines(netcfg)).filter(n => netcfg[n].proto !== 'dhcpv6');
+		if (ups.every(n => metricOf(netcfg[n]) > +VPN_METRIC)) return;
+		ups.sort((a, b) => metricOf(netcfg[a]) - metricOf(netcfg[b]));
+		for (let i = 0; i < ups.length; i++) await uci.set('network', ups[i], { metric: String((i + 1) * 10) });
+	}
+
+	return { friendly, ipv4, addToZone, removeFromZones, freeName, lanSubnet, list, validIp, ip2n, n2ip, maskBits, bitsMask, range, cidr, overlap, addrsOf, isVpn,
+		ranges, freeNet, lines, VPN_METRIC, vpnClash, roomForVpn };
 })();
 
 App.register('network', {
@@ -83,27 +164,15 @@ function backLink(label) {
 /* ======================= overview ======================= */
 
 async function renderOverview(page) {
-	const { h, row, group, sectionTitle, hint, every, uci, info, fmt } = App;
+	const { h, row, group, sectionTitle, every, uci, fmt } = App;
 	const conns = h('div', h('div', { class: 'skeleton' }), h('div', { class: 'skeleton' }));
-	const more = [
-		info.modem ? row({ icon: 'sim', label: 'Mobile & eSIM', sub: 'Signal, carrier, APN and eSIM profiles', href: '#/network/mobile' }) : null,
-		row({ icon: 'refresh', label: 'Connection check', sub: 'Find out why the internet doesn\'t work; go back to working settings', href: '#/network/check' }),
-		row({ icon: 'download', label: 'Data usage', sub: 'Per connection and per device', href: '#/network/usage' }),
-		row({ icon: 'user', label: 'People', sub: 'Pause a whole person\'s devices at once', href: '#/network/people' }),
-		row({ icon: 'gauge', label: 'Internet speed', sub: 'Shaping, gaming priority, boost a device', href: '#/network/qos' }),
-		row({ icon: 'globe', label: 'Dynamic DNS', sub: 'A name that follows your address', href: '#/network/ddns' }),
-		info.adguard ? row({ icon: 'shield', label: 'AdGuard Home', sub: 'Block ads, sites and services; log, lists, per-device rules', href: '#/network/adguard' }) : null,
-		row({ icon: 'dns', label: 'DNS', sub: 'Choose who answers website name lookups', href: '#/network/dns' }),
-		row({ icon: 'vpn', label: 'VPN', sub: App.info.burrow ? 'Proton VPN, NordVPN, Mullvad, WireGuard and Tailscale' : 'WireGuard and Tailscale', href: '#/network/vpn' }),
-		row({ icon: 'wifi', label: 'Networks', sub: 'Guest and smart-home networks with their own WiFi', href: '#/network/lans' }),
-		row({ icon: 'shield', label: 'Firewall', sub: 'Port forwarding, rules, zones and UPnP', href: '#/network/firewall' }),
-		row({ icon: 'lock', label: 'Security check', sub: 'Find risky settings and fix them', href: '#/network/security' })
-	];
+	const pg = path => App.pagesIn('internet').concat(App.pagesIn('fix'), App.pagesIn('usage')).find(p => p[2] === path);
+	const more = ['network/check', 'network/mobile', 'network/usage'].map(pg).filter(Boolean).map(p => App.pageRow(p))
+		.concat(App.GROUPS.filter(g => ['internet', 'privacy', 'nets'].includes(g[0])).map(g => row({ icon: g[3], label: g[1], sub: g[2], href: '#/more/' + g[0] })));
 	page.append(
 		h('h1', { class: 'page-title' }, 'Interfaces'),
-		sectionTitle('Connections', h('a', { class: 'link', href: '#', onclick: e => { e.preventDefault(); openAddConnection(load); } }, 'Add connection')),
+		sectionTitle(['Connections', App.explain('Connections', 'The connection marked “In use” carries your traffic. Another one takes over when that connection drops (cable out, modem off).', 'To also switch when your provider fails while the cable is fine, turn on More → Internet → Two internet lines.')], h('a', { class: 'link', href: '#', onclick: e => { e.preventDefault(); openAddConnection(load); } }, 'Add connection')),
 		conns,
-		hint('When more than one connection is online, the one marked “In use” carries your traffic. The others take over if it fails.'),
 		sectionTitle('Settings'),
 		group(...more.filter(Boolean))
 	);
@@ -150,16 +219,33 @@ function openInterface(i, cfg, reload) {
 
 	sheet(Net.friendly(i, cfg), close => {
 		const editor = settingsEditor(p, cfg, name);
-		const metric = select([['', 'Normal'], ['10', 'Main connection'], ['20', 'Backup (used only if the main one fails)'], ['30', 'Last resort']],
-			cfg.metric || '', {});
+		const PRIO = [['', 'Normal'], ['10', 'Main connection'], ['20', 'Backup (used only if the main one fails)'], ['30', 'Last resort']];
+		if (cfg.metric && !PRIO.some(x => x[0] === cfg.metric)) PRIO.push([cfg.metric, `Priority ${cfg.metric}`]);
+		const metric = select(PRIO, cfg.metric || '', {});
 		const saveBtn = btn('Save', () => busy(saveBtn, async () => {
 			const vals = await editor.values();
+			if (name === 'lan' && p === 'static') {
+				const from = Net.addrsOf(cfg)[0], to = editor.parse();
+				if (from && (from.ip !== to.ip || from.bits !== to.bits)) return moveHome(from, to, vals);
+			}
 			if (!core || name === 'wan' || name === 'wan6') vals.metric = metric.value || undefined;
 			await uci.set('network', name, vals);
 			if (!metric.value && cfg.metric) await uci.unset('network', name, ['metric']);
 			for (const k of editor.unset || []) if (cfg[k] != null && vals[k] == null) await uci.unset('network', name, [k]);
 			if (await uci.apply('Saving… this connection restarts')) { close(); reload(); }
 		}));
+		/* a new router address: every device at home moves with it */
+		async function moveHome(from, to, vals) {
+			const used = await Net.ranges(null, null), mine = [name, i.device, i.l3_device];
+			const hit = used.find(u => !mine.includes(u.name) && Net.overlap(u.cidr, `${to.ip}/${to.bits}`));
+			if (hit) throw new Error(`“${hit.label}” already uses these addresses (${hit.cidr}). Two networks can't share them. Free: ${Net.freeNet(used)}.`);
+			if (!await confirm(`Move the router to ${to.ip}?`, 'WiFi switches off and on, and every device gets a new address. Fixed addresses and port forwards move along. This page then opens at the new address. If no device gets there within 3 minutes, the old address comes back.', 'Move')) return;
+			const lost = await stageLanMove(from, to);
+			await uci.set('network', name, vals);
+			for (const k of editor.unset || []) if (cfg[k] != null && vals[k] == null) await uci.unset('network', name, [k]);
+			if (lost.length && !await confirm('Some fixed addresses don\'t fit', `The new network is smaller. These devices get a new automatic address: ${lost.join(', ')}.`, 'Go on')) { await uci.revertAll(); return; }
+			if (await uci.apply('Moving…', { wait: 180, address: to.ip, watch: 'address', arg: `${to.ip}/${to.bits} ${from.ip}/${from.bits}` })) { close(); reload(); }
+		}
 
 		const restart = btn('Reconnect', () => busy(restart, async () => {
 			await rpc('file', 'exec', { command: '/sbin/ifup', params: [name] });
@@ -207,31 +293,90 @@ function openInterface(i, cfg, reload) {
 			editor.node ? [sectionTitle('Settings'), editor.node] : null,
 			name !== 'lan' && name !== 'loopback' && p !== 'wireguard' ? [sectionTitle(['Priority', App.explain('Priority',
 				'When the router has more than one internet connection (cable, mobile, WiFi uplink), the one with the highest priority carries your traffic.',
-				'The others stay connected in the background and take over by themselves if the main one stops working, then hand back when it comes back.',
+				'The others stay connected in the background and take over when the main connection drops, then hand back when it returns.',
+				'If the cable is fine but the provider has an outage, the router can\'t see that by itself: turn on More → Internet → Two internet lines for that.',
 				{ rec: 'Make your fastest unlimited connection the main one and mobile data the backup.' })]), h('div', { class: 'group' }, field('Use this connection as', metric)),
-				hint('Lower priority connections wait in the background and take over when the main one stops working.')] : null,
+				hint('Lower priority connections wait in the background and take over when the main one drops.')] : null,
 			editor.node || name !== 'lan' ? h('div', { class: 'actions' }, btn('Cancel', close, 'secondary'), saveBtn) : null,
 			del ? h('div', { class: 'btn-row', style: { justifyContent: 'center' } }, del) : null);
 	});
 }
 
-/* settings form for each connection type. returns { node, values(), unset } */
+/* settings form for each connection type. returns { node, values(), unset, device(port) } */
 function settingsEditor(proto, cfg, name) {
-	const { h, field, input, password, select, toggle, row, group } = App;
+	const { h, field, input, password, select, toggle, row, group, hint } = App;
 	const list = v => [].concat(v || []).join(' ').split(/\s+/).filter(Boolean);
+	const okDns = x => Net.validIp(x) || (x.includes(':') && /^[0-9a-fA-F:.]+$/.test(x));
+	const readDns = el => el.value.trim().split(/[\s,]+/).filter(Boolean);
+
+	/* which DNS servers come with this connection: the provider's, or others. Never none: then no device can
+	 * open a website by name */
+	const dnsPart = () => {
+		const f = {};
+		const peer = toggle(cfg.peerdns !== '0', () => { f.el.hidden = peer.checked; }, 'Use the provider\'s DNS');
+		const dns = input({ value: list(cfg.dns).join(' '), placeholder: 'For example: 1.1.1.1 9.9.9.9' });
+		f.el = field('DNS servers', dns); f.el.hidden = peer.checked;
+		return { node: [row({ icon: 'dns', label: 'Use the provider’s DNS', sub: 'Turn off to use other servers. The DNS page can also choose them for all connections', right: peer }), f.el],
+			values() {
+				if (peer.checked) return { peerdns: '1' };
+				const l = readDns(dns);
+				if (!l.length || !l.every(okDns)) throw new Error('Enter at least one DNS server, for example 1.1.1.1. Without one, no website opens by name.');
+				return { peerdns: '0', dns: l };
+			} };
+	};
+	/* some providers want the connection inside a VLAN: "wan" becomes "wan.35" */
+	const vlanPart = () => {
+		const m = /^(.+)\.(\d+)$/.exec(cfg.device || '');
+		const vid = input({ value: m ? m[2] : '', inputmode: 'numeric', placeholder: 'Usually empty' });
+		const node = field('VLAN ID', vid);
+		/* older routers with a switch chip: "eth0.2" is the WAN port itself there, not a VLAN of the provider */
+		let sw = false;
+		App.uci.load('network').then(nc => { if (App.uci.sections(nc, 'switch_vlan').length) { sw = true; node.hidden = true; } }).catch(() => {});
+		return { node, base: m ? m[1] : cfg.device,
+			device(port) {
+				if (sw) return cfg.device || port;
+				const v = vid.value.trim();
+				if (!v) return port;
+				if (!(/^\d+$/.test(v) && +v >= 1 && +v <= 4094)) throw new Error('The VLAN ID is a number from 1 to 4094');
+				return `${port}.${+v}`;
+			} };
+	};
+	const vlanHint = 'Some fibre and DSL providers need a VLAN ID (for example 7, 35 or 835). Leave it empty unless yours names one.';
+
 	if (proto === 'static') {
-		const ip = input({ value: cfg.ipaddr || '', inputmode: 'decimal' });
-		const mask = input({ value: cfg.netmask || '255.255.255.0', inputmode: 'decimal' });
-		const gw = input({ value: cfg.gateway || '', inputmode: 'decimal', placeholder: name === 'lan' ? 'Leave empty' : '' });
-		const dns = input({ value: list(cfg.dns).join(' '), placeholder: 'Separate with spaces' });
+		const cur = Net.addrsOf(cfg), first = cur[0] || {}, lan = name === 'lan';
+		const ip = input({ value: first.ip || '', inputmode: 'decimal' });
+		const mask = input({ value: first.ip ? Net.bitsMask(first.bits) : '255.255.255.0', inputmode: 'decimal' });
+		const gw = input({ value: cfg.gateway || '', inputmode: 'decimal', placeholder: lan ? 'Leave empty' : 'The provider\'s router' });
+		const dns = input({ value: list(cfg.dns).join(' '), placeholder: lan ? 'Leave empty' : 'For example: 1.1.1.1 9.9.9.9' });
+		const parse = () => {
+			let [a, b] = ip.value.trim().split('/');
+			const bits = Net.maskBits(b != null ? b : mask.value);
+			if (!Net.validIp(a)) throw new Error('Enter an address like 192.168.1.1');
+			if (bits == null || bits < 8 || bits > (lan ? 29 : 31)) throw new Error('Enter a netmask like 255.255.255.0');
+			const [from, to] = Net.range(a, bits), n = Net.ip2n(a);
+			if (bits < 31 && (n === from || n === to)) throw new Error(`${a} can't be used in this network. For example, ${Net.n2ip(from + 1)} can.`);
+			return { ip: a, bits };
+		};
 		return {
 			node: h('div', { class: 'group' }, field('Address', ip), field('Netmask', mask), field('Gateway', gw), field('DNS servers', dns)),
-			unset: ['gateway', 'dns'],
+			unset: ['gateway', 'dns', 'netmask'],
+			parse,
 			async values() {
-				if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(ip.value.trim())) throw new Error('Enter an address like 192.168.1.1');
-				const v = { ipaddr: ip.value.trim(), netmask: mask.value.trim() };
-				if (gw.value.trim()) v.gateway = gw.value.trim();
-				if (dns.value.trim()) v.dns = dns.value.trim().split(/[\s,]+/);
+				const a = parse(), v = {};
+				/* written the way it was: 25.12 keeps "192.168.1.1/24" in a list, older versions address and mask apart */
+				if (Array.isArray(cfg.ipaddr) || String(cfg.ipaddr || '').includes('/')) v.ipaddr = [`${a.ip}/${a.bits}`, ...list(cfg.ipaddr).slice(1)];
+				else { v.ipaddr = a.ip; v.netmask = Net.bitsMask(a.bits); }
+				const g = gw.value.trim(), d = readDns(dns);
+				if (g && !Net.validIp(g)) throw new Error('Enter a gateway like 192.168.1.254');
+				if (!lan) {
+					if (!g) throw new Error('Enter the gateway your provider gave you');
+					if (!Net.overlap(`${g}/32`, `${a.ip}/${a.bits}`)) throw new Error('The gateway must be in the same network as the address');
+					if (!d.length) throw new Error('Enter at least one DNS server, for example 1.1.1.1. With a fixed address, no provider sends one.');
+				}
+				if (!d.every(okDns)) throw new Error('Enter DNS servers as addresses, separated by spaces');
+				if (g) v.gateway = g;
+				if (d.length) v.dns = d;
 				return v;
 			}
 		};
@@ -239,8 +384,15 @@ function settingsEditor(proto, cfg, name) {
 	if (proto === 'pppoe') {
 		const user = input({ value: cfg.username || '' });
 		const [pw, peek] = password(cfg.password || '');
-		return { node: h('div', { class: 'group' }, field('Username', user), field('Password', [pw, peek])),
-			async values() { return { username: user.value.trim(), password: pw.value }; } };
+		const d = dnsPart(), v = vlanPart();
+		return { node: h('div', h('div', { class: 'group' }, field('Username', user), field('Password', [pw, peek]), v.node, d.node), hint(vlanHint)),
+			unset: ['dns'], device: v.device,
+			async values() {
+				if (!user.value.trim()) throw new Error('Enter the username from your provider');
+				const o = Object.assign({ username: user.value.trim(), password: pw.value }, d.values());
+				if (cfg.device) o.device = v.device(v.base);
+				return o;
+			} };
 	}
 	if (proto === 'modemmanager') {
 		const apn = input({ value: cfg.apn || '', placeholder: 'From your carrier, for example: internet' });
@@ -261,11 +413,50 @@ function settingsEditor(proto, cfg, name) {
 		};
 	}
 	if (proto === 'dhcp') {
-		const peer = toggle(cfg.peerdns !== '0', null, 'Use the provider\'s DNS');
-		return { node: group(row({ icon: 'dns', label: 'Use the provider’s DNS', sub: 'Turn off to use only the DNS chosen on the DNS page', right: peer })),
-			async values() { return { peerdns: peer.checked ? '1' : '0' }; } };
+		const d = dnsPart(), wifi = !cfg.device && name, v = vlanPart();	/* no device of its own: a WiFi uplink */
+		return { node: h('div', h('div', { class: 'group' }, wifi ? null : v.node, d.node), wifi ? null : hint(vlanHint)),
+			unset: ['dns'], device: v.device,
+			async values() { return Object.assign(cfg.device ? { device: v.device(v.base) } : {}, d.values()); } };
 	}
 	return { node: null, async values() { return {}; } };
+}
+
+/* everything that mentions a home address, moved to the new range with the same last number: fixed addresses,
+ * port forwards, rules, names. (Stages only; the caller applies.) from, to: { ip, bits } */
+async function stageLanMove(from, to) {
+	const { uci } = App;
+	const [f0, f1] = Net.range(from.ip, from.bits), [t0, t1] = Net.range(to.ip, to.bits);
+	const move = ip => {
+		if (!Net.validIp(ip)) return ip;
+		const n = Net.ip2n(ip);
+		if (n < f0 || n > f1) return ip;
+		if (ip === from.ip) return to.ip;
+		const x = t0 + (n - f0);
+		return x > t0 && x < t1 ? Net.n2ip(x) : null;	/* null: doesn't fit in the new range */
+	};
+	const lost = [];
+	const [dhcp, fw, web, net] = await Promise.all([uci.load('dhcp'), uci.load('firewall'), uci.load('uhttpd'), uci.load('network')]);
+	const fix = async (config, s, keys) => {
+		for (const k of keys) {
+			if (s[k] == null) continue;
+			const old = [].concat(s[k]), now = old.map(v => String(v).split(/([\s,]+)/).map(p => {
+				const m = /^(!?)(\d+\.\d+\.\d+\.\d+)(.*)$/.exec(p); if (!m) return p;
+				const x = move(m[2]); return x === null ? null : m[1] + x + m[3]; }));
+			if (now.some(p => p.includes(null))) { lost.push(s.name || s['.name']); if (s['.type'] === 'host') await uci.unset(config, s['.name'], [k]); continue; }
+			const val = now.map(p => p.join(''));
+			if (val.join('|') !== old.join('|')) await uci.set(config, s['.name'], { [k]: Array.isArray(s[k]) ? val : val[0] });
+		}
+	};
+	for (const s of uci.sections(dhcp, 'host')) await fix('dhcp', s, ['ip']);
+	for (const s of uci.sections(dhcp, 'domain')) await fix('dhcp', s, ['ip']);
+	for (const s of uci.sections(dhcp, 'dhcp')) await fix('dhcp', s, ['dhcp_option']);
+	for (const s of uci.sections(dhcp, 'dnsmasq')) await fix('dhcp', s, ['listen_address']);
+	for (const s of uci.sections(fw, 'redirect')) await fix('firewall', s, ['dest_ip', 'src_ip', 'src_dip']);
+	for (const s of uci.sections(fw, 'rule')) await fix('firewall', s, ['dest_ip', 'src_ip']);
+	for (const s of uci.sections(fw, 'nat')) await fix('firewall', s, ['dest_ip', 'src_ip', 'snat_ip']);
+	for (const s of uci.sections(web, 'uhttpd')) await fix('uhttpd', s, ['listen_http', 'listen_https']);
+	for (const s of uci.sections(net, 'route')) await fix('network', s, ['gateway']);
+	return lost;
 }
 
 async function openAddConnection(reload) {
@@ -311,7 +502,7 @@ async function openAddConnection(reload) {
 			const save = btn('Add connection', () => busy(save, async () => {
 				const vals = await ed.values();
 				const n = Net.freeName(netcfg, 'wan');
-				await uci.add('network', 'interface', Object.assign({ proto, device: port.value, metric: metric.value }, vals), n);
+				await uci.add('network', 'interface', Object.assign({ proto, device: ed.device ? ed.device(port.value) : port.value, metric: metric.value }, vals), n);
 				await Net.addToZone('wan', n);
 				if (await uci.apply('Adding connection…')) { close(); reload(); }
 			}));
@@ -422,7 +613,7 @@ async function renderUsage(page) {
 	async function load() {
 		const [u, ifaces, netcfg] = await Promise.all([call('home-ui', 'data_usage', { period }), Data.interfaces(), uci.load('network')]);
 		if (!clients) clients = await Data.clients().catch(() => []);
-		if (!u) { body.replaceChildren(note('The router didn\'t answer with the counters. Go back and open it again; if it keeps happening, restart the router once (System settings → Restart).', 'warn')); return; }
+		if (!u) { body.replaceChildren(note('The router didn\'t answer with the counters. Go back and open it again; if it keeps happening, restart the router once (More → This router → Restart or reset).', 'warn')); return; }
 		const kids = [];
 
 		/* ---- connections ---- */
@@ -573,19 +764,42 @@ async function renderUsage(page) {
 async function renderMobile(page) {
 	const { h, row, group, sectionTitle, hint, note, every, call, btn, busy, info, uci } = App;
 	const status = h('div', h('div', { class: 'skeleton' }));
+	const trialBox = h('div');
 	const settings = h('div');
 	const esim = h('div', h('div', { class: 'skeleton' }));
 	const toolsBox = h('div');
 	/* shown whenever ModemManager runs, even while the modem is briefly away (eSIM change, restart) */
 	if (info.modemmanager && !info.modem_addon && typeof Modem !== 'undefined') { toolsBox.append(Modem.tools()); toolsBox.lastRefresh = Date.now(); }
-	page.append(backLink(), h('h1', { class: 'page-title' }, 'Mobile & eSIM'), status, sectionTitle(['Connection', App.explain('Mobile connection',
+	page.append(backLink(), h('h1', { class: 'page-title' }, 'Mobile & eSIM'), trialBox, status, sectionTitle(['Connection', App.explain('Mobile connection',
 		'The APN is the name of your carrier\'s data gateway. Most SIMs work with the carrier\'s standard APN; a wrong APN connects to the network but gives no internet.',
 		'IP type: IPv4v6 gets both kinds of address and works with most carriers.',
 		{ rec: 'Use the APN from your carrier\'s website, and IPv4v6.' })]), settings, toolsBox,
 		sectionTitle('eSIM profiles', info.lpac ? h('a', { class: 'link', href: '#', onclick: e => { e.preventDefault(); openAddProfile(refreshEsim); } }, 'Add profile') : null), esim);
 
+	/* a new SIM, eSIM or band lock is on trial for a few minutes: no service, and the old one comes back */
+	const TRIAL = { esim: 'eSIM profile', slot: 'SIM slot', bands: 'band choice' };
+	let trialTimer = null, lastTrial = '';
+	async function loadTrial() {
+		if (!info.modemmanager || info.modem_addon) return;
+		const t = await call('home-ui', 'modem_extra', { action: 'trial_status' });
+		clearTimeout(trialTimer);
+		if (!t || t.state !== 'running') {
+			if (t && lastTrial === 'running') App.toast(t.state === 'kept' ? `The new ${TRIAL[t.what] || 'choice'} works` : `No service: back to the old ${TRIAL[t.what] || 'choice'}`, { bad: t.state !== 'kept' });
+			lastTrial = t ? t.state : ''; trialBox.replaceChildren(); return;
+		}
+		lastTrial = 'running';
+		const act = (label, action, cls) => { const b = btn(label, () => busy(b, async () => { await App.rpc('home-ui', 'modem_extra', { action }); await App.sleep(1500); loadTrial(); }), cls); return b; };
+		const reg = t.reg === 'home' || t.reg === 'roaming';
+		trialBox.replaceChildren(note(h('div', h('strong', t.back ? `Going back to the old ${TRIAL[t.what]}…` : `Trying the new ${TRIAL[t.what] || 'choice'}`),
+			t.back ? null : h('div', reg ? `Connected to ${t.operator || 'the network'}, but no internet yet.${t.what === 'bands' ? '' : ' Another carrier often needs another APN (below).'}` : 'Looking for a network…'),
+			t.back ? null : h('div', `Without internet, the old one comes back in ${Math.floor(Math.max(0, t.left) / 60)}:${String(Math.max(0, t.left) % 60).padStart(2, '0')}.`),
+			t.back ? null : h('div', { class: 'btn-row' }, act('Keep it', 'trial_keep', 'small'), act('Go back now', 'trial_back', 'secondary small'))), 'warn'));
+		trialTimer = setTimeout(() => { if (trialBox.isConnected) loadTrial(); }, 4000);
+	}
+
 	let showIds = false;
 	async function loadStatus() {
+		loadTrial();
 		const m = await call('home-ui', 'modem_status');
 		if (m && m.simple) return drawSimple(m.simple);
 		const mm = m && m.modem && m.modem.modem;
@@ -830,6 +1044,9 @@ async function renderDns(page) {
 		else {
 			if (keep.length) await uci.set('dhcp', dm['.name'], { server: keep, noresolv: '0' });
 			else { await uci.unset('dhcp', dm['.name'], ['server']); await uci.set('dhcp', dm['.name'], { noresolv: '0' }); }
+			/* a line with "Use the provider's DNS" off and no other server would leave the router with none at all */
+			const netcfg = await uci.load('network');
+			for (const n of await Net.lines(netcfg)) if (netcfg[n].peerdns === '0' && !Net.list(netcfg[n].dns).length) await uci.unset('network', n, ['peerdns']);
 		}
 		await uci.apply();
 	}));
@@ -931,7 +1148,18 @@ async function renderVpn(page) {
 				h('div', { class: 'btn-row' }, btn('Add VPN', () => openAddVpn(loadWg), 'small')));
 			return;
 		}
-		wgBox.replaceChildren(group(...wgs.map(s => {
+		const clash = [];
+		for (const s of wgs) {
+			const ps = uci.sections(netcfg, 'wireguard_' + s['.name']);
+			if (ps.some(p => p.route_allowed_ips === '1' && Net.list(p.allowed_ips).some(a => /^(0\.0\.0\.0\/[01]|128\.0\.0\.0\/1)$/.test(a))) && await Net.vpnClash(netcfg, s)) clash.push(s);
+		}
+		const fixClash = e => { e.preventDefault(); busy(null, async () => {
+			await Net.roomForVpn(netcfg);
+			for (const s of clash) await uci.set('network', s['.name'], { metric: Net.VPN_METRIC });
+			if (await uci.apply('Saving…')) loadWg();
+		}); };
+		wgBox.replaceChildren(clash.length ? note(h('span', `“${clash.map(s => s['.name']).join('”, “')}” and your internet line have the same priority. When the VPN stops, no way to the internet is left. `,
+			h('a', { href: '#', onclick: fixClash }, 'Fix it')), 'warn') : '', group(...wgs.map(s => {
 			const n = s['.name'], d = dump[n] || { peers: [] };
 			const peers = uci.sections(netcfg, 'wireguard_' + n);
 			const server = !!s.listen_port && peers.every(p => !p.endpoint_host);
@@ -1122,7 +1350,7 @@ async function openWg(s, peers, d, server, reload) {
 					onClick: () => showPeer(p) });
 			});
 			const addPeer = btn('Add a device', () => busy(addPeer, async () => {
-				const nm = prompt('Name for the device (for example: Living room TV)');
+				const nm = await App.ask('Name this device', 'Name', 'Add', { placeholder: 'For example: Living room TV' });
 				if (!nm) return;
 				const k = await rpc('home-ui', 'wg_keys', {});
 				const base = addr.split('/')[0].split('.').map(Number);
@@ -1198,7 +1426,7 @@ function openAddVpn(reload) {
 
 		function clientForm() {
 			const conf = h('textarea', { placeholder: '[Interface]\nPrivateKey = …\nAddress = …\n\n[Peer]\nPublicKey = …\nEndpoint = …\nAllowedIPs = 0.0.0.0/0', rows: 9, spellcheck: 'false' });
-			const file = h('input', { type: 'file', accept: '.conf,text/plain', onchange: async () => { if (file.files[0]) conf.value = await file.files[0].text(); } });
+			const file = App.filePick({ accept: '.conf,text/plain', onchange: async () => { if (file.files[0]) conf.value = await file.files[0].text(); } });
 			const all = toggle(true, null, 'Send all traffic');
 			const save = btn('Add VPN', () => busy(save, async () => {
 				const c = parseWgConf(conf.value);
@@ -1209,6 +1437,7 @@ function openAddVpn(reload) {
 				const ep = p.endpoint.match(/^\[?([^\]]+?)\]?:(\d+)$/);
 				const vals = { proto: 'wireguard', private_key: c.iface.privatekey, addresses: c.iface.address.split(/\s*,\s*/) };
 				if (c.iface.mtu) vals.mtu = c.iface.mtu;
+				if (all.checked) { await Net.roomForVpn(netcfg); vals.metric = Net.VPN_METRIC; }
 				if (c.iface.dns) vals.dns = c.iface.dns.split(/\s*,\s*/).filter(x => /^[0-9a-fA-F.:]+$/.test(x));
 				await uci.add('network', 'interface', vals, n);
 				const pv = { description: 'server', public_key: p.publickey, endpoint_host: ep ? ep[1] : p.endpoint, endpoint_port: ep ? ep[2] : '51820',

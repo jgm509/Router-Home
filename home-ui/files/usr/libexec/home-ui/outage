@@ -1,0 +1,65 @@
+#!/bin/sh
+# Router Home: the outage history: when the internet stopped, for how long, why, and what had just changed.
+#   outage tick <state>    called by the guard every 2 minutes and when the state changes (online nodns portal offline)
+#   outage list            JSON, newest first
+#   outage boots           starts in the last 24 hours: "<nobody asked for them> <not known>"
+#   outage clear
+# Written to flash once per outage, when it is over. One line: start|end|state|cause id|cause|changed settings
+. /usr/share/home-ui/lib.sh
+JOBS=${JOBS:-/usr/libexec/home-ui}
+ASKED="${ASKED:-/etc/home-ui/restart-asked}"	# left by the guard service when the router shuts down in order
+H="${OUT_FILE:-/etc/home-ui/outages}"; O="$RUN/outage.open"; B="${BOOT_FILE:-/etc/home-ui/boots}"
+now="$(date +%s)"
+clean() { tr -d '\r\n' | tr '|"\\' "/' " | cut -c1-160; }
+
+# whose fault, judging by the cause
+who() {
+	case "$1" in
+	ping_provider|ppp_pado|ppp_busy|dns_provider|nodhcp_*) echo provider ;;
+	portal|nolink_*|wifi_*|ppp_auth|down_*|ping) echo line ;;
+	'') echo unknown ;;
+	*) echo router ;;
+	esac
+}
+
+case "$1" in
+tick)
+	# remember each start of the router, once its clock is right
+	if [ "$2" = online ] && [ ! -f "$RUN/boot.noted" ]; then
+		: > "$RUN/boot.noted"; mkdir -p "${B%/*}"
+		kind=sudden; os="$(uname -v | tr -d '|')"
+		[ -f "$ASKED" ] && kind=asked
+		[ "$(cat "$B.os" 2>/dev/null)" = "$os" ] || { [ $kind = sudden ] && kind=new; echo "$os" > "$B.os"; }	# new firmware, or the first note
+		rm -f "$ASKED"
+		{ tail -n 9 "$B" 2>/dev/null; echo "$((now - $(cut -d. -f1 /proc/uptime)))|$kind"; } > "$RUN/boots.n" && cat "$RUN/boots.n" > "$B"
+	fi
+	if [ "$2" = online ]; then
+		[ -f "$O" ] || exit 0
+		s="$(sed -n 1p "$O")"; mv "$O" "$O.done"; IFS='|' read -r id title < "$RUN/outage.cause" 2>/dev/null
+		up="$(cut -d. -f1 /proc/uptime)"
+		[ $((now - s)) -gt 0 ] && [ $((now - s)) -lt "$up" ] || s=$((now - 60))	# the clock was set in between
+		[ $((now - s)) -ge 45 ] && { mkdir -p "${H%/*}"; { tail -n 59 "$H" 2>/dev/null; echo "$s|$now|$(sed -n 2p "$O.done")|$id|$title|$(sed -n 3p "$O.done")"; } > "$RUN/outages.n" && cat "$RUN/outages.n" > "$H"; }
+		rm -f "$O.done" "$RUN/outage.cause"; exit 0
+	fi
+	if [ ! -f "$O" ]; then
+		{ echo "$now"; echo "$2"; "$JOBS/goodconf" changed 2>/dev/null | tr '\n' ' ' | clean; echo; } > "$O.n"; mv "$O.n" "$O"; rm -f "$RUN/outage.cause"
+	elif [ ! -s "$RUN/outage.cause" ] && [ $((now - $(sed -n 1p "$O"))) -ge 60 ] && ! { [ -f "$RUN/diag.pid" ] && kill -0 "$(cat "$RUN/diag.pid")" 2>/dev/null; }; then
+		# it lasts: find out why, while it is still broken
+		"$JOBS/diagnose" cause 2>/dev/null | clean | sed "s#/#|#" > "$RUN/outage.cause.n"; mv "$RUN/outage.cause.n" "$RUN/outage.cause"
+	fi ;;
+list)
+	printf '{"open":'
+	if [ -f "$O" ]; then IFS='|' read -r id title < "$RUN/outage.cause" 2>/dev/null
+		printf '{"start":%s,"state":"%s","id":"%s","cause":"%s","who":"%s","changed":"%s"}' "$(sed -n 1p "$O")" "$(sed -n 2p "$O")" "$id" "$(jesc "$title")" "$(who "$id")" "$(jesc "$(sed -n 3p "$O")")"
+	else printf null; fi
+	printf ',"list":['; first=1
+	sed '1!G;h;$!d' "$H" 2>/dev/null | while IFS='|' read -r s e st id title ch; do
+		[ -n "$e" ] || continue
+		[ $first = 1 ] || printf ','; first=0
+		printf '{"start":%s,"end":%s,"state":"%s","id":"%s","cause":"%s","who":"%s","changed":"%s"}' "$s" "$e" "$st" "$id" "$(jesc "$title")" "$(who "$id")" "$(jesc "$ch")"
+	done
+	echo ']}' ;;
+boots) awk -F'|' -v t="$((now - 86400))" '$1 > t {if ($2 == "sudden") s++; else if ($2 == "") u++} END {print s + 0, u + 0}' "$B" 2>/dev/null || echo 0 0 ;;
+clear) rm -f "$H" ;;
+*) sed -n '2,8p' "$0"; exit 1 ;;
+esac

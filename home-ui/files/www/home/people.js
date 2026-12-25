@@ -117,7 +117,7 @@ const People = (() => {
 					});
 				}
 			}
-			if (await uci.apply()) {
+			if (await uci.apply(null, { net: false })) {
 				if (on) for (const mac of p.macs) {
 					const d = clients.find(c => c.mac === mac);
 					if (d) for (const a of d.ips) await call('home-ui', 'flush_device', { ip: a });
@@ -185,7 +185,7 @@ const People = (() => {
 					}
 					if (p) await uci.set('home-ui', p.sec, { name: nm, mac: macs });
 					else await uci.add('home-ui', 'person', { name: nm, mac: macs });
-					if (await uci.apply()) {
+					if (await uci.apply(null, { net: false })) {
 						if (pauseNow.checked || schedOn.checked) for (const mac of macs) {
 							const d = clients.find(c => c.mac === mac);
 							if (d) for (const a of d.ips) await call('home-ui', 'flush_device', { ip: a });
@@ -213,7 +213,7 @@ const People = (() => {
 								const fw = await uci.load('firewall');
 								for (const r of rulesFor(fw, p.name)) await uci.remove('firewall', r['.name']);
 								await uci.remove('home-ui', p.sec);
-								if (await uci.apply()) { close(); reload(); }
+								if (await uci.apply(null, { net: false })) { close(); reload(); }
 							});
 						}, 'danger'))
 				);

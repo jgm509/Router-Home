@@ -26,7 +26,7 @@ why() {
 	case "$1" in
 		6) echo "The router could not look up the test server's name. Check DNS." ;;
 		7|28) echo "The test server could not be reached in time. The connection may be too slow or blocked." ;;
-		35|60|77) echo "The secure connection to the test server failed. Install ca-bundle (System → Software) and check that the router's clock is right." ;;
+		35|60|77) echo "The secure connection to the test server failed. Install ca-bundle (More → Advanced → Apps) and check that the router's clock is right." ;;
 		*) case "$2" in
 			429) echo "The test server is busy (HTTP 429). Try again in a few minutes." ;;
 			403) echo "The test server refused the test (HTTP 403)." ;;

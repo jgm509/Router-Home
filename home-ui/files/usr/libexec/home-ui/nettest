@@ -1,0 +1,104 @@
+#!/bin/sh
+# Router Home: the one internet test. The dashboard, the status light, alerts, the guard, restore and
+# the speed test all use it, so they never disagree. Ping alone isn't enough: some providers block it,
+# and it still works when website names don't.
+#   nettest                    test now: one line of JSON, exit 0 when the internet works
+#   nettest state [seconds]    the last result when it isn't older than that (default 30), else test now
+#   nettest ok [seconds]       only the exit code. While all is well this sends one ping (about 1 MB a day when
+#                              asked every 30 s) and tests everything only every 5 minutes: it's kind to data plans
+#   nettest live               for the Home page: one ping with its time while all is well, else test everything
+#   nettest dev <device>       is there internet through this one connection?
+#   nettest dns [server] [port]
+#   nettest date               the time from a web server, as seconds since 1970 (needs no names)
+# state: online   names and websites work
+#        nodns    the internet answers, website names don't
+#        portal   a sign-in page is in the way (hotel, café): "url" is where it is
+#        offline  nothing answers
+. /usr/share/home-ui/lib.sh
+HOSTS="${NET_HOSTS:-1.1.1.1 8.8.8.8 9.9.9.9}"
+WEB="${NET_WEB:-1.1.1.1}"		# a web server known by address, that says who it is
+PROBE="${NET_PROBE:-connectivitycheck.gstatic.com}"	# the page phones use to find sign-in pages: always answers 204
+HOST6="${NET_HOST6:-2606:4700:4700::1111}"
+ST="$RUN/net.state"
+
+# the first lines a web server sends for http://<address>/<path>
+head_of() { printf 'GET /%s HTTP/1.1\r\nHost: %s\r\nUser-Agent: RouterHome\r\nConnection: close\r\n\r\n' "$2" "$1" | t 4 nc "$1" 80 2>/dev/null | head -n 20 | tr -d '\r'; }
+
+run_test() {
+	local D="$RUN/nt.$$" h p ping=0 ms="" web=0 dns=0 url="" state
+	mkdir -p "$D"
+	for h in $HOSTS; do ( ping -c 1 -W 2 "$h" > "$D/p.$h" 2>/dev/null || rm -f "$D/p.$h" ) & done
+	( head_of "$WEB" ) > "$D/web" &
+	( if dns_ask; then : > "$D/dns"; else echo "$DNS_WHY" > "$D/why"; fi ) &
+	wait
+	for h in $HOSTS; do
+		[ -s "$D/p.$h" ] || continue
+		ping=1; ms="$(sed -n 's/.*time=\([0-9.]*\).*/\1/p' "$D/p.$h" | head -n1)"; break
+	done
+	[ -f "$D/dns" ] && dns=1
+	# one lost question is no outage (a provider often names two servers, and one of them is dead): ask again
+	[ $dns = 0 ] && [ $ping = 1 ] && dns_ask && dns=1
+	if grep -qiE '^(server: *cloudflare|cf-ray:)' "$D/web" 2>/dev/null; then web=1
+	elif grep -q '^HTTP/' "$D/web" 2>/dev/null; then
+		# someone else answers in its name: a sign-in page, unless secure pages load or a second site is untouched
+		# (some modems use 1.1.1.1 for themselves)
+		if [ -n "$NET_TLS_OK" ] || t 6 uclient-fetch -q -T 5 -O /dev/null "https://$WEB/" 2>/dev/null; then web=1
+		elif head_of "$PROBE" generate_204 | head -n1 | grep -q ' 204'; then web=1
+		else url="$(sed -n 's/^[Ll]ocation: *\(http[^ ]*\).*/\1/p' "$D/web" | head -n1)"; url="${url:-http://neverssl.com/}"; fi
+	fi
+	if [ $ping$web = 00 ] && [ -z "$url" ]; then
+		# ping and one web server blocked: a plain connection to another big one
+		for h in 8.8.8.8 9.9.9.9; do ( t 3 nc "$h" 443 && : > "$D/tls" ) </dev/null >/dev/null 2>&1 & done; wait
+		[ -f "$D/tls" ] && web=1
+		# a line with only IPv6
+		[ $web = 0 ] && [ -n "$(ip -6 route show default 2>/dev/null)" ] && ping -6 -c 1 -W 2 "$HOST6" >/dev/null 2>&1 && ping=1
+	fi
+	if [ -n "$url" ]; then state=portal
+	elif [ $ping$web = 00 ]; then state=offline
+	elif [ $dns = 0 ]; then state=nodns
+	else state=online; fi
+	set -- "$(date +%s)"
+	printf '%s %s %s %s %s %s %s %s %s\n' "$state" "$1" "${ms:--}" "$ping" "$web" "$dns" "$(cat "$D/why" 2>/dev/null || echo -)" "${url:--}" "$1" > "$ST.$$" && mv "$ST.$$" "$ST"
+	rm -rf "$D"
+}
+out() {
+	read -r state at ms ping web dns why url full < "$ST" || { echo '{"state":"offline","online":false}'; return 1; }
+	[ "$ms" = - ] && ms=null; [ "$why" = - ] && why=""; [ "$url" = - ] && url=""
+	[ -n "$QUIET" ] || printf '{"state":"%s","online":%s,"at":%s,"ms":%s,"ping":%s,"web":%s,"dns":%s,"why":"%s","url":"%s"}\n' \
+		"$state" "$([ "$state" = online ] && echo true || echo false)" "$at" "${ms:-null}" "$ping" "$web" "$dns" "$why" "$(jesc "$url")"
+	[ "$state" = online ]
+}
+fresh() { local s at r; read -r s at r < "$ST" 2>/dev/null || return 1; at=$(( $(date +%s) - at )); [ $at -ge 0 ] && [ $at -le "$1" ]; }
+
+# still online? one ping (or one lookup where ping is blocked) is enough for 5 minutes after a full test
+pulse() {
+	local s at ms p w d y u full h o
+	read -r s at ms p w d y u full < "$ST" 2>/dev/null || return 1
+	[ "$s" = online ] && [ -n "$full" ] && [ $(( $(date +%s) - full )) -ge 0 ] && [ $(( $(date +%s) - full )) -lt 300 ] || return 1
+	if [ "$p" = 1 ]; then
+		for h in $HOSTS; do o="$(ping -c 1 -W 2 "$h" 2>/dev/null)" && break; h=""; done
+		[ -n "$h" ] || return 1
+		ms="$(echo "$o" | sed -n 's/.*time=\([0-9.]*\).*/\1/p' | head -n1)"; ms="${ms:--}"
+	else dns_ask || return 1; fi
+	echo "$s $(date +%s) $ms $p $w $d $y $u $full" > "$ST.$$" && mv "$ST.$$" "$ST"
+}
+
+case "$1" in
+state) fresh "${2:-30}" || run_test; out ;;
+live) pulse || fresh 6 || run_test; out ;;
+ok) QUIET=1; fresh "${2:-30}" || pulse || run_test; out ;;
+dev)
+	[ -n "$2" ] || exit 1
+	for h in $HOSTS; do ( ping -I "$2" -c 1 -W 3 "$h" >/dev/null 2>&1 && : > "$RUN/nd.$$" ) & done; wait
+	[ -f "$RUN/nd.$$" ]; r=$?; rm -f "$RUN/nd.$$"; exit $r ;;
+dns)
+	if dns_ask "$2" "$3"; then echo ok; else echo "$DNS_WHY"; exit 1; fi ;;
+date)
+	d="$(head_of "$WEB" | sed -n 's/^[Dd]ate: *//p' | head -n1)"
+	[ -n "$d" ] || exit 1
+	# Mon, 21 Dec 2026 21:14:05 GMT -> 2026-12-21 21:14:05
+	d="$(echo "$d" | awk '{ m = (index("JanFebMarAprMayJunJulAugSepOctNovDec", $3) + 2) / 3; if (m >= 1) printf "%04d-%02d-%02d %s", $4, m, $2, $5 }')"
+	[ -n "$d" ] && date -u -d "$d" +%s 2>/dev/null ;;
+''|now) run_test; out ;;
+*) sed -n '2,18p' "$0"; exit 1 ;;
+esac

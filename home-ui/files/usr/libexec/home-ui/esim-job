@@ -4,7 +4,8 @@
 # ModemManager is stopped while lpac talks to the eSIM (QMI over QRTR), then started again.
 
 ACTION="$1"; ICCID="$2"; CODE="$3"; CONFIRM="$4"; NAME="$5"
-RUN=/tmp/home-ui
+. /usr/share/home-ui/lib.sh
+JOBS=${JOBS:-/usr/libexec/home-ui}
 OUT="$RUN/esim.json"
 PROG="$RUN/esim.progress"
 CACHE="$RUN/esim-profiles.json"
@@ -33,9 +34,9 @@ sim_reset() {
 	local d
 	for d in /dev/wwan0mbim0 /dev/cdc-wdm0; do
 		[ -e "$d" ] || continue
-		timeout 15 qmicli -p -d "$d" --device-open-mbim --uim-sim-power-off=1 >/dev/null 2>&1 || continue
+		t 15 qmicli -p -d "$d" --device-open-mbim --uim-sim-power-off=1 >/dev/null 2>&1 || continue
 		sleep 2
-		timeout 15 qmicli -p -d "$d" --device-open-mbim --uim-sim-power-on=1 >/dev/null 2>&1
+		t 15 qmicli -p -d "$d" --device-open-mbim --uim-sim-power-on=1 >/dev/null 2>&1
 		return 0
 	done
 	return 1
@@ -44,10 +45,11 @@ sim_reset() {
 # "euicc_init" means lpac couldn't open its channel to the eSIM yet (the
 # modem is still busy after ModemManager stopped, or an old channel is still
 # open): wait a moment and try again
+LIMIT=${ESIM_LIMIT:-90}	# seconds: an eSIM that never answers must not keep mobile data off
 lpa() {
 	local r i=0
 	while :; do
-		r="$("$LPAC" "$@" 2>/dev/null | grep '"type":"lpa"' | tail -n 1)"
+		r="$(t $LIMIT "$LPAC" "$@" 2>/dev/null | grep '"type":"lpa"' | tail -n 1)"
 		echo "$r" | grep -q 'euicc_init' || break
 		i=$((i + 1)); [ $i -ge 5 ] && break
 		if [ $i = 3 ] && sim_reset; then
@@ -87,12 +89,18 @@ verify_switch() {
 	sleep 10
 }
 
+MM_OFF=""
 restart_mm() {
 	progress "Restarting the modem service"
 	[ -x /etc/init.d/modemmanager ] && /etc/init.d/modemmanager start >/dev/null 2>&1
+	MM_OFF=""
 }
+# whatever happens to this job (stopped, killed, an error): mobile data comes back
+trap '[ -n "$MM_OFF" ] && { restart_mm; finish error "The eSIM job was stopped. Mobile data is back on."; }' EXIT
+trap 'exit 1' INT TERM HUP
 
 progress "Pausing mobile data"
+MM_OFF=1
 [ -x /etc/init.d/modemmanager ] && /etc/init.d/modemmanager stop >/dev/null 2>&1
 # let ModemManager let go of the modem completely
 for i in 1 2 3 4 5; do pidof ModemManager >/dev/null || break; sleep 1; done
@@ -109,11 +117,13 @@ chip)
 	r="$(lpa chip info)"
 	;;
 enable|disable|delete)
+	OLD=""
+	[ "$ACTION" = enable ] && [ -z "$NO_TRIAL" ] && OLD="$(lpa profile list | jsonfilter -e '@.payload.data[@.profileState="enabled"].iccid' 2>/dev/null | head -n1)"
 	progress "Sending $ACTION to the eSIM"
 	r="$(lpa profile "$ACTION" "$ICCID")"
 	if ok "$r"; then
 		progress "Sending carrier notifications"
-		"$LPAC" notification process -a -r >/dev/null 2>&1
+		t 60 "$LPAC" notification process -a -r >/dev/null 2>&1
 		progress "Reading eSIM profiles"
 		l="$(lpa profile list)"; ok "$l" && echo "$l" > "$CACHE"
 	fi
@@ -134,20 +144,27 @@ download)
 		exit 0
 	fi
 	progress "Downloading profile from $smdp (this can take a minute)"
+	LIMIT=300
 	set -- profile download -s "$smdp"
 	[ -n "$mid" ] && set -- "$@" -m "$mid"
 	[ -n "$CONFIRM" ] && set -- "$@" -c "$CONFIRM"
 	r="$(lpa "$@")"
 	if ok "$r"; then
 		progress "Sending carrier notifications"
-		"$LPAC" notification process -a -r >/dev/null 2>&1
+		t 60 "$LPAC" notification process -a -r >/dev/null 2>&1
 		l="$(lpa profile list)"; ok "$l" && echo "$l" > "$CACHE"
 	fi
 	;;
 esac
 
 restart_mm
-[ "$ACTION" = enable ] && ok "$r" && verify_switch "$ICCID"
+[ "$ACTION" = enable ] && ok "$r" && {
+	verify_switch "$ICCID"
+	# no service with this profile within a few minutes: the old one comes back
+	[ -n "$OLD" ] && [ "$OLD" != "$ICCID" ] && {
+		if have setsid; then ( setsid "$JOBS/modem-extra" trial esim "$OLD" & ) </dev/null >/dev/null 2>&1
+		else ( "$JOBS/modem-extra" trial esim "$OLD" & ) </dev/null >/dev/null 2>&1; fi; }
+}
 
 if [ -z "$r" ]; then
 	finish error "No answer from the eSIM. Wait a minute and try again, or reboot the router."

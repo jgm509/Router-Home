@@ -3,15 +3,13 @@
 # Everything here needs a logged-in session (see acl.d/home-ui.json).
 
 . /usr/share/libubox/jshn.sh
+. /usr/share/home-ui/lib.sh
 . /usr/share/home-ui/addons.sh
 . /usr/share/home-ui/light.sh
 
-RUN=/tmp/home-ui
 JOBS=/usr/libexec/home-ui
-mkdir -p "$RUN"
 
 board() { cat /tmp/sysinfo/board_name 2>/dev/null; }
-have() { command -v "$1" >/dev/null 2>&1; }
 
 lpac_bin() {
 	[ -x /usr/lib/lpac ] && { echo /usr/lib/lpac; return; }
@@ -31,10 +29,6 @@ css_color() {
 	case "$1" in red) echo '#ff4d55' ;; amber|orange|yellow) echo '#f0b429' ;; green) echo '#2fbf71' ;; white) echo '#f2f5f8' ;; *) echo '#3b7cff' ;; esac
 }
 
-uplink_dev() {
-	ip route get 1.1.1.1 2>/dev/null | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -n1
-}
-
 is_modem_dev() {
 	case "$1" in wwan*|mhi_*|wwp*|usb*|rmnet*) return 0 ;; esac
 	return 1
@@ -51,6 +45,9 @@ sbe_led() {	# $1 = blue|red|green|off
 		done
 	done
 }
+
+# the sign-in link "tailscale up" printed (a line of its own; also works with another control server)
+ts_url() { sed -n 's/^[[:space:]]*\(https\{0,1\}:\/\/[^ ]*\)[[:space:]]*$/\1/p' "$RUN/tailscale-up.log" 2>/dev/null | tail -n1; }
 
 job_state() {	# $1 = job name
 	local f="$RUN/$1.json"
@@ -144,6 +141,9 @@ list)
 	{
 		"info": {},
 		"online": {},
+		"net_test": { "age": 30 },
+		"apply_watch": { "kind": "str", "sid": "str", "wait": 300, "arg": "str" },
+		"apply_state": {},
 		"led_test": { "color": "str" },
 		"led_set": { "enabled": true, "brightness": 96, "color_wan": "str", "color_mobile": "str" },
 		"modem_status": {},
@@ -191,8 +191,9 @@ list)
 		"diagnose": { "action": "str" },
 		"diag_fix": { "id": "str" },
 		"guard_info": {},
+		"outages": {},
 		"guard_set": { "enabled": true, "auto_recover": true, "wait": 10 },
-		"guard_action": { "action": "str", "id": "str" },
+		"guard_action": { "action": "str", "id": "str", "part": "str" },
 		"soft_reset": { "keep_uplink": true },
 		"agh": { "action": "str", "method": "str", "path": "str", "body": "str", "user": "str", "pass": "str" },
 		"modem_extra": { "action": "str", "bands": "str", "number": "str", "text": "str", "index": 0, "slot": 0 },
@@ -238,25 +239,35 @@ call)
 		;;
 
 	online)
-		dev=""
-		[ -n "$(ip route show default 2>/dev/null)$(ip -6 route show default 2>/dev/null)" ] && dev="$(uplink_dev)"
-		ok=0; ms=""
-		if [ -n "$dev" ]; then
-			for h in 1.1.1.1 8.8.8.8; do
-				out="$(ping -c 1 -W 2 "$h" 2>/dev/null)" && {
-					ok=1
-					ms="$(echo "$out" | sed -n 's/.*time=\([0-9.]*\).*/\1/p' | head -n1)"
-					break
-				}
-			done
-		fi
-		json_init
-		json_add_boolean online "$ok"
-		json_add_string device "$dev"
-		json_add_boolean via_modem "$(is_modem_dev "$dev" && echo 1 || echo 0)"
-		[ -n "$ms" ] && json_add_string latency "$ms"
-		json_dump
+		# the same internet test as everywhere else: one ping while all is well, everything when it isn't
+		dev="$(out_dev)"
+		r="$("$JOBS/nettest" live)"
+		printf '%s,"device":"%s","via_modem":%s}\n' "${r%\}*}" "$dev" "$(is_modem_dev "$dev" && echo true || echo false)"
 		;;
+
+	net_test)
+		json_get_var age age
+		case "$age" in ''|*[!0-9]*) age=0 ;; esac
+		dev="$(out_dev)"
+		if [ "$age" -gt 0 ]; then r="$("$JOBS/nettest" state "$age")"; else r="$("$JOBS/nettest")"; fi
+		w=false; [ -n "$dev" ] && { [ -e "/sys/class/net/$dev/phy80211" ] || [ -d "/sys/class/net/$dev/wireless" ]; } && w=true
+		printf '%s,"device":"%s","wifi":%s,"modem":%s}\n' "${r%\}*}" "$dev" "$w" "$(is_modem_dev "$dev" && echo true || echo false)"
+		;;
+
+	apply_watch)
+		json_get_var kind kind; json_get_var sid sid; json_get_var w wait; json_get_var arg arg
+		case "$kind" in wifi|radio|address) ;; *) echo '{"error":"unknown"}'; exit 0 ;; esac
+		case "$sid" in ''|*[!0-9a-f]*) echo '{"error":"no session"}'; exit 0 ;; esac
+		case "$arg" in *[!a-zA-Z0-9_,./\ -]*) echo '{"error":"invalid"}'; exit 0 ;; esac
+		[ "$w" -ge 30 ] 2>/dev/null && [ "$w" -le 1200 ] || w=300
+		[ -f "$RUN/apply.pid" ] && kill "$(cat "$RUN/apply.pid")" 2>/dev/null
+		( umask 077; printf '%s' "$sid" > "$RUN/apply.sid" )
+		echo pending > "$RUN/apply.state"
+		if have setsid; then ( setsid "$JOBS/apply-watch" "$kind" "$w" $arg & ) </dev/null >/dev/null 2>&1
+		else ( "$JOBS/apply-watch" "$kind" "$w" $arg & ) </dev/null >/dev/null 2>&1; fi
+		echo '{"ok":true}'
+		;;
+	apply_state) "$JOBS/apply-watch" state ;;
 
 	led_info)
 		kind="$(led_kind)"
@@ -485,10 +496,10 @@ call)
 
 	tailscale_status)
 		have tailscale || { echo '{"error":"Tailscale is not installed"}'; exit 0; }
-		st="$(tailscale status --json 2>/dev/null)"
+		st="$(t 6 tailscale status --json 2>/dev/null)"
 		[ -n "$st" ] || st='{"BackendState":"Stopped"}'
-		prefs="$(tailscale debug prefs 2>/dev/null)"
-		url="$(sed -n 's/.*\(https:\/\/login\.tailscale\.com[^ ]*\).*/\1/p' "$RUN/tailscale-up.log" 2>/dev/null | tail -n1)"
+		prefs="$(t 4 tailscale debug prefs 2>/dev/null)"
+		url="$(ts_url)"
 		printf '{"status":%s,"prefs":%s,"login_url":"%s"}\n' "$st" "${prefs:-null}" "$url"
 		;;
 
@@ -501,26 +512,40 @@ call)
 		up)
 			/etc/init.d/tailscale enable >/dev/null 2>&1
 			/etc/init.d/tailscale start >/dev/null 2>&1
-			args="--accept-dns=false"
-			[ -n "$routes" ] && args="$args --advertise-routes=$routes"
-			[ "$exit_node" = 1 ] && args="$args --advertise-exit-node"
-			rm -f "$RUN/tailscale-up.log"
-			( tailscale up $args > "$RUN/tailscale-up.log" 2>&1 & ) </dev/null
-			i=0; url=""
-			while [ $i -lt 10 ]; do
-				sleep 1; i=$((i+1))
-				url="$(sed -n 's/.*\(https:\/\/login\.tailscale\.com[^ ]*\).*/\1/p' "$RUN/tailscale-up.log" 2>/dev/null | tail -n1)"
-				[ -n "$url" ] && break
-				tailscale status >/dev/null 2>&1 && break
+			L="$RUN/tailscale-up.log"; rm -f "$L"
+			i=0; st=""; while [ $i -lt 8 ]; do st="$(t 4 tailscale status --json 2>/dev/null | jsonfilter -e '@.BackendState' 2>/dev/null)"; [ -n "$st" ] && [ "$st" != NoState ] && break; sleep 1; i=$((i + 1)); done
+			# "tailscale up" with options refuses to run when others are already set (shared routes, exit node):
+			# a router that was signed in before only needs a plain "up"
+			if [ "$st" = Stopped ]; then t 5 tailscale set --accept-dns=false >/dev/null 2>&1; set --
+			else set -- --accept-dns=false; fi
+			try=0; url=""; bad=""
+			while :; do
+				( tailscale up "$@" > "$L" 2>&1; echo "exit $?" >> "$L" ) </dev/null &
+				i=0
+				while [ $i -lt 15 ]; do
+					sleep 1; i=$((i+1))
+					url="$(ts_url)"; [ -n "$url" ] && break
+					grep -q '^exit ' "$L" 2>/dev/null && break
+				done
+				# it still asks for the options that are set: it prints the full command, use that one
+				if [ -z "$url" ] && [ $try = 0 ] && grep -q 'requires mentioning all' "$L" 2>/dev/null; then
+					try=1; c="$(sed -n 's/^[[:space:]]*tailscale up \(--.*\)$/\1/p' "$L" | tail -n1)"
+					case "$c" in ''|*[!A-Za-z0-9=.,:/_\ @-]*) ;; *) set -- $c; continue ;; esac
+				fi
+				break
 			done
-			json_init; json_add_boolean ok 1; json_add_string login_url "$url"; json_dump
+			[ -z "$url" ] && grep -q '^exit [1-9]' "$L" 2>/dev/null && bad="$(grep -v '^exit ' "$L" | grep -v '^[[:space:]]*$' | head -n 3 | tr '\n' ' ')"
+			json_init
+			if [ -n "$bad" ]; then json_add_string error "Tailscale says: $bad"
+			else json_add_boolean ok 1; json_add_string login_url "$url"; fi
+			json_dump
 			;;
 		set)
-			tailscale set --advertise-routes="$routes" --advertise-exit-node="$([ "$exit_node" = 1 ] && echo true || echo false)" >/dev/null 2>&1 \
-				&& echo '{"ok":true}' || echo '{"error":"tailscale set failed"}'
+			out="$(t 20 tailscale set --advertise-routes="$routes" --advertise-exit-node="$([ "$exit_node" = 1 ] && echo true || echo false)" 2>&1)" \
+				&& echo '{"ok":true}' || printf '{"error":"Tailscale says: %s"}\n' "$(jesc "$(echo "$out" | tail -n 1)")"
 			;;
-		down) tailscale down >/dev/null 2>&1; echo '{"ok":true}' ;;
-		logout) tailscale logout >/dev/null 2>&1; rm -f "$RUN/tailscale-up.log"; echo '{"ok":true}' ;;
+		down) t 20 tailscale down >/dev/null 2>&1; echo '{"ok":true}' ;;
+		logout) t 20 tailscale logout >/dev/null 2>&1; rm -f "$RUN/tailscale-up.log"; echo '{"ok":true}' ;;
 		*) echo '{"error":"unknown action"}' ;;
 		esac
 		;;
@@ -553,7 +578,11 @@ call)
 		;;
 
 	neigh)
-		json_init; json_add_string neigh "$(ip neigh show 2>/dev/null; ip -6 neigh show 2>/dev/null)"
+		# a device with two IPv4 addresses (one from here, one typed in on the device, or an old one): which one answers?
+		alive="$({ ip -4 neigh show 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "lladdr") print tolower($(i + 1)), $1}'; awk '{print tolower($2), $3}' /tmp/dhcp.leases 2>/dev/null; } |
+			sort -u | awk '{n[$1]++; a[$1] = a[$1] " " $2} END {for (m in n) if (n[m] > 1) print a[m]}' | tr ' ' '\n' | grep . | head -n 12 | {
+			while read -r a; do ( ping -c 1 -W 1 "$a" >/dev/null 2>&1 && echo "$a" ) & done; wait; } | tr '\n' ' ')"
+		json_init; json_add_string alive "$alive"; json_add_string neigh "$(ip neigh show 2>/dev/null; ip -6 neigh show 2>/dev/null)"
 		# MACs learned on wired bridge ports (wireless ports left out): who is
 		# really plugged in right now
 		fdb_ok=0; fdb=""
@@ -1042,7 +1071,13 @@ $(brctl showmacs "${br##*/}" 2>/dev/null | awk -v ports="$ports" 'NR>1 && $3=="n
 	diag_fix)
 		json_get_var id id
 		case "$id" in ''|*[!a-zA-Z0-9_:.-]*) echo '{"error":"invalid"}'; exit 0 ;; esac
-		"$JOBS/diag-fix" "$id"
+		# as a job: testing afterwards can take longer than rpcd waits, and the fix may restart the network
+		if [ "$id" = status ]; then job_state fix
+		else job_start fix sh -c "$JOBS/diag-fix '$id' > $RUN/fix.tmp 2>/dev/null; mv $RUN/fix.tmp $RUN/fix.json"; fi
+		;;
+
+	outages)
+		"$JOBS/outage" list
 		;;
 
 	guard_info)
@@ -1051,12 +1086,6 @@ $(brctl showmacs "${br##*/}" 2>/dev/null | awk -v ports="$ports" 'NR>1 && $3=="n
 		json_add_boolean enabled "$([ "$(uci -q get home-ui-guard.main.enabled)" = 0 ] && echo 0 || echo 1)"
 		json_add_boolean auto_recover "$([ "$(uci -q get home-ui-guard.main.auto_recover)" = 0 ] && echo 0 || echo 1)"
 		w="$(uci -q get home-ui-guard.main.wait)"; json_add_int wait "${w:-10}"
-		json_add_array points
-		"$JOBS/goodconf" list 2>/dev/null | while read -r id d tm up; do echo "$id|$d $tm|$up"; done > "$RUN/guard.list"
-		while IFS='|' read -r id when up; do
-			json_add_object; json_add_string id "$id"; json_add_string when "$when"; json_add_string uplink "$up"; json_close_object
-		done < "$RUN/guard.list"
-		json_close_array
 		json_add_string changed "$("$JOBS/goodconf" changed 2>/dev/null | tr '\n' ' ')"
 		json_add_string diff "$("$JOBS/goodconf" diff 2>/dev/null | head -n 120)"
 		json_add_boolean undo "$([ -d $G/undo ] && echo 1 || echo 0)"
@@ -1066,7 +1095,8 @@ $(brctl showmacs "${br##*/}" 2>/dev/null | awk -v ports="$ports" 'NR>1 && $3=="n
 		json_add_string log "$(tail -n 20 $G/log 2>/dev/null)"
 		json_add_int down_since "$(cat $RUN/guard-down-since 2>/dev/null || echo 0)"
 		json_add_int now "$(date +%s)"
-		json_dump
+		json_add_string cause "$(cat $RUN/guard-cause 2>/dev/null)"
+		r="$(json_dump)"; printf '%s,"points":%s}\n' "${r%\}*}" "$("$JOBS/goodconf" list -j 2>/dev/null || echo '[]')"
 		;;
 
 	guard_set)
@@ -1081,13 +1111,16 @@ $(brctl showmacs "${br##*/}" 2>/dev/null | awk -v ports="$ports" 'NR>1 && $3=="n
 		;;
 
 	guard_action)
-		json_get_var action action; json_get_var id id
+		json_get_var action action; json_get_var id id; json_get_var part part
 		case "$id" in *[!0-9]*) echo '{"error":"invalid"}'; exit 0 ;; esac
+		case "$part" in ''|all) part=all ;; wifi|nowifi) ;; *) echo '{"error":"invalid"}'; exit 0 ;; esac
 		case "$action" in
+			pin|unpin|delete) [ -n "$id" ] && "$JOBS/goodconf" "$action" "$id" >/dev/null 2>&1 && echo '{"ok":true}' || echo '{"error":"That copy is gone"}' ;;
 			save) out="$("$JOBS/goodconf" save 2>&1)" && echo '{"ok":true}' || printf '{"error":"%s"}\n' "$(echo "$out" | tr -d '"\n')" ;;
 			save_force) "$JOBS/goodconf" save -f >/dev/null 2>&1 && echo '{"ok":true}' || echo '{"error":"Could not save"}' ;;
-			restore) ( sleep 1; "$JOBS/goodconf" restore $id ) </dev/null >/dev/null 2>&1 & echo '{"ok":true}' ;;
+			restore) ( sleep 1; "$JOBS/goodconf" restore "$id" "$part" ) </dev/null >/dev/null 2>&1 & echo '{"ok":true}' ;;
 			undo) ( sleep 1; "$JOBS/goodconf" undo ) </dev/null >/dev/null 2>&1 & echo '{"ok":true}' ;;
+			clear_outages) "$JOBS/outage" clear; echo '{"ok":true}' ;;
 			dismiss) date +%s > /etc/home-ui/good/recovered.undone; echo '{"ok":true}' ;;
 			*) echo '{"error":"unknown action"}' ;;
 		esac
@@ -1097,10 +1130,11 @@ $(brctl showmacs "${br##*/}" 2>/dev/null | awk -v ports="$ports" 'NR>1 && $3=="n
 		json_get_var ku keep_uplink
 		case "$ku" in 0|false) ku=0 ;; *) ku=1 ;; esac
 		[ -x "$JOBS/soft-reset" ] || { echo '{"error":"missing"}'; exit 0; }
+		addr="$("$JOBS/soft-reset" plan "$ku")"; addr="${addr:-192.168.1.1}"
 		# answer first: the network restarts a few seconds later
 		if command -v setsid >/dev/null 2>&1; then ( sleep 2; setsid "$JOBS/soft-reset" "$ku" ) </dev/null >/dev/null 2>&1 &
 		else ( sleep 2; "$JOBS/soft-reset" "$ku" ) </dev/null >/dev/null 2>&1 & fi
-		echo '{"ok":true,"address":"192.168.1.1"}'
+		printf '{"ok":true,"address":"%s"}\n' "$addr"
 		;;
 
 	agh)
@@ -1143,6 +1177,9 @@ $(brctl showmacs "${br##*/}" 2>/dev/null | awk -v ports="$ports" 'NR>1 && $3=="n
 			case "$b" in ''|*[!a-z0-9\|-]*) echo '{"error":"bad band list"}'; exit 0 ;; esac
 			job_start bandtest "$X" band-test "$b" ;;
 		band_test_status) "$X" band-test-status ;;
+		trial_status) "$X" trial-status ;;
+		trial_keep) "$X" trial-keep ;;
+		trial_back) "$X" trial-back ;;
 		band_test_stop) "$X" band-test-stop ;;
 		gps_status) "$X" gps-status ;;
 		gps_get) job_start gps "$X" gps-get ;;
@@ -1193,10 +1230,10 @@ $(brctl showmacs "${br##*/}" 2>/dev/null | awk -v ports="$ports" 'NR>1 && $3=="n
 		json_get_var action action
 		json_get_var a a; json_get_var b b; json_get_var c c; json_get_var d d; json_get_var e e
 		case "$action" in
-		apply|alert-test|screentime|conns|bwhist|speed-prep|speed-clean|aps|mwan-status|mwan-off|geo-status|geo-off|usb-status|mesh-status|mesh-leave)
+		apply|alert-test|phones|screentime|conns|bwhist|speed-prep|speed-clean|aps|mwan-status|mwan-off|geo-status|geo-off|usb-status|mesh-status|mesh-leave)
 			"$JOBS/plus" "$action" ;;
 		mwan-apply) "$JOBS/plus" mwan-apply "$a" "$b" "$c" "$d" "$e" ;;
-		forget) "$JOBS/plus" forget "$a" ;;
+		forget|phone-remove|phone-test) "$JOBS/plus" "$action" "$a" ;;
 		geo-apply) "$JOBS/plus" geo-apply "$a" "$b" ;;
 		usb-share) "$JOBS/plus" usb-share "$a" "$b" "$c" "$d" ;;
 		usb-user) "$JOBS/plus" usb-user "$a" "$b" ;;

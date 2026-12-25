@@ -14,12 +14,13 @@ const Lans = (() => {
 			internet: true, toRouter: false, homeIn: false, toHome: false, isolate: false }
 	};
 	const list = v => [].concat(v || []).join(' ').split(/\s+/).filter(Boolean);
-	const ip2n = a => a.split('.').reduce((n, x) => ((n << 8) | (+x & 255)) >>> 0, 0);
+	/* the router's address in a network, without the /24 */
+	const addrOf = cfg => (Net.addrsOf(cfg)[0] || {}).ip || '';
 
 	async function loadAll() {
 		const { uci } = App;
 		const [net, wl, dhcp, fw, ifaces, radios] = await Promise.all([uci.load('network'), uci.load('wireless'), uci.load('dhcp'), uci.load('firewall'), Data.interfaces(), Data.wireless()]);
-		return { net, wl, dhcp, fw, ifaces, radios };
+		return { net, wl, dhcp, fw, ifaces, radios, used: await Net.ranges(net, ifaces) };
 	}
 
 	/* the bridge device section behind an interface (null for a plain port) */
@@ -40,15 +41,32 @@ const Lans = (() => {
 		});
 	}
 
-	/* a free /24 that doesn't overlap anything the router uses */
+	/* a free /24: nothing the router knows uses it (home, other networks, the internet line, VPNs, Docker) */
 	function freeSubnet(all) {
-		const used = [];
-		for (const i of App.uci.sections(all.net, 'interface')) if (i.ipaddr) used.push(String(i.ipaddr).split('/')[0]);
-		for (const i of all.ifaces) for (const a of i['ipv4-address'] || []) used.push(a.address);
-		const nets = used.map(a => ip2n(a) & 0xffffff00);
-		for (const third of [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160, 170, 180, 190, 200])
-			if (!nets.includes(ip2n(`192.168.${third}.0`))) return `192.168.${third}.1`;
-		return '192.168.250.1';
+		const a = Net.freeNet(all.used);
+		if (!a) throw new Error('No free address range is left');
+		return a;
+	}
+	/* networks that share addresses: only one of them can work. Older versions gave every new network
+	 * 192.168.10.1 */
+	function sharedNets(all) {
+		const nets = [Object.assign({ '.name': 'lan' }, all.net.lan || {}), ...separate(all)].map(n => ({ id: n['.name'], n, a: Net.addrsOf(n)[0] })).filter(x => x.a);
+		const out = [];
+		for (let i = 1; i < nets.length; i++) if (nets.slice(0, i).some(o => !out.includes(o) && Net.overlap(`${o.a.ip}/${o.a.bits}`, `${nets[i].a.ip}/${nets[i].a.bits}`))) out.push(nets[i]);
+		return out;
+	}
+	async function repairShared(all, reload) {
+		const { uci } = App;
+		const used = all.used.slice();
+		for (const x of sharedNets(all)) {
+			const a = Net.freeNet(used);
+			if (!a) throw new Error('No free address range is left');
+			used.push({ cidr: a + '/24' });
+			const cidrStyle = Array.isArray(x.n.ipaddr) || String(x.n.ipaddr).includes('/');
+			await uci.set('network', x.id, cidrStyle ? { ipaddr: [a + '/24'] } : { ipaddr: a, netmask: '255.255.255.0' });
+			for (const h of uci.sections(all.dhcp, 'host')) if (h.ip && Net.validIp(h.ip) && h.home_ui_net === x.id) await uci.set('dhcp', h['.name'], { ip: a.replace(/\d+$/, '') + h.ip.split('.')[3] });
+		}
+		if (await uci.apply('Giving each network its own addresses…')) { await restartDhcp(); App.toast('Each network has its own addresses now. Devices on the changed ones reconnect.'); reload(); }
 	}
 	function freeId(all, base) {
 		const taken = n => all.net[n] || all.dhcp[n] || App.uci.sections(all.fw, 'zone').some(z => z.name === n);
@@ -88,7 +106,7 @@ const Lans = (() => {
 	async function render(page) {
 		const { h, row, group, sectionTitle, explain, hint, note, btn } = App;
 		const body = h('div', h('div', { class: 'skeleton' }));
-		page.append(backLink(), h('h1', { class: 'page-title' }, 'Networks'), body);
+		page.append(backLink(), h('h1', { class: 'page-title' }, 'Guest & other networks'), body);
 		async function load() {
 			const all = await loadAll();
 			const nets = separate(all);
@@ -96,7 +114,8 @@ const Lans = (() => {
 			const wifiOf = n => App.uci.sections(all.wl, 'wifi-iface').filter(w => list(w.network).includes(n) && (w.mode || 'ap') === 'ap');
 			const lan = all.net.lan || {};
 			const lanBr = bridgeOf(all.net, 'lan');
-			const rows = [row({ icon: 'home', label: 'Home network', sub: `${lan.ipaddr || ''} · ${wifiOf('lan').map(w => w.ssid).filter((v, i, a) => a.indexOf(v) === i).join(', ') || 'no WiFi'}${lanBr ? ` · ports ${list(lanBr.ports).join(', ') || 'none'}` : ''}` })];
+			const shared = sharedNets(all);
+			const rows = [row({ icon: 'home', label: 'Home network', sub: `${addrOf(lan)} · ${wifiOf('lan').map(w => w.ssid).filter((v, i, a) => a.indexOf(v) === i).join(', ') || 'no WiFi'}${lanBr ? ` · ports ${list(lanBr.ports).join(', ') || 'none'}` : ''}` })];
 			for (const n of nets) {
 				const z = zoneOf(all.fw, n['.name']);
 				const tags = [];
@@ -105,7 +124,7 @@ const Lans = (() => {
 				if (z && !hasFwd(all.fw, z.name, 'wan')) tags.push('no internet');
 				const w = wifiOf(n['.name']);
 				rows.push(row({ icon: n.home_ui_kind === 'iot' ? 'tv' : 'wifi', label: n.home_ui_label || n['.name'],
-					sub: [n.ipaddr, w.length ? `WiFi “${w[0].ssid}”` : 'no WiFi', ...tags].filter(Boolean).join(' · '),
+					sub: [addrOf(n), w.length ? `WiFi “${w[0].ssid}”` : 'no WiFi', ...tags].filter(Boolean).join(' · '),
 					right: h('span', { class: 'dot ' + (ifst(n['.name']).up ? 'on' : '') }),
 					onClick: () => openNetwork(n['.name'], load) }));
 			}
@@ -115,6 +134,8 @@ const Lans = (() => {
 					'Use one for guests, so visitors never get near your computers. Use another for smart-home devices (cameras, plugs, TVs), which often get few security updates, so a hacked one can\'t reach the rest of your home.',
 					{ rec: 'A Guest network with “Internet only”, and a Smart home network if you have many connected gadgets.' })),
 					h('a', { class: 'link', href: '#', onclick: e => { e.preventDefault(); openAdd(load); } }, 'Add a network')),
+				shared.length ? note(h('span', `${shared.map(x => `“${x.n.home_ui_label || x.id}”`).join(' and ')} use${shared.length === 1 ? 's' : ''} the same addresses as another network (${addrOf(shared[0].n)}), so devices there can't get online. `,
+					h('a', { href: '#', onclick: e => { e.preventDefault(); App.busy(null, () => repairShared(all, load)); } }, 'Fix it')), 'warn') : null,
 				group(...rows),
 				nets.length ? null : note('No separate networks yet. Add one for guests or smart-home devices so they stay away from your computers and the router\'s settings.'),
 				h('div', { class: 'btn-row' }, btn('Add a network', () => openAdd(load), 'small')));
@@ -294,7 +315,7 @@ const Lans = (() => {
 			}, 'secondary small');
 			return h('div',
 				h('div', { class: 'group' }, h('dl', { class: 'kv' },
-					h('dt', 'Router address'), h('dd', n.ipaddr || '—'),
+					h('dt', 'Router address'), h('dd', addrOf(n) || '—'),
 					h('dt', 'Devices on its WiFi'), h('dd', String(clients.length)),
 					vlans.length ? [h('dt', 'VLAN'), h('dd', vlans.join(', '))] : null)),
 				wifi.length ? [h('h2', { class: 'section-title' }, h('span', 'WiFi')),

@@ -6,9 +6,13 @@ const path = require('path');
 const ROOT = process.argv[2] || '/home/claude/home-ui/files/www';
 const PORT = +(process.argv[3] || 8088);
 globalThis.MOCK_BOARD = process.argv[4] || 'askey,cbe1v1k';
-const { ubus, SID, uci } = require('./mock-core.js');
+const { ubus, SID, uci, NET, WATCH, PV, clients } = require('./mock-core.js');
 const MIME = { '.webmanifest': 'application/manifest+json', '.png': 'image/png', '.html': 'text/html', '.js': 'application/javascript', '.css': 'text/css', '.svg': 'image/svg+xml' };
 http.createServer((req, res) => {
+	/* the tests change the pretend world here: POST {"breaks":"network"}, {"cut":20,"join":12}, … */
+	if (req.url === '/debug/set') { let b = ''; req.on('data', c => b += c); req.on('end', () => { const o = JSON.parse(b || '{}'); if (o.uci) for (const c in o.uci) uci[c] = o.uci[c]; delete o.uci; for (const m of o.clientsDel || []) delete clients[m]; Object.assign(clients, o.clientsAdd || {}); Object.assign(NET, o); res.end('ok'); }); return; }
+	if (req.url === '/debug/state') { res.end(JSON.stringify({ NET, WATCH, PV })); return; }
+	if (req.url !== '/debug/uci' && NET.cutUntil > Date.now()) { req.socket.destroy(); return; }	/* the phone lost the WiFi */
 	if (req.url === '/ubus' && req.method === 'POST') {
 		let body = '';
 		req.on('data', c => body += c);

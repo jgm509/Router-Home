@@ -2,23 +2,21 @@
 'use strict';
 
 App.register('system', {
-	async render(page) {
-		const { h, row, group, sectionTitle, hint, note, call, uci, fmt, info, btn, busy, every } = App;
+	async render(page, args) {
+		const { h, row, group, sectionTitle, call, uci, fmt, info, btn, busy, every } = App;
 		const [sys, board, syscfg, tzs, fan, rst] = await Promise.all([call('system', 'info'), call('system', 'board'), uci.load('system'), call('luci', 'getTimezones'), call('home-ui', 'fan_status'), call('home-ui', 'restore_status')]);
 		const restoreNote = restoreBanner(rst);
 		const fanSub = h('span', fanSummary(fan));
-		const fanRow = fan && !fan.available && fan.missing ? [sectionTitle('Cooling'), group(row({ icon: 'fan', label: 'Fan', sub: `Install ${fan.missing} to control the fan (apk add ${fan.missing}, or opkg install ${fan.missing}).` }))] :
-			fan && fan.available ? [sectionTitle('Cooling'), group(row({ icon: 'fan', label: 'Fan', sub: fanSub, onClick: () => openFan(() => call('home-ui', 'fan_status').then(f => { fanSub.textContent = fanSummary(f); })) }))] : null;
 		const s0 = App.uci.sections(syscfg, 'system')[0] || {};
 		const rel = (board && board.release) || {};
 
 		/* Update Router Home: says when GitHub has a newer release */
-		const updSub = h('span', info.version ? `Version ${info.version}` : 'Install a new home-ui.tar.gz');
+		const updSub = h('span', info.version ? `Router Home ${info.version}` : 'OpenWrt, Router Home, add-ons');
 		const updRow = row({ icon: 'box', label: 'Update Router Home', sub: updSub, onClick: openSelfUpdate });
 		App.rpc('home-ui', 'update_check', {}).then(u => {
 			if (u && u.current && info.version && u.current !== info.version)
 				updSub.replaceChildren(`Version ${u.current} installed · `, h('a', { href: '#', onclick: e => { e.preventDefault(); e.stopPropagation(); location.replace('/home/?u=' + Date.now()); } }, 'reload the page'));
-			else if (u && u.newer) updSub.replaceChildren(`Version ${u.current} · `, h('b', { style: { color: 'var(--accent)' } }, `${u.latest} available`));
+			else if (u && u.newer) updSub.replaceChildren(`Router Home ${u.current} · `, h('b', { style: { color: 'var(--accent)' } }, `${u.latest} available`));
 		}).catch(() => { });
 		let openUpd = false; try { openUpd = sessionStorage.getItem('hu-open-update') === '1'; sessionStorage.removeItem('hu-open-update'); } catch (e) { }
 		if (openUpd) setTimeout(openSelfUpdate, 50);
@@ -26,45 +24,72 @@ App.register('system', {
 		const clock = h('span');
 		const tick = () => { clock.textContent = new Date().toLocaleString([], { weekday: 'short', hour: '2-digit', minute: '2-digit' }); };
 
+		const back = title => { const [to, name] = App.backTo('#/system', 'This router'); page.append(h('a', { class: 'hint back-link', href: to }, App.icon('back'), name), h('h1', { class: 'page-title' }, title)); };
+		const SUB = {
+			name() {
+				back('Name, time & password');
+				page.append(group(
+					row({ icon: 'edit', label: 'Name', value: s0.hostname || info.hostname, onClick: () => openGeneral(s0, tzs) }),
+					row({ icon: 'clock', label: 'Time zone', sub: s0.zonename || 'UTC', value: clock, onClick: () => openGeneral(s0, tzs) }),
+					row({ icon: 'lock', label: 'Admin password', sub: 'For Router Home, LuCI and SSH', onClick: openPassword })));
+				every(15000, tick);
+			},
+			updates() {
+				back('Updates');
+				page.append(group(
+						updRow,
+						row({ icon: 'refresh', label: 'Update OpenWrt', sub: `Now: ${rel.description || 'OpenWrt'}`, onClick: () => openAsu() })),
+					sectionTitle('Other ways'),
+					group(
+						row({ icon: 'upload', label: 'OpenWrt from a file', sub: 'A sysupgrade file you downloaded', onClick: () => openUpgrade() }),
+						row({ icon: 'plus', label: 'Add-ons', sub: 'For this router\'s light, fan or modem', onClick: openAddons })));
+			},
+			backup() {
+				back('Back up & restore');
+				page.append(group(
+					row({ icon: 'download', label: 'Back up', sub: 'Settings, apps and sign-ins', onClick: openBackup }),
+					row({ icon: 'upload', label: 'Restore', sub: 'From a backup file', onClick: openRestore })));
+			},
+			hardware() {
+				back('Lights & fan');
+				page.append(group(
+					info.led ? row({ icon: 'light', label: 'Status light', sub: 'Shows if the internet works', onClick: openLed }) : null,
+					row({ icon: 'light', label: 'All lights', sub: 'On, off, night mode', href: '#/more/lights' }),
+					fan && fan.available ? row({ icon: 'fan', label: 'Fan', sub: fanSub, onClick: () => openFan(() => call('home-ui', 'fan_status').then(f => { fanSub.textContent = fanSummary(f); })) })
+						: fan && fan.missing ? row({ icon: 'fan', label: 'Fan', sub: `Needs the app ${fan.missing}`, href: '#/more/packages' }) : null));
+			},
+			restart() {
+				back('Restart or reset');
+				page.append(group(row({ icon: 'power', label: 'Restart router', sub: 'About a minute without internet', onClick: reboot })),
+					sectionTitle('Reset'),
+					group(row({ icon: 'refresh', label: 'Reset settings, keep WiFi', sub: 'Repairs a mixed-up network. Apps and passwords stay', onClick: openSoftReset }),
+						row({ icon: 'trash', label: 'Factory reset', sub: 'Erases everything', danger: true, onClick: factory })));
+			},
+			log() {
+				back('System log');
+				page.append(group(row({ icon: 'log', label: 'Open the log', onClick: openLog })));
+				openLog();
+			},
+			about() {
+				back('About this router');
+				page.append(h('div', { class: 'group' }, h('dl', { class: 'kv' },
+					h('dt', 'Model'), h('dd', (board && board.model) || '—'),
+					h('dt', 'Firmware'), h('dd', rel.description || '—'),
+					h('dt', 'Router Home'), h('dd', info.version || '—'),
+					h('dt', 'Kernel'), h('dd', (board && board.kernel) || '—'),
+					h('dt', 'Running for'), h('dd', sys ? fmt.duration(sys.uptime) : '—'),
+					sys ? [h('dt', 'Memory'), h('dd', `${fmt.bytes(sys.memory.total - (sys.memory.available || sys.memory.free))} of ${fmt.bytes(sys.memory.total)} used`)] : null,
+					sys && sys.load ? [h('dt', 'Load'), h('dd', sys.load.map(l => (l / 65536).toFixed(2)).join(' '))] : null)));
+			}
+		};
+		if (SUB[(args || [])[0]]) return SUB[args[0]]();
 		page.append(
-			h('h1', { class: 'page-title' }, 'System'),
+			h('a', { class: 'hint back-link', href: '#/more' }, App.icon('back'), 'More'),
+			h('h1', { class: 'page-title' }, 'This router'),
 			restoreNote,
-			sectionTitle('Router'),
-			group(
-				row({ icon: 'edit', label: 'Name', value: s0.hostname || info.hostname, onClick: () => openGeneral(s0, tzs) }),
-				row({ icon: 'clock', label: 'Time zone', sub: s0.zonename || 'UTC', value: clock, onClick: () => openGeneral(s0, tzs) }),
-				row({ icon: 'lock', label: 'Admin password', sub: 'Used here and in the advanced settings', onClick: openPassword })),
-			fanRow,
-			info.led ? [sectionTitle('Front light'), group(row({ icon: 'light', label: 'Status light', sub: 'Shows whether the internet works', onClick: openLed }))] : null,
-			sectionTitle('Software'),
-			group(
-				row({ icon: 'refresh', label: 'Check for a new OpenWrt version', sub: `${rel.description || 'OpenWrt'} · built for this router with your apps`, onClick: () => openAsu() }),
-				row({ icon: 'upload', label: 'Update firmware from a file', sub: 'A sysupgrade file you downloaded', onClick: () => openUpgrade() }),
-				updRow,
-				row({ icon: 'plus', label: 'Add-ons', sub: 'Support for this router\'s light, fan or modem', onClick: openAddons }),
-				row({ icon: 'download', label: 'Back up', sub: 'Settings, apps and sign-ins in one file', onClick: openBackup }),
-				row({ icon: 'refresh', label: 'Restore', sub: 'From a backup file', onClick: openRestore })),
-			sectionTitle('Maintenance'),
-			group(
-				row({ icon: 'log', label: 'System log', sub: 'Recent messages from the router', onClick: openLog }),
-				row({ icon: 'power', label: 'Restart router', onClick: reboot }),
-				row({ icon: 'refresh', label: 'Reset settings, keep WiFi', sub: 'Network, DNS and firewall back to defaults; WiFi, apps and passwords stay', onClick: openSoftReset }),
-				row({ icon: 'trash', label: 'Reset to factory settings', danger: true, onClick: factory })),
-			sectionTitle('More'),
-			group(
-				(App.info.luci ? row({ icon: 'system', label: 'Advanced settings (LuCI)', sub: 'Every option, for experts', href: '/cgi-bin/luci/', target: '_blank' }) : null),
-				row({ icon: 'globe', label: 'Appearance', value: themeName(), onClick: openTheme }),
-				App.pwa.standalone() ? null : row({ icon: 'phone', label: 'Install as an app', sub: 'Open Router Home from its own icon', onClick: openInstall }),
-				row({ icon: 'user', label: 'Sign out', onClick: () => App.logout() })),
-			sectionTitle('About'),
-			h('div', { class: 'group' }, h('dl', { class: 'kv' },
-				h('dt', 'Model'), h('dd', (board && board.model) || '—'),
-				h('dt', 'Firmware'), h('dd', rel.description || '—'),
-				h('dt', 'Kernel'), h('dd', (board && board.kernel) || '—'),
-				h('dt', 'Running for'), h('dd', sys ? fmt.duration(sys.uptime) : '—'),
-				sys ? [h('dt', 'Memory'), h('dd', `${fmt.bytes(sys.memory.total - (sys.memory.available || sys.memory.free))} of ${fmt.bytes(sys.memory.total)} used`)] : null,
-				sys && sys.load ? [h('dt', 'Load'), h('dd', sys.load.map(l => (l / 65536).toFixed(2)).join(' '))] : null)));
-		every(15000, tick);
+			group(...App.pagesIn('router').map(p => p[2] === 'system/updates' ? row({ icon: p[3], label: p[0], sub: updSub, href: '#/system/updates' }) : App.pageRow(p)),
+				App.pwa.standalone() ? null : row({ icon: 'phone', label: 'Install as an app', sub: 'Its own icon on your phone', onClick: openInstall }),
+				row({ icon: 'user', label: 'Sign out', onClick: () => App.logout() })));
 	}
 });
 
@@ -191,7 +216,7 @@ function openLed() {
 						h('button', { type: 'button', title: c.label, 'aria-label': `Show ${c.label}`, style: { background: c.css }, onclick: () => preview(c.id).then(() => toast('Showing for 4 seconds')) })))),
 					hint('The light goes back to showing the real status after a few seconds.')
 				],
-				li.kind === 'generic' ? hint(`Found automatically: ${li.leds}. If these are the wrong lights, an add-on for this router can drive them instead (System → Add-ons).`) : null,
+				li.kind === 'generic' ? hint(`Found automatically: ${li.leds}. If these are the wrong lights, an add-on for this router can drive them instead (More → This router → Updates → Add-ons).`) : null,
 				h('div', { class: 'actions' }, btn('Cancel', close, 'secondary'), save));
 		});
 	});
@@ -210,7 +235,7 @@ function openAddons() {
 			const r = await call('home-ui', 'addon_list');
 			const inst = (r && r.addons) || [];
 			const avail = ((r && r.catalog) || []).filter(c => !c.installed);
-			const file = h('input', { type: 'file', accept: '.tar.gz,.tgz,application/gzip' });
+			const file = App.filePick({ accept: '.tar.gz,.tgz,application/gzip' });
 			const up = btn('Install from file', () => busy(up, async () => {
 				const f = file.files[0];
 				if (!f) throw new Error('Pick an add-on file (.tar.gz) first');
@@ -365,7 +390,7 @@ function openAsu() {
 function openUpgrade() {
 	const { h, row, group, field, toggle, btn, busy, rpc, sheet, hint, note, fmt, confirm } = App;
 	sheet('Update firmware', close => {
-		const file = h('input', { type: 'file', accept: '.bin,.itb,.img,.tar' });
+		const file = App.filePick({ accept: '.bin,.itb,.img,.tar', about: 'The one with “sysupgrade” in its name' });
 		const keepApps = toggle(true, null, 'Keep apps');
 		const keep = toggle(true, () => { appsRow.hidden = !keep.checked; }, 'Keep settings');
 		const appsRow = h('div', { class: 'row' }, h('span', { class: 'main' }, h('div', { class: 'label' }, 'Keep apps'), h('div', { class: 'sub' }, 'Reinstall your apps and sign-ins after the update (needs internet)')), keepApps);
@@ -507,7 +532,7 @@ function restoreBanner(r) {
 function openRestore() {
 	const { h, field, btn, busy, rpc, sheet, hint, note, confirm } = App;
 	sheet('Restore', close => {
-		const file = h('input', { type: 'file', accept: '.tar.gz,.tgz' });
+		const file = App.filePick({ accept: '.tar.gz,.tgz' });
 		const go = btn('Restore and restart', () => busy(go, async () => {
 			const f = file.files[0];
 			if (!f) throw new Error('Pick a backup file first');
@@ -702,7 +727,7 @@ function openSelfUpdate() {
 		rpc('home-ui', 'update_check', {}).then(u => { if (u && u.enabled === false) auto.checked = false; }).catch(() => { });
 
 		/* from a file */
-		const file = h('input', { type: 'file', accept: '.tar.gz,.tgz,.tar,application/gzip,application/x-tar' });
+		const file = App.filePick({ accept: '.tar.gz,.tgz,.tar,application/gzip,application/x-tar' });
 		const status = h('div', { class: 'hint' });
 		const go = btn('Upload and install', () => busy(go, async () => {
 			const f = file.files[0];
@@ -801,26 +826,28 @@ function openSoftReset() {
 	const keepUp = toggle(true, null, 'Keep the internet connection');
 	sheet('Reset settings, keep WiFi', close => {
 		const go = btn('Reset settings', () => busy(go, async () => {
-			if (!await App.confirm('Reset the network settings?', 'The router’s address becomes 192.168.1.1. Your WiFi names and passwords stay, so your devices reconnect by themselves. Wired devices may need to be unplugged and plugged back in.', 'Reset', true)) return;
+			if (!await App.confirm('Reset the network settings?', 'The router usually gets the address 192.168.1.1. Your WiFi names and passwords stay, so your devices reconnect by themselves. Wired devices may need to be unplugged and plugged back in.', 'Reset', true)) return;
 			const r = await rpc('home-ui', 'soft_reset', { keep_uplink: keepUp.checked });
 			if (r && r.error) throw new Error(r.error);
 			close();
-			const s = blockingSheet('Resetting settings', 'The network restarts. In about a minute, reconnect to your WiFi and open http://192.168.1.1/home/. If something was better before, open Internet → Connection check and tap Undo.');
-			/* the page comes back at the default address once the network is up */
-			setTimeout(() => { location.href = `${location.protocol}//192.168.1.1/home/`; }, 45000);
+			const at = (r && r.address) || '192.168.1.1';
+			const s = blockingSheet('Resetting settings', `The network restarts. In about a minute, reconnect to your WiFi and open http://${at}/home/. If something was better before, open Internet → Connection check and tap Undo.`);
+			/* the page comes back at the new address once the network is up */
+			App.follow(at, 45000);
 			return s;
 		}), 'danger');
 		return h('div',
 			note(h('div', h('strong', 'Use this when the internet stopped working and you don\'t know why.'), h('div', 'It is like a factory reset for the network only, without losing WiFi access.'))),
 			h('h2', { class: 'section-title' }, h('span', 'What goes back to defaults', explain('Reset settings',
-				'Reset: the home network (address 192.168.1.1), DHCP and name lookups (DNS), the firewall (zones, port forwards, rules), separate networks (guest, smart home), VPN interfaces, SSH and web server settings. Apps that take over name lookups or traffic (AdGuard Home, encrypted DNS, VPN services, UPnP) are switched off.',
-				'Kept: your WiFi names and passwords, the admin password, the router name and time zone, installed apps (and their own settings), Router Home, and device names on the Devices page (fixed addresses only when they fit the 192.168.1.x range).',
+				'Reset: the home network, DHCP and name lookups (DNS), the firewall (zones, port forwards, rules), separate networks (guest, smart home), VPN interfaces, SSH and web server settings. Every app that can stand between your devices and the internet is switched off: DNS apps, ad blockers, VPNs, mwan3 and pbr, extra firewalls, guest sign-in pages.',
+				'The router gets the address 192.168.1.1, unless your provider\'s box or another router already uses those addresses. Then it gets a free one, and this page tells you which.',
+				'Kept: your WiFi names and passwords, the admin password, the router name and time zone, installed apps (and their own settings), Router Home, and the names and fixed addresses of your devices (with the same last number).',
 				'Before resetting, the current settings are saved. Internet → Connection check → Undo puts them back.',
 				{ rec: 'Try Internet → Connection check first: it often finds the exact problem. Use this when that doesn\'t help.' }))),
 			group(
-				row({ icon: 'network', label: 'Home network, DHCP and DNS', sub: 'Router address becomes 192.168.1.1' }),
+				row({ icon: 'network', label: 'Home network, DHCP and DNS', sub: 'Router address 192.168.1.1, or a free one' }),
 				row({ icon: 'shield', label: 'Firewall', sub: 'Port forwards, rules, guest networks' }),
-				row({ icon: 'vpn', label: 'VPNs and DNS apps', sub: 'Switched off; turn them back on when needed' })),
+				row({ icon: 'vpn', label: 'DNS apps, VPNs and other network apps', sub: 'Switched off; turn them back on when needed' })),
 			h('h2', { class: 'section-title' }, h('span', 'Kept')),
 			group(
 				row({ icon: 'wifi', label: 'WiFi names and passwords' }),

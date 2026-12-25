@@ -79,8 +79,8 @@ const Modem = (() => {
 						active.length ? [h('dt', 'Bands in use'), h('dd', active.map(a => `${a.band ? bandName(a.band) : a.tech}${a.ch ? ' (ch ' + a.ch + ')' : ''}`).join(', '))] : null)),
 					active.length > 1 ? hint(`Carrier aggregation: ${active.length} bands combined.`) : null,
 					!i.qmicli ? note('Install “qmi-utils” for bands in use, carrier aggregation and cells (apk add qmi-utils).', 'warn') : null,
-					caTxt ? [h('h2', { class: 'section-title' }, h('span', 'Carrier aggregation')), h('pre', { class: 'log' }, caTxt)] : null,
-					cellTxt ? [h('h2', { class: 'section-title' }, h('span', 'Cells')), h('details', { class: 'group', style: { padding: '10px 14px' } }, h('summary', 'Serving and nearby cells'), h('pre', { class: 'log' }, cellTxt))] : null,
+					caTxt ? [h('h2', { class: 'section-title' }, h('span', 'Carrier aggregation')), h('pre', { class: 'log cols' }, caTxt)] : null,
+					cellTxt ? [h('h2', { class: 'section-title' }, h('span', 'Cells')), h('details', { class: 'group', style: { padding: '10px 14px' } }, h('summary', 'Serving and nearby cells'), h('pre', { class: 'log cols' }, cellTxt))] : null,
 					hint('RSRP: signal strength (above −90 dBm good, below −110 weak). RSRQ and SINR: quality (SINR above 10 dB good, below 0 poor).'),
 					h('div', { class: 'actions' }, btn('Close', close, 'secondary'), (() => { const b = btn('Refresh', () => busy(b, load)); return b; })()));
 			};
@@ -109,7 +109,7 @@ const Modem = (() => {
 				if (!list.some(b => bandKind(b) === 'lte') && !await confirm('No 4G band?', 'Many 5G networks need a 4G band to connect (non-standalone 5G). Without one the modem may get no service.', 'Lock anyway', true)) return;
 				const r = await x('bands', { bands: list.join('|') });
 				if (r.error) throw new Error(r.error);
-				toast('Bands locked. The modem reconnects in a moment.'); close(); done && done();
+				toast(r.trial ? 'Bands locked. Without service within 3 minutes, the old ones come back.' : 'Bands locked. The modem reconnects in a moment.'); close(); done && done();
 			}));
 			const reset = btn('Use all bands', () => busy(reset, async () => {
 				const r = await x('bands', { bands: 'any' });
@@ -246,7 +246,7 @@ const Modem = (() => {
 			const load = async () => {
 				const g = await x('gps_status');
 				if (!g.tool) {
-					const file = h('input', { type: 'file', accept: '.tar.gz,.tgz' });
+					const file = App.filePick({ accept: '.tar.gz,.tgz' });
 					const up = btn('Install', () => busy(up, async () => {
 						const f = file.files[0]; if (!f) throw new Error('Choose the stockgnss.tar.gz file');
 						await upload(f, '/tmp/home-ui-gps.tar.gz');

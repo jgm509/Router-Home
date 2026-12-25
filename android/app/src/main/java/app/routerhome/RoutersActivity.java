@@ -42,6 +42,7 @@ public class RoutersActivity extends Activity {
 			}
 		});
 		web.loadUrl("file:///android_asset/routers.html");
+		Alerts.schedule(this);
 	}
 
 	@Override
@@ -58,6 +59,13 @@ public class RoutersActivity extends Activity {
 		web.evaluateJavascript("window.back ? back() : false", v -> {
 			if (!"true".equals(v)) finish();
 		});
+	}
+
+	/** Calls a function of the page with texts. */
+	private void tell(String fn, String... args) {
+		StringBuilder b = new StringBuilder("window." + fn + "&&" + fn + "(");
+		for (int i = 0; i < args.length; i++) b.append(i > 0 ? "," : "").append(Web.js(args[i]));
+		runOnUiThread(() -> { if (!isDestroyed()) web.evaluateJavascript(b.append(")").toString(), null); });
 	}
 
 	private void start(Class<?> c, String id) {
@@ -85,6 +93,81 @@ public class RoutersActivity extends Activity {
 		@JavascriptInterface
 		public void remove(String id) {
 			store.remove(id);
+			runOnUiThread(() -> Alerts.off(RoutersActivity.this, store, id, false));
+		}
+
+		/** Looks which routers answer; each result goes to window.dot(id, state). */
+		@JavascriptInterface
+		public void look() {
+			org.json.JSONArray a = store.all();
+			for (int i = 0; i < a.length(); i++) {
+				String id = a.optJSONObject(i).optString("id");
+				new Thread(() -> {
+					String s = Probe.state(getApplicationContext(), store, id);
+					tell("dot", id, s);
+				}).start();
+			}
+		}
+
+		/** What the alerts know of each router: {id: {on, silent, last, devices}}, and the app's own settings. */
+		@JavascriptInterface
+		public String extras() {
+			try {
+				JSONObject o = new JSONObject(), r = new JSONObject();
+				for (String id : Alerts.ids(RoutersActivity.this)) {
+					JSONObject x = Alerts.get(RoutersActivity.this, id);
+					if (x == null) continue;
+					long beat = x.optLong("beat");
+					r.put(id, new JSONObject().put("silent", x.optBoolean("silent")).put("devices", x.optInt("devices"))
+							.put("last", beat > 0 ? Alerts.time(beat) : "")
+							.put("fresh", beat > 0 && System.currentTimeMillis() / 1000 - beat < Alerts.SILENT_AFTER));
+				}
+				return o.put("alerts", r).put("live", Alerts.live(RoutersActivity.this)).put("lock", App.locks(RoutersActivity.this))
+						.put("canLock", App.secure(RoutersActivity.this)).toString();
+			} catch (org.json.JSONException e) {
+				return "{}";
+			}
+		}
+
+		@JavascriptInterface
+		public void lock(boolean on) {
+			runOnUiThread(() -> App.setLock(RoutersActivity.this, on, ok -> web.evaluateJavascript("refreshExtras()", null)));
+		}
+
+		@JavascriptInterface
+		public void live(boolean on) {
+			Alerts.setLive(getApplicationContext(), on);
+		}
+
+		@JavascriptInterface
+		public void alerts(String id, boolean on) {
+			runOnUiThread(() -> {
+				if (on) Alerts.offer(RoutersActivity.this, store, id, true, () -> web.evaluateJavascript("refreshExtras()", null));
+				else Alerts.off(RoutersActivity.this, store, id, true);
+			});
+		}
+
+		/** Fetches waiting alerts now, then shows them in the list. */
+		@JavascriptInterface
+		public void fetch() {
+			new Thread(() -> {
+				Alerts.poll(getApplicationContext());
+				tell("refreshExtras");
+			}).start();
+		}
+
+		@JavascriptInterface
+		public void rescue(String id) {
+			start(RescueActivity.class, id);
+		}
+
+		/** Is it the phone, the WiFi or the line? Steps go to window.testStep, the numbers to window.testDone. */
+		@JavascriptInterface
+		public void test(String id) {
+			new Thread(() -> {
+				JSONObject o = Probe.phone(getApplicationContext(), store, id, s -> tell("testStep", s));
+				tell("testDone", o.toString());
+			}).start();
 		}
 
 		@JavascriptInterface

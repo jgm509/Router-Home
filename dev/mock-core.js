@@ -208,20 +208,61 @@ function freqlist(dev) {
 	return { results: res };
 }
 
+/* settings, the way rpcd handles them: changes are staged for this page, "apply" makes them live and puts the
+ * old ones back unless "confirm" comes in time */
+const clone = x => JSON.parse(JSON.stringify(x));
+let staged = {}, pending = null;
+const view = c => staged[c] || uci[c];
+const stage = c => staged[c] || (staged[c] = clone(uci[c] || {}));
+function rollback() {
+	if (!pending) return;
+	clearTimeout(pending.timer);
+	for (const c in pending.old) { if (pending.old[c] === undefined) delete uci[c]; else uci[c] = pending.old[c]; }
+	staged = pending.delta; pending = null;
+	NET.offline = false;
+	if (WATCH.state === 'pending') WATCH.state = 'undone';
+}
+/* what the tests can make go wrong (POST /debug/set): breaks: 'network' = applying that config cuts the internet;
+ * cut: seconds the phone can't reach the router after an apply; join: seconds until a device joins the new WiFi
+ * or address; state: 'nodns' | 'portal' | 'offline' */
+const NET = { breaks: '', cut: 0, join: 0, state: '', cutUntil: 0, offline: false };
+const WATCH = { state: 'none' };
+function netTest() {
+	const st = NET.offline ? 'offline' : NET.state || 'online';
+	return { state: st, online: st === 'online', at: Date.now() / 1000 | 0, ms: st === 'online' ? 38.4 : null, ping: st === 'offline' ? 0 : 1, web: st === 'online' || st === 'nodns' ? 1 : 0, dns: st === 'nodns' ? 0 : 1,
+		why: st === 'nodns' ? 'silent' : '', url: st === 'portal' ? 'http://portal.hotel/login' : '', device: 'wwan0', via_modem: true, modem: true, wifi: false };
+}
+
 function ubus(object, method, a) {
 	switch (`${object}.${method}`) {
+	case 'home-ui.net_test': case 'home-ui.online': return [0, netTest()];
+	case 'home-ui.apply_watch': WATCH.state = 'pending'; WATCH.kind = a.kind; WATCH.arg = a.arg; WATCH.wait = a.wait; return [0, { ok: true }];
+	case 'home-ui.apply_state': return [0, { state: WATCH.state }];
+	case 'uci.changes': return [0, { changes: Object.fromEntries(Object.keys(staged).map(c => [c, [['set', c]]])) }];
+	case 'uci.revert': delete staged[a.config]; return [0];
+	case 'uci.rollback': if (!pending) return [5]; rollback(); return [0];
 	case 'session.login': return a.password === 'test' ? [0, { ubus_rpc_session: SID, timeout: 3600 }] : [6];
 	case 'session.access': return [0, { access: true }];
 	case 'session.destroy': return [0];
-	case 'uci.get': return uci[a.config] ? [0, { values: sectionsOut(uci[a.config]) }] : [4];
+	case 'uci.get': return view(a.config) ? [0, { values: sectionsOut(view(a.config)) }] : [4];
 	// like rpcd: a section that is not there, or no values at all, is "Not found" (4) — the real router's
 	// answer to an empty update broke Save on a network without wired ports (3.2.6)
 	case 'uci.set':
-		if (!uci[a.config] || !uci[a.config][a.section] || !Object.keys(a.values || {}).length) return [4];
-		Object.assign(uci[a.config][a.section], a.values); return [0];
-	case 'uci.add': { uci[a.config] = uci[a.config] || {}; const n = a.name || ('cfg' + (cfgn++)); uci[a.config][n] = Object.assign({ '.type': a.type }, a.values); return [0, { section: n }]; }
-	case 'uci.delete': if (a.options) { for (const o of a.options) delete uci[a.config][a.section][o]; } else delete uci[a.config][a.section]; return [0];
-	case 'uci.apply': return [0];
+		if (!view(a.config) || !view(a.config)[a.section] || !Object.keys(a.values || {}).length) return [4];
+		Object.assign(stage(a.config)[a.section], a.values); return [0];
+	case 'uci.add': { const n = a.name || ('cfg' + (cfgn++)); stage(a.config)[n] = Object.assign({ '.type': a.type }, a.values); return [0, { section: n }]; }
+	case 'uci.delete': if (!view(a.config) || !view(a.config)[a.section]) return [4]; if (a.options) { if (!a.options.some(o => o in view(a.config)[a.section])) return [4]; /* like the real one */ for (const o of a.options) delete stage(a.config)[a.section][o]; } else delete stage(a.config)[a.section]; return [0];
+	case 'uci.apply': {
+		if (pending && a.rollback) return [6];
+		const old = {}, names = Object.keys(staged);
+		for (const c of names) { old[c] = uci[c]; uci[c] = clone(staged[c]); }
+		if (names.includes(NET.breaks)) NET.offline = true;
+		if (NET.cut) NET.cutUntil = Date.now() + NET.cut * 1000;
+		if (a.rollback) pending = { old, delta: staged, timer: setTimeout(rollback, a.timeout * 1000) };
+		staged = {};
+		if (WATCH.state === 'pending') { WATCH.wait = a.timeout; if (NET.join) setTimeout(() => { if (pending && WATCH.state === 'pending') { clearTimeout(pending.timer); pending = null; WATCH.state = 'kept'; } }, NET.join * 1000); }
+		return [0];
+	}
 	case 'uci.commit': return [0];
 	case 'home-ui.full_backup':
 		if (a.action === 'start' || a.action === 'snapshot') { PV.fb = Date.now(); return [0, { state: 'running', message: 'Starting…' }]; }
@@ -274,7 +315,7 @@ function ubus(object, method, a) {
 	case 'home-ui.addon_install': PV.addons = (PV.addons || ['askey-cbe1v1k-light']).concat(a.catalog || 'my-addon'); return [0, { ok: true, id: a.catalog || 'my-addon', name: a.catalog || 'My add-on', version: '1.0.0' }];
 	case 'home-ui.addon_remove': PV.addons = (PV.addons || ['askey-cbe1v1k-light']).filter(x => x !== a.id); return [0, { ok: true }];
 	case 'home-ui.restore_dismiss': PV.dismissed = true; return [0, { ok: true }];
-	case 'home-ui.restore_status': if (ENV.RESTORE === 'done') return [0, { state: 'done', message: 'Everything was restored', done_age: 3600, dismissed: !!PV.dismissed, log: 'restore finished' }];
+	case 'home-ui.restore_status': if (ENV.RESTORE === 'done') return [0, { state: 'done', message: 'Everything was restored', done_age: 3600, dismissed: !!PV.dismissed, log: 'restore finished\n    conflicts: wpad-mbedtls-2026.12.03~96e58eab-r5[hostapd=2026.08.07~831364bf-r4] wpad-basic-mbedtls-2026.08.07~831364bf-r4' }];
 		return [0, ENV.RESTORE ? { state: 'running', message: 'Waiting for internet to reinstall: tailscale adguardhome', done_age: 0, log: '2026-10-14 08:00:01 restore started\n2026-10-14 08:00:02 Router Home 1.8.0 put back (firmware had 1.6.0)' } : { state: 'none' }];
 	case 'protonvpn.session_state': return [0, PV.session === 'active' ? { state: 'active', session_expires_at: Date.now() / 1000 + 86400 * 29 } : { state: PV.session, action_required: 're_login' }];
 	case 'protonvpn.instances': {
@@ -304,7 +345,7 @@ function ubus(object, method, a) {
 	case 'protonvpn.external_ip': return [0, { ip: '149.88.20.7', interface: 'protonvpn' }];
 	case 'protonvpn.refresh_locations': return [0, { started: true }];
 	case 'protonvpn.refresh_status': return [0, { state: 'done' }];
-	case 'uci.confirm': return [0];
+	case 'uci.confirm': if (!pending) return [5]; clearTimeout(pending.timer); pending = null; if (WATCH.state === 'pending') WATCH.state = 'kept'; return [0];
 	case 'home-ui.modem_extra': {
 		const ME = PV.me = PV.me || { cur: ['any'], sms: [{ index: 0, sms: { sms: { content: { number: '+15551234567', text: 'Your data plan is 80% used.' }, properties: { state: 'received', 'pdu-type': 'deliver', timestamp: '2026-10-26T10:00:00-04:00' } } } }], gps: false, job: null };
 		const SUP = ['eutran-2', 'eutran-4', 'eutran-5', 'eutran-12', 'eutran-13', 'eutran-66', 'eutran-71', 'ngran-2', 'ngran-5', 'ngran-66', 'ngran-71', 'ngran-77'];
@@ -312,7 +353,10 @@ function ubus(object, method, a) {
 		case 'info': return [0, { modem: { modem: { generic: { 'supported-bands': SUP, 'current-bands': ME.cur[0] === 'any' ? SUP : ME.cur } } }, signal: { modem: { signal: { lte: { rsrp: '-97.0', rsrq: '-11.0', rssi: '-68.0', snr: '9.2' }, '5g': { rsrp: '-101.0', rsrq: '-12.0', snr: '5.0' } } } }, qmicli: true,
 			rf: "[/dev/wwan0mbim0] Band Information:\n\tRadio Interface:   'lte'\n\tActive Band Class: 'eutran-66'\n\tActive Channel:    '66786'\n\tRadio Interface:   '5gnr'\n\tActive Band Class: 'ngran-71'\n\tActive Channel:    '126900'\n",
 			ca: "[/dev/wwan0mbim0] Successfully got carrier aggregation info\nPrimary Cell Info\n\tPhysical Cell ID: '123'\n\tRX Channel: '66786'\n\tDL Bandwidth: '20'\n\tLTE Band: 'eutran-66'\nSecondary Cell Info\n\tPhysical Cell ID: '310'\n\tRX Channel: '5110'\n\tLTE Band: 'eutran-12'\n", cell: "Intrafrequency LTE Info\n" + Array.from({ length: 40 }, (_, i) => `\tCell [${i}]:\n\t\tPhysical Cell ID: '${100 + i}'\n\t\tRSRP: '-${90 + i}.0'\n`).join(''), sysprefs: '' }];
-		case 'bands': ME.cur = a.bands === 'any' ? ['any'] : a.bands.split('|'); return [0, { ok: true }];
+		case 'bands': ME.cur = a.bands === 'any' ? ['any'] : a.bands.split('|'); if (a.bands !== 'any') ME.trial = { t: Date.now() }; return [0, { ok: true, trial: a.bands !== 'any' }];
+		case 'trial_status': { if (!ME.trial) return [0, { state: 'idle' }]; const left = 180 - Math.floor((Date.now() - ME.trial.t) / 1000); return [0, ME.trial.end ? { state: ME.trial.end, what: 'bands' } : { state: 'running', what: 'bands', left, reg: left > 175 ? 'searching' : 'home', operator: 'Rogers', net: false }]; }
+		case 'trial_keep': ME.trial.end = 'kept'; return [0, { ok: true }];
+		case 'trial_back': ME.trial.end = 'back'; ME.cur = ['any']; return [0, { ok: true }];
 		case 'sms_list': return [0, { messages: ME.sms }];
 		case 'sms_send': ME.sms.push({ index: ME.sms.length + 10, sms: { sms: { content: { number: a.number, text: a.text }, properties: { state: 'sent', 'pdu-type': 'submit', timestamp: new Date().toISOString() } } } }); return [0, { ok: true }];
 		case 'sms_delete': ME.sms = ME.sms.filter(m => m.index !== a.index); return [0, { ok: true }];
@@ -336,22 +380,67 @@ function ubus(object, method, a) {
 		if (a.action === 'logout') { AGH.signed = false; return [0, { ok: true }]; }
 		if (!AGH.signed) return [0, { error: 'signin' }];
 		return aghCall(a.method, a.path, a.body);
-	case 'home-ui.soft_reset': PV.softreset = a; return [0, { ok: true, address: '192.168.1.1' }];
-	case 'home-ui.diagnose': if (a.action === 'start') { PV.diag = Date.now(); return [0, { started: true }]; }
-		if (PV.diag && Date.now() - PV.diag < 3500) return [0, { state: 'running' }];
-		return [0, { ok: !!PV.fixed, time: '2026-10-18 12:09:17', epoch: (Date.now() / 1000 | 0) - 2 * 86400, checks: [
-			{ level: 'ok', id: 'uplink', title: 'Connected through “wwan”', text: 'Address 192.168.2.98/24, upstream router 192.168.2.1.' },
-			PV.fixed ? { level: 'ok', id: 'ping', title: 'The internet answers', text: 'The router reaches 1.1.1.1 / 8.8.8.8.' } : { level: 'bad', id: 'ping', title: 'Nothing answers past this router', text: 'Neither the upstream router (192.168.2.1) nor the internet answers.', fix: 'ifup:wwan', fix_label: 'Reconnect' },
-			PV.fixed ? { level: 'ok', id: 'dns', title: 'Name lookups work', text: 'Website names are found.' } : { level: 'bad', id: 'dns_servers', title: 'The DNS servers set on the router don\'t answer', text: 'The router only asks: 1.2.3.4 5.6.7.8. None of them answers.', fix: 'dns_default', fix_label: 'Use normal DNS' },
-			{ level: 'warn', id: 'proton', title: 'Proton VPN is on but not connected', text: 'Sign in again on the VPN page, or turn it off.', fix: 'proton_off', fix_label: 'Turn off Proton VPN' },
-			PV.fixed ? null : { level: 'info', id: 'changed', title: 'Settings changed since the internet last worked (2026-10-19 08:10:12)', text: 'Changed: dhcp network', fix: 'goback', fix_label: 'Go back to working settings' }].filter(Boolean) }];
-	case 'home-ui.diag_fix': PV.fixed = true; return [0, { ok: true, message: 'Name lookups are back to OpenWrt\'s normal setup.' }];
-	case 'home-ui.guard_info': return [0, { enabled: PV.genabled !== false, auto_recover: PV.gauto !== false, wait: PV.gwait || 10, points: [{ id: '1792400000', when: '2026-10-19 05:33', uplink: 'wl0.1-sta0' }, { id: '1792300000', when: '2026-10-18 01:46', uplink: 'phy0-sta0' }],
+	case 'home-ui.soft_reset': PV.softreset = a; return [0, { ok: true, address: NET.address || '192.168.1.1' }];
+	case 'home-ui.diagnose': {
+		if (a.action === 'start') { PV.diag = Date.now(); return [0, { started: true }]; }
+		const F = PV.fixes || {}, ms = Date.now() - (PV.diag || 0);
+		const first = F.dns_default ? null : { level: 'bad', id: 'dns_servers', title: 'The DNS servers you chose don\'t answer', text: 'The router only asks: 1.2.3.4, 5.6.7.8. Others do answer.', fix: 'dns_default', fix_label: 'Use normal DNS', link: 'network/dns' };
+		if (PV.diag && ms < 3500) return [0, { state: 'running', step: 'Testing…', done: Math.floor(ms / 350), of: 14, checks: ms > 1500 && first ? [first] : [] }];
+		const bad = [NET.diag === 'portal' ? { level: 'bad', id: 'portal', title: 'A sign-in page is in the way', text: 'Like in a hotel or a café, this network wants you to sign in first.', url: 'http://portal.hotel/login' } : null,
+			F['newip:wwan'] === 'ok' ? null : { level: 'bad', id: 'ping', title: 'The upstream router ignores this router', text: 'It never answers, even though the connection is up with address 192.168.2.98.', fix: 'newip:wwan', fix_label: 'Get a new address' }, first].filter(Boolean);
+		const none = NET.diag === 'ok' || (!bad.length);
+		return [0, { ok: none, net: none ? 'online' : 'offline', took: 4, time: '2026-10-18 12:09:17', epoch: (Date.now() / 1000 | 0) - (NET.diag ? 0 : 2 * 86400),
+			tested: ['Connections', 'Internet line', 'From a home device\'s side (firewalls, DNS redirects)', 'Website names', 'Addresses for devices', 'The router itself'], skipped: none ? [] : ['Large packets, secure websites and IPv6: they need the internet first'],
+			checks: (none ? [] : bad).concat([{ level: 'ok', id: 'uplink', title: 'Your internet lines', text: 'wwan: works.' }, none ? { level: 'ok', id: 'dns', title: 'Website names are found', text: 'Asked: 192.168.2.1.' } : null,
+				{ level: 'warn', id: 'vpn_pv', title: 'The VPN “home” is on but not connected', text: 'Its server (203.0.113.9:51820) last answered 14 minutes ago.', fix: 'vpn_off', fix_label: 'Turn off the VPN', link: 'network/vpn' },
+				none ? null : { level: 'info', id: 'changed', title: 'Settings changed since the internet last worked (2026-10-19 08:10:12)', text: 'Changed: dhcp network', fix: 'goback', fix_label: 'Go back to working settings' }].filter(Boolean)) }];
+	}
+	case 'home-ui.diag_fix': {
+		if (a.id !== 'status') { PV.fixRun = { id: a.id, at: Date.now() }; return [0, { started: true }]; }
+		const r = PV.fixRun; if (!r) return [0, { state: 'idle' }]; if (Date.now() - r.at < 1200) return [0, { state: 'running' }];
+		PV.fixes = PV.fixes || {}; const no = r.id.startsWith('newip') && !PV.fixes[r.id]; PV.fixes[r.id] = no ? 'no' : 'ok';
+		if (no) return [0, { ok: true, helped: false, message: 'New address: 192.168.2.99. The internet still doesn\'t work, so that change was taken back.' }];
+		PV.fixes['newip:wwan'] = 'ok';
+		return [0, { ok: true, helped: true, message: 'Name lookups are back to normal. The internet works.' }];
+	}
+	case 'home-ui.outages': { const t = Date.now() / 1000 | 0; return [0, NET.noOutages || PV.noOutages ? { open: null, list: [] } : { open: null, list: [
+		{ start: t - 90000, end: t - 88200, state: 'offline', id: 'ping_provider', cause: 'Your provider has a problem', who: 'provider', changed: '' },
+		{ start: t - 400000, end: t - 399300, state: 'nodns', id: 'dns_servers', cause: 'The DNS servers you chose don\'t answer', who: 'router', changed: 'dhcp ' },
+		{ start: t - 900000, end: t - 899700, state: 'offline', id: 'nolink_wan', cause: 'No cable on “wan”', who: 'line', changed: '' }, { start: t - 1900000, end: t - 1899700, state: 'offline', id: '', cause: '', who: 'unknown', changed: '' }] }]; }
+	case 'home-ui.guard_info': return [0, { enabled: PV.genabled !== false, auto_recover: PV.gauto !== false, wait: PV.gwait || 10, points: (PV.points = PV.points || [{ id: '1792400000', uplink: 'wl0.1-sta0', why: 'auto', pinned: false }, { id: '1792300000', uplink: 'phy0-sta0', why: 'before installing AdGuard Home', pinned: true }, { id: '1791700000', uplink: 'wan', why: 'auto', pinned: false }]),
 		changed: 'dhcp network ', diff: "### dhcp\n+\toption noresolv '1'\n+\tlist server '1.2.3.4'\n### network\n-\toption peerdns '1'\n+\toption peerdns '0'", undo: !!ENV.RECOVERED, recovered_at: ENV.RECOVERED && !PV.gdismiss ? 1792430000 : undefined, now: Date.now() / 1000 | 0 }];
 	case 'home-ui.guard_set': if (a.enabled != null) PV.genabled = a.enabled; if (a.auto_recover != null) PV.gauto = a.auto_recover; if (a.wait) PV.gwait = a.wait; return [0, { ok: true }];
-	case 'home-ui.guard_action': if (a.action === 'dismiss') PV.gdismiss = true; return [0, a.action === 'save' ? { error: "the internet doesn't work right now" } : { ok: true }];
+	case 'home-ui.guard_action': if (a.action === 'dismiss') PV.gdismiss = true;
+		if (['pin', 'unpin', 'delete'].includes(a.action)) { PV.points = (PV.points || []).filter(p => a.action !== 'delete' || p.id !== a.id).map(p => p.id === a.id ? Object.assign({}, p, { pinned: a.action === 'pin' }) : p); return [0, { ok: true }]; }
+		if (a.action === 'restore') PV.restored = a; return [0, a.action === 'save' ? { error: "the internet doesn't work right now" } : { ok: true }];
 	case 'home-ui.security_info': return [0, { root_password: !ENV.NOPW, dropbear: true, upnp_installed: !!uci.upnpd, listening: 'tcp 0.0.0.0:22;tcp 0.0.0.0:80;' }];
 	case 'home-ui.upnp_status': return [0, { installed: !!uci.upnpd, luci_app: !!uci.upnpd, running: !!(uci.upnpd && uci.upnpd.config.enabled === '1'), leases: uci.upnpd && uci.upnpd.config.enabled === '1' ? [{ proto: 'UDP', ext: 3074, ip: '192.168.1.146', port: 3074, expires: 0, desc: 'Xbox' }] : [] }];
+	case 'home-ui.sysx': {
+		const X = PV.x = PV.x || { inst: { 'home-ui': 1, stunnel: 1, 'base-files': 0, busybox: 0, dnsmasq: 0, 'luci-base': 0, 'openssl-sftp-avahi-service-with-a-long-name': 0 } };
+		const FEED = { 'lighttpd-mod-wstunnel': 'Websocket tunneling module', stunnel: 'Stunnel is a program that allows you to encrypt arbitrary TCP connections inside SSL (Secure Sockets Layer) available on both Unix and Windows. Stunnel can allow you to secure non-SSL aware daemons and protocols (like POP, IMAP, LDAP, etc) by having Stunnel provide the encryption, requiring no changes to the daemon\'s code.',
+			'aria2-openssl': 'lightweight download utility (OpenSSL dependencies)', 'libopenssl-afalg': 'This package adds an engine that enables hardware acceleration through the AF_ALG kernel interface. See https://www.openssl.org/docs/man3.0/man5/config.html#Engine-Configuration-Module and https://openwrt.org/docs/techref/hardware/cryptographic.hardware.accelerators The engine_id is \'afalg\'', 'openssl-util': 'The OpenSSL Project is a collaborative effort to develop a robust, commercial-grade, full-featured, and Open Source toolkit. This package contains the OpenSSL command-line utility.' };
+		for (let i = 0; i < 14; i++) FEED['openssh-tool-' + i] = 'OpenSSH helper ' + i;
+		switch (a.action) {
+		case 'stat': return [0, { cpu: [Date.now() / 10 | 0, Date.now() / 14 | 0], cpus: 4, mem: { MemTotal: 1e9, MemFree: 4e8, MemAvailable: 6e8, Buffers: 1e7, Cached: 1e8, SwapTotal: 0, SwapFree: 0 }, load: [0.4, 0.3, 0.2], uptime: 499000, procs: 160, temps: [{ name: 'cpu0-thermal', path: 'thermal_zone0', temp: 61000 }, { name: 'ath12k_hwmon', path: 'hwmon3/temp1_input', temp: 72000 }] }];
+		case 'storage': return [0, { mounts: [{ device: '/dev/root', mount: '/rom', type: 'squashfs', size: 3e7, used: 3e7, avail: 0 }, { device: '/dev/mmcblk0p29', mount: '/overlay', type: 'f2fs', size: 5e8, used: 9e7, avail: 4e8 }, { device: '/dev/disk/by-uuid/0f3c9b1e-very-long-device-name-55aa', mount: '/mnt/a_drive_with_a_very_long_name_from_the_factory', type: 'ext4', size: 1e12, used: 4e11, avail: 6e11 }], overlay: '/dev/mmcblk0p29 f2fs' }];
+		case 'tables': return [0, { neigh: '192.168.1.50 dev br-lan lladdr 2e:27:39:c1:4d:46 REACHABLE\nfe80::1234:5678:9abc:def0 dev br-lan lladdr 2e:27:39:c1:4d:46 STALE', route: 'default via 192.168.2.1 dev wl0.1-sta0 proto static src 192.168.2.98 metric 20\n192.168.1.0/24 dev br-lan proto kernel scope link src 192.168.1.1', route6: 'fe80::/64 dev br-lan proto kernel metric 256 pref medium' }];
+		case 'services': return [0, { services: ['adguardhome', 'cron', 'dnsmasq', 'dropbear', 'firewall', 'network', 'rpcd', 'stunnel', 'sysntpd', 'a-service-with-a-really-long-name-inside'].map((n, i) => ({ name: n, enabled: i !== 0, running: i % 3 !== 0, kind: 'procd' })) }];
+		case 'service': return [0, { ok: true }];
+		case 'cron-get': return [0, { text: '* * * * * /usr/bin/uplink-watchdog\n* * * * * /usr/libexec/home-ui/plus watch >/dev/null 2>&1\n0 4 * * 1 reboot', enabled: true }];
+		case 'night-get': return [0, { enabled: false, off: '23:00', on: '07:00', now: false }];
+		case 'leds': return [0, { leds: [{ name: 'green:status', brightness: 255, max: 255, trigger: 'default-on', triggers: ['none', 'timer', 'default-on', 'heartbeat', 'netdev'], section: '' }, { name: 'blue:wan-with-a-long-name', brightness: 0, max: 255, trigger: 'none', triggers: ['none', 'timer', 'default-on', 'heartbeat', 'netdev'], section: '' }], night: false }];
+		case 'pkg-list': return [0, { manager: 'apk', packages: Object.keys(X.inst).map(n => ({ name: n, version: '1.0-r1', user: !!X.inst[n] })) }];
+		case 'pkg-search': return [0, { packages: Object.keys(FEED).filter(n => (n + FEED[n]).toLowerCase().includes((a.text || '').toLowerCase())).map(n => ({ name: n, version: '3.5.10-r1', description: FEED[n] })) }];
+		case 'pkg-upgradable': return [0, { core: ['busybox', 'base-files', 'apk-mbedtls', 'ath12k-firmware-qcn9274'], packages: ['apk-mbedtls', 'ath12k-firmware-qcn9274', 'base-files', 'bluez-libs', 'bluez-utils', 'busybox'].map(n => ({ name: n, version: '5.88-r1' })) }];
+		case 'pkg': X.job = { at: Date.now(), a: a.trigger, n: (a.names || '').split(' ').filter(Boolean) }; return [0, { started: true }];
+		case 'pkg-status': { const J = X.job; if (!J) return [0, { state: 'idle' }]; if (Date.now() - J.at < 2000) return [0, { state: 'running', message: `Installing ${J.n}…`, log: '' }];
+			if (NET.pkg === 'kmod') return [0, { state: 'failed', help: 'system/updates', message: 'It needs kmod-wireguard, a part of the kernel. That must match your firmware exactly, and the package servers have none that does. Update OpenWrt first. If you build the firmware yourself, add it to your build.', log: 'ERROR: unable to select packages:\n  kmod-wireguard (no such package):\n    required by: wireguard-tools-1.0.20260223-r5[kmod-wireguard]' }];
+			if (NET.pkg === 'net') return [0, { state: 'failed', message: 'It didn\'t work. The package server can\'t be reached. Is the router online?' }];
+			for (const n of J.n) if (J.a === 'remove') delete X.inst[n]; else X.inst[n] = 1;
+			return [0, { state: 'done', message: NET.pkg === 'note' ? 'openssl-util-3.5.10-r1.post-install: script exited with error 1' : '' }]; }
+		default: return [0, { state: 'idle' }];
+		}
+	}
 	case 'home-ui.pkg_install': PV.pkg = Date.now(); return [0, { started: true }];
 	case 'home-ui.pkg_status': if (PV.pkg && Date.now() - PV.pkg > 3000) { uci.upnpd = { config: { '.type': 'upnpd', enabled: '0', secure_mode: '1', internal_iface: 'lan' } }; return [0, { state: 'done', message: 'Installed' }]; } return [0, PV.pkg ? { state: 'running', message: 'Installing…' } : { state: 'idle' }];
 	case 'home-ui.info': return [0, { version: '1.3.0', board: BOARD, hostname: uci.system.cfg20.hostname, led: BOARD.includes('cbe') ? 'cbe' : 'sbe', modem: BOARD.includes('cbe'), lpac: true, adguard: true, tailscale: true, wireguard: true, modemmanager: true, doh: false, luci: true, protonvpn: true, protonvpn_login: true }];
@@ -360,8 +449,7 @@ function ubus(object, method, a) {
 		if (a.action === 'set') { TS.routes = (a.routes ? a.routes.split(',') : []).concat(a.exit_node ? ['0.0.0.0/0'] : []); return [0, { ok: true }]; }
 		if (a.action === 'up') return [0, { ok: true, login_url: '' }];
 		return [0, { ok: true }];
-	case 'home-ui.online': return [0, { online: true, device: 'wwan0', via_modem: true, latency: '38.4' }];
-	case 'home-ui.neigh': return [0, { neigh: Object.entries(clients).map(([m, c]) => `${c.ip} dev br-lan lladdr ${m} ${c.wired && c.name === 'nas' ? 'STALE' : 'REACHABLE'}`).join('\n') + '\n10.181.44.13 dev wwan0 lladdr 11:22:33:44:55:66 REACHABLE' + ((PLUS.forgot || []).includes('7a:11:22:33:44:55') ? '' : '\n192.168.1.77 dev br-lan lladdr 7a:11:22:33:44:55 STALE'), fdb_ok: true, fdb: Object.entries(clients).filter(([, c]) => c.wired && c.name !== 'nas').map(([m]) => m).join('\n') }];
+	case 'home-ui.neigh': return [0, { alive: NET.alive || '', neigh: (NET.more || '') + Object.entries(clients).map(([m, c]) => `${c.ip} dev br-lan lladdr ${m} ${c.wired && c.name === 'nas' ? 'STALE' : 'REACHABLE'}`).join('\n') + (NET.strays || []).filter(x => !(PLUS.forgot || []).includes(x.mac)).map(x => `\nfe80::${x.mac.slice(-5)} dev br-lan lladdr ${x.mac} STALE`).join('') + '\n10.181.44.13 dev wwan0 lladdr 11:22:33:44:55:66 REACHABLE' + ((PLUS.forgot || []).includes('7a:11:22:33:44:55') ? '' : '\n192.168.1.77 dev br-lan lladdr 7a:11:22:33:44:55 STALE'), fdb_ok: true, fdb: Object.entries(clients).filter(([, c]) => c.wired && c.name !== 'nas').map(([m]) => m).join('\n') }];
 	case 'home-ui.modem_status': if (ENV.SIMPLE_MODEM) return [0, { simple: { carrier: 'Example Mobile', state: 'connected', tech: 'lte', quality: 64, registration: 'home', lte: { rsrp: -95, rsrq: -11, sinr: 12.4 }, ip: '10.20.30.40', imei: '350000000000001', model: 'EM7455' } }];
 		/* falls through */
 	case 'home-ui.modem_status__mm': return [0, {
@@ -395,8 +483,8 @@ function ubus(object, method, a) {
 	case 'network.wireless.status': return [6];
 	case 'unused.network.wireless.status': { const w = wirelessStatus(); for (const r of Object.values(w)) for (const i of r.interfaces) delete i.iwinfo; return [0, w]; }
 	case 'home-ui.wifi_info': { const w = wirelessStatus(); const o = {}; for (const r of Object.values(w)) for (const i of r.interfaces) { const iw = i.iwinfo; const width = (r.config.htmode || '').replace(/\D/g, ''); o[i.ifname] = `Interface ${i.ifname}\n\tifindex 9\n\ttype AP\n\tssid ${i.config.ssid}\n\tchannel ${iw.channel} (${iw.frequency} MHz), width: ${width} MHz, center1: ${iw.frequency} MHz\n\ttxpower ${iw.txpower}.00 dBm`; } const st = wirelessStatus(); for (const r of Object.values(st)) for (const i of r.interfaces) delete i.iwinfo; return [0, { status: st, iw: o }]; }
-	case 'luci-rpc.getDHCPLeases': return [0, { dhcp_leases: Object.entries(clients).filter(([, c]) => c.name !== 'nas').map(([m, c]) => ({ macaddr: m, ipaddr: c.ip, hostname: c.name, expires: 30000 })), dhcp6_leases: [] }];
-	case 'luci-rpc.getHostHints': { const o = {}; for (const [m, c] of Object.entries(clients)) o[m.toUpperCase()] = { ipaddrs: [c.ip], name: c.name }; return [0, o]; }
+	case 'luci-rpc.getDHCPLeases': return [0, { dhcp_leases: Object.entries(clients).filter(([, c]) => c.name !== 'nas' && !c.nolease).map(([m, c]) => ({ macaddr: m, ipaddr: c.ip, hostname: c.name, expires: 30000 })).concat((NET.strays || []).filter(x => x.ip && !(PLUS.forgot || []).includes(x.mac)).map(x => ({ macaddr: x.mac, ipaddr: x.ip, hostname: x.name, expires: 9000 }))), dhcp6_leases: [] }];
+	case 'luci-rpc.getHostHints': { const o = {}; for (const [m, c] of Object.entries(clients)) o[m.toUpperCase()] = { ipaddrs: [c.ip], name: c.name }; for (const x of NET.strays || []) if (x.name) o[x.mac.toUpperCase()] = { ipaddrs: [], name: x.name }; return [0, o]; }
 	case 'luci-rpc.getNetworkDevices': return [0, { eth0: {}, lan1: {}, lan2: {}, lan3: {}, 'br-lan': {}, wwan0: {}, lo: {} }];
 	case 'iwinfo.assoclist': {
 		const r = +((a.device.match(/wl(\d)/) || [])[1]);
@@ -425,6 +513,9 @@ const NOW = () => Math.floor(Date.now() / 1000);
 const PLUS = { mesh: false };
 function hist(base) { const t = NOW() - NOW() % 3600, p = []; let rx = 0, tx = 0; for (let i = 168; i >= 0; i--) { const h = (t / 3600 - i) % 24; const k = h >= 18 && h <= 23 ? 3 : h >= 1 && h <= 6 ? 0.1 : 1; rx += base * k * (0.5 + Math.random()); tx += base * 0.1 * k; p.push([t - i * 3600, rx, tx]); } return p; }
 function plus(a) {
+	if (a.action === 'phones') return { phones: PV.phones || (PV.phones = [{ id: '8891fb3c', name: 'Google Pixel 9' }]) };
+	if (a.action === 'phone-remove') { PV.phones = (PV.phones || []).filter(p => p.id !== a.a); return { ok: true }; }
+	if (a.action === 'phone-test') return { ok: true };
 	switch (a.action) {
 	case 'screentime': return { devices: [{ mac: 'de:ad:be:ef:00:07', name: 'Emma-tablet', limit: 120, used: 47 }, { mac: 'a4:c3:f0:11:22:33', name: 'Phone', limit: 0, used: 95 }] };
 	case 'conns': return { conns: [
@@ -446,6 +537,7 @@ function plus(a) {
 	case 'forget': {	// 3.2.6: lease, saved name and the device's own rules
 		const ms = String(a.a || '').toLowerCase().split(/[\s,]+/).filter(Boolean);
 		if (!ms.length || ms.some(m => !/^([0-9a-f]{2}:){5}[0-9a-f]{2}$/.test(m))) return { error: 'not a device address' };
+		if (NET.breaks === 'forget') return { ok: true };
 		for (const m of ms) { delete clients[m]; PLUS.forgot = (PLUS.forgot || []).concat(m); }
 		for (const [k, v] of Object.entries(uci.dhcp || {})) if (v['.type'] === 'host' && String(v.mac || '').toLowerCase().split(' ').some(x => ms.includes(x))) delete uci.dhcp[k];
 		for (const [k, v] of Object.entries(uci.firewall || {})) if (v['.type'] === 'rule' && /^(Pause internet|Time limit|Boost:)/.test(v.name || '') && [].concat(v.src_mac || []).every(x => ms.includes(String(x).toLowerCase()))) delete uci.firewall[k];
@@ -472,6 +564,6 @@ function load(txt) {
 		Object.assign(uci, o.uci); Object.assign(PV, o.PV); Object.assign(PLUS, o.PLUS);
 	} catch (e) { }
 }
-const api = { ubus, SID, uci, dump, load };
+const api = { ubus, SID, uci, NET, WATCH, PV, clients, dump, load };
 if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.MockRouter = api;
 })(typeof window !== 'undefined' ? window : globalThis);

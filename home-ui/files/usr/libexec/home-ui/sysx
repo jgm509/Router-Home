@@ -13,9 +13,7 @@
 #   sysx pkg <install|remove|update|upgrade> [names]     (run as a job)
 #   sysx leds | led-set <name> <trigger> [brightness] [persist 0|1]
 #   sysx night <off|on> | night-get | night-set <on 0|1> <off HH:MM> <on HH:MM>
-RUN=/tmp/home-ui
-mkdir -p "$RUN"
-have() { command -v "$1" >/dev/null 2>&1; }
+. /usr/share/home-ui/lib.sh
 esc() { printf '%s' "$1" | awk 'BEGIN{ORS=""} {gsub(/\\/,"\\\\"); gsub(/"/,"\\\""); gsub(/\t/,"\\t"); gsub(/\r/,""); gsub(/[\001-\037]/,""); if (NR>1) printf "\\n"; print}'; }
 CRON=${CRON:-/etc/crontabs/root}
 LEDS=${LEDS:-/sys/class/leds}
@@ -166,7 +164,8 @@ pkg-search)
 	printf ']}\n'
 	;;
 pkg-upgradable)
-	printf '{"packages":['
+	{ if have apk; then apk list --upgradable 2>/dev/null | awk '{sub(/-[0-9][^-]*(-r[0-9]+)?$/, "", $1); print $1}'; else opkg list-upgradable 2>/dev/null | cut -d' ' -f1; fi; } | fw_core > "$RUN/pkgs.core"
+	printf '{"core":[%s],"packages":[' "$(awk '{printf "%s\"%s\"", (c++?",":""), $1}' "$RUN/pkgs.core")"
 	if have apk; then
 		apk list --upgradable 2>/dev/null | head -n 200 | awk '{n=$1; sub(/-[0-9][^-]*(-r[0-9]+)?$/,"",n); v=substr($1,length(n)+2); o=$NF; gsub(/[\]\[]/,"",o); sub(/.*: */,"",o); printf "%s{\"name\":\"%s\",\"version\":\"%s\"}", (c++?",":""), n, v}'
 	else
@@ -178,27 +177,62 @@ pkg)
 	a="$2"; shift 2
 	for p in "$@"; do case "$p" in ''|-*|*[!A-Za-z0-9._+-]*) echo '{"state":"failed","message":"bad package name"}' > "$RUN/pkgx.json"; exit 0 ;; esac; done
 	log=/tmp/home-ui-pkgx.log; : > "$log"
-	say() { printf '{"state":"%s","action":"%s","message":"%s","log":"%s"}\n' "$1" "$a" "$(esc "$2")" "$(esc "$(tail -n 12 "$log")")" > "$RUN/pkgx.$3"; }
+	say() { printf '{"state":"%s","action":"%s","message":"%s","help":"%s","log":"%s"}\n' "$1" "$a" "$(esc "$2")" "$4" "$(esc "$(tail -n 14 "$log")")" > "$RUN/pkgx.n"; mv "$RUN/pkgx.n" "$RUN/pkgx.$3"; }
+	stop() { say failed "$1" json "$2"; rm -f "$RUN/pkgx.progress"; logger -t home-ui "packages: $a not done: $1"; exit 0; }
 	say running "Working…" progress
-	if have apk; then
+	APK=""; have apk && APK=1
+	BORROW=""; WORLD=/etc/apk/world; [ -n "$APKW" ] && WORLD="$APKW"
+	[ "$a" = remove ] || { dns_borrow && { BORROW=1; echo "(the router's own name lookups don't work: using 1.1.1.1 for this)" >> "$log"; }; }
+	[ $APK ] && cp "$WORLD" "$RUN/world.before" 2>/dev/null
+	case "$a" in install|upgrade)
+		say running "Getting the package lists…" progress
+		if [ $APK ]; then apk update; else opkg update; fi >>"$log" 2>&1
+		x="$(for p in "$@"; do echo "$p"; done | fw_core | tr '\n' ' ' | sed 's/ $//')"
+		[ "$a" = upgrade ] && [ -n "$x" ] && stop "$x is a part of the firmware. Updating it alone can stop the router from starting. Update OpenWrt instead: that updates everything together." system/updates
+		# look first: would this also replace parts of the firmware?
+		if [ $APK ]; then
+			# apps whose install once broke off stay on apk's list, and it would now install them along with this one
+			for x in $(apk add -s "$@" 2>/dev/null | sed -n 's/^([0-9]*\/[0-9]*) Installing \([^ ]*\) .*/\1/p'); do
+				case " $* " in *" $x "*) continue ;; esac
+				grep -qx "$x" "$WORLD" 2>/dev/null && { grep -vx "$x" "$WORLD" > "$RUN/world.n"; cat "$RUN/world.n" > "$WORLD"; echo "($x was never fully installed: taken off the list)" >> "$log"; }
+			done
+			cp "$WORLD" "$RUN/world.before" 2>/dev/null
+			x="$(apk add -s $([ "$a" = upgrade ] && echo -u) "$@" 2>/dev/null | sed -n 's/^([0-9]*\/[0-9]*) \(Upgrading\|Downgrading\|Replacing\|Purging\) \([^ ]*\) .*/\2/p' | fw_core)"
+			if [ -n "$x" ]; then n="$(echo "$x" | wc -l)"; stop "It would also replace $n part$([ "$n" = 1 ] || echo s) of the firmware ($(echo "$x" | head -n 3 | tr '\n' ' ' | sed 's/ $//; s/ /, /g')$([ "$n" -gt 3 ] && echo ' …')). Mixing two system versions can stop the router from starting. Update OpenWrt first, then try again." system/updates; fi
+		fi ;;
+	esac
+	run() {
+		if [ $APK ]; then case "$a" in update) apk update ;; install) apk add "$@" ;; remove) apk del "$@" ;; upgrade) apk add -u "$@" ;; esac
+		else case "$a" in update) opkg update ;; install) opkg install "$@" ;; remove) opkg remove "$@" ;; upgrade) opkg upgrade "$@" ;; esac; fi
+	}
+	good() {	# did it do what was asked? The exit code also complains about small scripts and older problems
+		local p
 		case "$a" in
-		update) apk update >>"$log" 2>&1 ;;
-		install) apk update >>"$log" 2>&1; say running "Installing $*…" progress; apk add "$@" >>"$log" 2>&1 ;;
-		remove) apk del "$@" >>"$log" 2>&1 ;;
-		upgrade) apk update >>"$log" 2>&1; say running "Updating $*…" progress; apk add -u "$@" >>"$log" 2>&1 ;;
+		install) for p in "$@"; do pkg_has "$p" || return 1; done ;;
+		remove) for p in "$@"; do pkg_has "$p" && return 1; done; return 0 ;;
+		upgrade) for p in "$@"; do pkg_has "$p" || return 1; if [ $APK ]; then [ -z "$(apk list --upgradable "$p" 2>/dev/null)" ] || return 1; else [ $rc = 0 ] || return 1; fi; done ;;
+		*) [ $rc = 0 ] ;;
 		esac
-	else
-		case "$a" in
-		update) opkg update >>"$log" 2>&1 ;;
-		install) opkg update >>"$log" 2>&1; say running "Installing $*…" progress; opkg install "$@" >>"$log" 2>&1 ;;
-		remove) opkg remove "$@" >>"$log" 2>&1 ;;
-		upgrade) opkg update >>"$log" 2>&1; say running "Updating $*…" progress; opkg upgrade "$@" >>"$log" 2>&1 ;;
-		esac
+	}
+	case "$a" in install) x=Installing ;; upgrade) x=Updating ;; remove) x=Removing ;; *) x="" ;; esac
+	[ -n "$x" ] && say running "$x $*…" progress
+	last="$log.last"; run "$@" > "$last" 2>&1; rc=$?; cat "$last" >> "$log"
+	# a download that broke off: once more, with fresh lists
+	if ! good "$@" && [ "$a" != remove ] && pkg_net "$last" && [ -z "$(pkg_kmod "$last")" ]; then
+		say running "The download broke off. Trying again…" progress; sleep "${WAIT:-4}"
+		[ "$a" = update ] || { if [ $APK ]; then apk update; else opkg update; fi >>"$log" 2>&1; }
+		run "$@" > "$last" 2>&1; rc=$?; cat "$last" >> "$log"
 	fi
-	rc=$?
 	rm -f /tmp/luci-indexcache* /tmp/luci-modulecache 2>/dev/null
-	[ $rc = 0 ] && say done "Done" json || say failed "It didn't work. Is the router online?" json
-	rm -f "$RUN/pkgx.progress"
+	if good "$@"; then note=""; [ $rc = 0 ] || note="$(pkg_why "$last")"
+		[ -n "$BORROW" ] && note="${note:+$note }The router can't look up website names for itself, so another DNS server was used for this. The Connection check shows why."
+		say done "$note" json
+	else
+		# not installed: off apk's list too, or it comes along with the next app
+		[ "$a" = install ] && [ $APK ] && ! good "$@" && [ -s "$RUN/world.before" ] && cat "$RUN/world.before" > "$WORLD"
+		x=""; if [ -n "$(pkg_kmod "$last")" ]; then x=system/updates; elif pkg_net "$last"; then x=network/check; fi
+		say failed "$(pkg_why "$last")" json "$x"; fi
+	rm -f "$RUN/pkgx.progress" "$last"
 	logger -t home-ui "packages: $a $* (rc $rc)"
 	;;
 

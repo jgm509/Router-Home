@@ -1,0 +1,105 @@
+#!/bin/sh
+# Router Home: alerts to the Router Home app, away from home too.
+# The app makes a channel name and a key (random numbers, like an SSH key) and hands both over through SSH. The router
+# sends to that channel on an ntfy server. Every message is encrypted with the key, so the server can't read it.
+#   phones add            one line on stdin: <name>|<server>|<channel>|<key: 64 hex digits>; prints the phone's id
+#   phones list           JSON, without channels and keys
+#   phones remove <id|channel>
+#   phones send <title> <text>   to every phone; exit 1 when none is set up
+#   phones beat [now]     a sign of life every 30 minutes: when it stops, the app says so
+#   phones test [id]
+# One line per phone in /etc/home-ui/phones (only root can read it): id|name|server|channel|key
+#
+# Message: "rh1:" nonce(16 bytes) tag(32 bytes) text, all in hex. Encrypted with HMAC-SHA256 as a counter-mode key
+# stream, then authenticated with HMAC-SHA256 (encrypt-then-MAC, two keys made from the shared one). OpenWrt comes
+# without openssl; sha256sum is always there.
+. /usr/share/home-ui/lib.sh
+P="${PHONES:-/etc/home-ui/phones}"
+
+# ---------- encryption ----------
+raw() {	# hex on stdin -> bytes on stdout. printf is part of the shell, so keys never show up in the list of programs
+	local h o; read -r h
+	while [ -n "$h" ]; do
+		o="$(printf '%.120s' "$h")"; h="${h#"$o"}"
+		printf "$(echo "$o" | sed 's/../& /g' | { read -r a; for b in $a; do b=$((0x$b)); printf '\\%d%d%d' $((b >> 6)) $((b >> 3 & 7)) $((b & 7)); done; })"
+	done
+}
+hex() { hexdump -v -e '1/1 "%02x"'; }
+sha() { raw | sha256sum | cut -c1-64; }
+pad() {	# <key: 64 hex digits> <54|92 as a number>: key xor ipad/opad, 64 bytes
+	local k="$1" o="" b
+	while [ -n "$k" ]; do b="${k%"${k#??}"}"; k="${k#??}"; o="$o$(printf '%02x' $((0x$b ^ $2)))"; done
+	while [ ${#o} -lt 128 ]; do o="$o$(printf '%02x' "$2")"; done
+	echo "$o"
+}
+# the pads of a key are used many times: prepared once, "inner outer"
+prep() { echo "$(pad "$1" 54) $(pad "$1" 92)"; }
+hmac() {	# <inner> <outer> <message in hex>
+	local i; i="$(echo "$1$3" | sha)"; echo "$2$i" | sha
+}
+seal() {	# <key> ; text on stdin
+	local k n pt ct="" s i=0 a b e m
+	k="$(prep "$1")"; e="$(prep "$(hmac $k 656e63)")"; m="$(prep "$(hmac $k 6d6163)")"	# "enc" and "mac"
+	n="$(head -c 16 /dev/urandom | hex)"; pt="$(hex)"
+	while [ -n "$pt" ]; do
+		s="$(hmac $e "$n$(printf '%08x' $i)")"; i=$((i + 1))
+		while [ -n "$s" ] && [ -n "$pt" ]; do
+			a="${pt%"${pt#??}"}"; pt="${pt#??}"; b="${s%"${s#??}"}"; s="${s#??}"
+			ct="$ct$(printf '%02x' $((0x$a ^ 0x$b)))"
+		done
+	done
+	echo "rh1:$n$(hmac $m "$n$ct")$ct"
+}
+
+# ---------- sending ----------
+status() {	# how things are, sent along with everything
+	local d
+	d="$( { ip -4 neigh show 2>/dev/null | awk '/lladdr/ && /REACHABLE|STALE|DELAY|PROBE|PERMANENT/ {for (i = 1; i < NF; i++) if ($i == "lladdr") print $3, $(i + 1)}'; } | grep -v "^$(uplink_dev) " | cut -d' ' -f2 | sort -u | wc -l)"
+	printf '"at":%s,"host":"%s","devices":%s,"up":%s' "$(date +%s)" "$(jesc "$(uci -q get system.@system[0].hostname)")" "${d:-0}" "$(cut -d. -f1 /proc/uptime)"
+}
+uplink_dev() { ip route show default 2>/dev/null | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -n1; }
+post() {	# <server> <channel> <key> <priority> ; JSON on stdin
+	local m; m="$(seal "$3")"
+	t 25 uclient-fetch -q -T 20 -O /dev/null --post-data="$m" "$1/$2?priority=$4" 2>/dev/null
+}
+each() {	# <priority> <json> [id]: true when at least one got it
+	local i nm srv ch k r=1
+	[ -s "$P" ] || return 1
+	while IFS='|' read -r i nm srv ch k; do
+		[ -n "$k" ] || continue
+		[ -z "$3" ] || [ "$3" = "$i" ] || continue
+		printf '%s' "$2" | post "$srv" "$ch" "$k" "$1" && r=0
+	done < "$P"
+	return $r
+}
+cut_to() { printf '%s' "$1" | cut -c1-"$2"; }
+
+case "$1" in
+add)
+	IFS='|' read -r nm srv ch k || :
+	case "$srv" in https://*|http://*) ;; *) err_="bad server" ;; esac
+	case "$srv$ch" in *[!A-Za-z0-9:/._-]*) err_="bad channel" ;; esac
+	[ ${#ch} -ge 20 ] || err_="bad channel"
+	case "$k" in *[!0-9a-f]*) err_="bad key" ;; esac; [ ${#k} = 64 ] || err_="bad key"
+	[ -z "$err_" ] || { echo "$err_" >&2; exit 1; }
+	nm="$(printf '%s' "$nm" | tr -d '|"\\\r\n' | cut -c1-40)"; id="$(printf '%s' "$ch" | sha256sum | cut -c1-8)"
+	mkdir -p "${P%/*}"; umask 077
+	{ [ -f "$P" ] && grep -vF "|$ch|" "$P"; echo "$id|${nm:-Phone}|${srv%/}|$ch|$k"; } > "$P.n" && mv "$P.n" "$P"
+	chmod 600 "$P"
+	[ -x /usr/libexec/home-ui/plus ] && /usr/libexec/home-ui/plus phones-on >/dev/null 2>&1
+	logger -t home-ui "alerts go to the phone “${nm:-Phone}” now"
+	echo "$id" ;;
+remove)
+	[ -n "$2" ] && [ -f "$P" ] || exit 0
+	umask 077; awk -F'|' -v x="$2" '$1 != x && $4 != x' "$P" > "$P.n" && mv "$P.n" "$P"; [ -s "$P" ] || rm -f "$P" ;;
+list)
+	printf '{"phones":['; [ -f "$P" ] && awk -F'|' '{printf "%s{\"id\":\"%s\",\"name\":\"%s\"}", (c++ ? "," : ""), $1, $2}' "$P"; echo ']}' ;;
+send) each 4 "$(printf '{"t":"alert","title":"%s","text":"%s",%s}' "$(jesc "$(cut_to "$2" 120)")" "$(jesc "$(cut_to "$3" 700)")" "$(status)")" ;;
+test) each 4 "$(printf '{"t":"test","title":"%s","text":"%s",%s}' "It works" "Alerts from this router arrive on this phone." "$(status)")" "$2" ;;
+beat)
+	[ -s "$P" ] || exit 0
+	# not every router in the world in the same minute: each has its own
+	[ "$2" = now ] || { x="$(head -c 8 "$P")"; [ $(( $(date +%s) / 60 % 30 )) = $(( 0x$x % 30 )) ] || exit 0; }
+	each 1 "$(printf '{"t":"beat",%s}' "$(status)")" ;;
+*) sed -n '2,12p' "$0"; exit 1 ;;
+esac

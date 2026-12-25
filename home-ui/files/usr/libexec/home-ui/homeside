@@ -1,0 +1,89 @@
+#!/bin/sh
+# Router Home: can home devices get out? That the router itself is online doesn't prove it: a leftover DNS
+# redirect or a second firewall can cut off the whole house while the router is fine.
+#   homeside ok      exit 1 only when something surely stops home devices (the guard asks this)
+#   homeside check   what stops them, one line each: level|id|title|text|fix|fix label
+. /usr/share/home-ui/lib.sh
+JOBS=${JOBS:-/usr/libexec/home-ui}
+CT=${CT:-/proc/net/nf_conntrack}
+LAN="$(lan_dev)"; LIP="$(lan_ip)"
+
+# a home device's address: one that is really there, else one that could be
+client() {
+	local c
+	c="$(ip -4 neigh show dev "$1" 2>/dev/null | awk '/REACHABLE|DELAY|STALE/ {print $1; exit}')"
+	[ -n "$c" ] || c="${2%.*}.$(( ${2##*.} == 250 ? 249 : 250 ))"
+	echo "$c"
+}
+# home devices have live connections to the internet right now: proof that they get out
+proof() {
+	local max n
+	max="$(cat /proc/sys/net/netfilter/nf_conntrack_tcp_timeout_established 2>/dev/null)"; max="${max:-7440}"
+	n="$(awk -v m="$((max - 90))" -v pre="${LIP%.*}." '
+		$3 == "tcp" && $5 + 0 > m && /ESTABLISHED/ && !/UNREPLIED/ { s = $7; d = $8; sub(/^src=/, "", s); sub(/^dst=/, "", d)
+			if (index(s, pre) == 1 && d !~ /^(10\.|127\.|192\.168\.|169\.254\.|172\.(1[6-9]|2[0-9]|3[01])\.)/) n++ } END { print n + 0 }' "$CT" 2>/dev/null)"
+	[ "${n:-0}" -ge 2 ]
+}
+# the program that made a firewall table: table name -> what to call it, and its app id
+table_app() {
+	case "$1" in
+	*docker*|*DOCKER*) echo docker ;; *banIP*|*banip*) echo banip ;; *crowdsec*) echo crowdsec ;; *geoip*) echo geoip ;; *nds*|*opennds*|*ndsctl*) echo opennds ;;
+	*nodogsplash*) echo nodogsplash ;; *uspot*) echo uspot ;; *pbr*) echo pbr ;; *mwan3*) echo mwan3 ;; *fail2ban*) echo fail2ban ;; *burrow*|*protonvpn*) echo burrow ;;
+	*tailscale*|*ts-*) echo tailscale ;; *netbird*) echo netbird ;; *snort*) echo snort ;; *adblock*) echo adblock ;;
+	"ip filter"*) [ -x "$INITD/dockerd" ] && echo docker ;;
+	esac
+}
+installed() { local s; for s in $(app_by 1 "$1" | cut -d'|' -f4); do [ -x "$INITD/$s" ] && return 0; done; return 1; }
+say() { echo "$1|$2|$3|$4|$5|$6"; }
+
+run() {
+	local cl od r w tb ch cm app name rip rport who bad=0 tgt
+	[ -n "$LIP" ] && [ -d "/sys/class/net/$LAN" ] || return 0
+	cl="$(client "$LAN" "$LIP")"
+	# 1. the way out: which device would a packet from a home device leave by?
+	od="$(ip route get 1.1.1.1 from "$cl" iif "$LAN" 2>/dev/null | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -n1)"
+	[ "$od" = "$LAN" ] && od=""
+	if [ -n "$od" ]; then
+		r="$("$JOBS/fwsim" forward "$LAN" "$od" "$cl" 1.1.1.1 tcp 443)"
+		case "$r" in drop*)
+			tb="$(echo "$r" | cut -d'|' -f2)"; ch="$(echo "$r" | cut -d'|' -f3)"; cm="$(echo "$r" | cut -d'|' -f4 | cut -c1-90)"
+			if ! proof; then
+				bad=1
+				case "$tb" in
+				"inet fw4") : ;;	# the settings page's own firewall: "diagnose" says what is missing there
+				*)
+					app="$(table_app "$tb $ch")"; name="$(app_name "$app")"
+					if [ -n "$app" ] && installed "$app"; then
+						say bad fw_other "$name blocks your home devices" "Its firewall (table “$tb”) drops everything it doesn't know, so home devices can't reach the internet. The router itself is fine." "app_off:$app" "Turn off $name"
+					else
+						say bad fw_other "A second firewall blocks your home devices" "The table “$tb” drops their traffic (${cm:-chain $ch}). It isn't OpenWrt's own${name:+; it looks like $name, which isn't installed any more}." "table_off:$(echo "$tb" | tr ' ' ':')" "Remove that table until the next restart"
+					fi ;;
+				esac
+			fi ;;
+		esac
+	fi
+	# 2. names: where do lookups from home devices really go?
+	r="$("$JOBS/fwsim" nat "$LAN" "$cl" "$LIP" udp 53)"
+	case "$r" in
+	redirect*)
+		rip="$(echo "$r" | cut -d'|' -f2)"; rport="$(echo "$r" | cut -d'|' -f3)"; tb="$(echo "$r" | cut -d'|' -f4)"; cm="$(echo "$r" | cut -d'|' -f6 | cut -c1-90)"
+		tgt="${rip:-$LIP}"
+		if ! dns_ask "$tgt" "$rport"; then
+			bad=1; who="$(port_owner "$rport" udp)"
+			if [ "$DNS_WHY" = silent ]; then
+				say bad dns_redirect "Lookups from home devices go to a dead end" "A firewall rule sends them to ${rip:-port}${rip:+:}$([ -n "$rip" ] || echo ' ')$rport, where ${who:-nothing} $([ -n "$who" ] && echo "doesn't answer" || echo answers). The rule may be left over from an app you removed (${cm:-table $tb})." dns_redirect "Remove that rule"
+			else
+				say bad dns_redirect_fail "${who:-The DNS app} can't look up names for home devices" "A firewall rule sends their lookups to port $rport. $([ "$DNS_WHY" = refused ] && echo "It refuses them." || echo "It answers, but gets no answer itself.")" dns_redirect "Remove that rule"
+			fi
+		fi ;;
+	*)
+		r="$("$JOBS/fwsim" input "$LAN" "$cl" "$LIP" udp 53)"
+		case "$r" in drop*) proof || { bad=1; say bad dns_blocked "Home devices may not ask the router for names" "The firewall refuses their lookups ($(echo "$r" | cut -d'|' -f2,4 | tr '|' ' ' | cut -c1-90))." fw_input "Allow it"; } ;; esac ;;
+	esac
+	return $bad
+}
+case "$1" in
+ok) run >/dev/null ;;
+check) run ;;
+*) sed -n '2,6p' "$0"; exit 1 ;;
+esac

@@ -478,7 +478,7 @@ body { font-size: 15.5px; }
 a.card { display: block; color: inherit; text-decoration: none; }
 
 /* list of cards (radios, clients, interfaces) */
-.cards { display: grid; gap: 10px; }
+.cards { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
 .citem { display: flex; align-items: center; gap: 12px; background: var(--surface); border-radius: var(--radius); box-shadow: var(--shadow); padding: 14px; color: inherit; text-decoration: none; width: 100%; border: 0; text-align: left; font: inherit; cursor: pointer; }
 :root[data-theme="dark"] .citem, :root[data-theme="black"] .citem, :root[data-theme="midnight"] .citem { box-shadow: none; border: 1px solid var(--line); }
 .citem .bub { width: 46px; height: 46px; border-radius: 50%; display: grid; place-items: center; flex: none; background: color-mix(in srgb, var(--info) 14%, transparent); color: var(--info); position: relative; }
@@ -604,3 +604,80 @@ html, body { overscroll-behavior-y: contain; }
 .chart .grid line { stroke-dasharray:3 5; }
 .chart .grid text { font-weight:600; }
 @media(max-width:380px){.card{padding:13px}.card-head{font-size:15px}.chart svg{height:148px}}
+
+/* ---------- 3.3.0: More on one screen ---------- */
+input.find { width: 100%; box-sizing: border-box; padding: 13px 16px; border-radius: 14px; border: 1px solid var(--line); background: var(--surface); color: var(--ink); font-size: 16px; margin: 0 0 12px; }
+.recent { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; height: 42px; overflow: hidden; margin: 0 0 12px; font-size: 13.5px; color: var(--muted); }
+.recent > span { flex: none; }
+.recent .chip { text-decoration: none; color: var(--ink); white-space: nowrap; padding: 8px 12px; }
+.gtiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; }
+.gtile { display: grid; grid-template-columns: auto 1fr; column-gap: 10px; align-items: center; align-content: center; min-height: 108px; box-sizing: border-box; padding: 12px; border-radius: var(--radius); background: var(--surface); border: 1px solid var(--line); color: var(--ink); text-decoration: none; }
+.gtile:hover { background: var(--surface-2); }
+.gtile:active { background: color-mix(in srgb, var(--accent) 8%, var(--surface)); }
+.gtile .ic { width: 36px; height: 36px; border-radius: 50%; display: grid; place-items: center; background: color-mix(in srgb, var(--accent) 13%, transparent); color: var(--accent); }
+.gtile .ic svg { width: 19px; height: 19px; }
+.gtile .t { font-weight: 640; font-size: 16px; line-height: 1.2; }
+.gtile .s { grid-column: 1 / -1; margin-top: 8px; color: var(--muted); font-size: 13.5px; line-height: 1.3; }
+
+/* ---------- 3.3.0: space between boxes and buttons, on pages as well as in sheets ---------- */
+.actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 16px; }
+.btn-row { margin-top: 14px; }
+.group + .group, .group + .card, .card + .group { margin-top: 12px; }
+.group + .btn, .card + .btn, .hint + .btn, .note + .btn { margin-top: 14px; }
+.actions + .hint, .btn-row + .hint { margin-top: 14px; }
+.actions + .group, .btn-row + .group, .actions + .card, .btn-row + .card { margin-top: 14px; }
+
+/* choices and times: the app's own look and its own sheet (core.js) */
+select:not([multiple]), input[type=time] { pointer-events: none; }
+.field:has(> select), .field:has(> input[type=time]), div.row:has(select) { cursor: pointer; }
+input[type=time]::-webkit-calendar-picker-indicator { display: none; }
+select:not([multiple]) { appearance: none; -webkit-appearance: none; border: 0; outline-offset: 4px; color: inherit; background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8'%3E%3Cpath d='M1 1l5 5 5-5' stroke='%238d9cab' stroke-width='2' fill='none'/%3E%3C/svg%3E") right 2px center no-repeat; padding: 8px 22px 8px 0; text-overflow: ellipsis; }
+.field select { padding: 0 22px 0 0; }
+.row select { flex: 0 1 auto; min-width: 0; max-width: 62%; text-align: right; text-align-last: right; color: var(--muted); }
+.row .main:has(+ select) { flex: 1 1 auto; min-width: 72px; }
+/* a row you don't open has room for its whole name */
+div.row .label { white-space: normal; overflow-wrap: anywhere; }
+.picks { padding: 4px 0; }
+.pick { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 52px; padding: 10px 16px; border: 0; background: none; color: var(--ink); text-align: left; font-size: 16px; cursor: pointer; }
+.pick + .pick { border-top: 1px solid var(--line); }
+.pick > span:first-child { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.pick .mark { flex: none; width: 22px; height: 22px; color: var(--accent); }
+.pick .mark svg { width: 22px; height: 22px; }
+.pick[aria-selected=true] { color: var(--accent); font-weight: 640; }
+.pick:hover { background: var(--surface-2); }
+.pick:disabled { opacity: .45; }
+.pick-group { padding: 14px 16px 6px; font-size: 13.5px; font-weight: 640; color: var(--muted); }
+.tnow { text-align: center; font-size: 40px; font-weight: 700; font-variant-numeric: tabular-nums; margin: 4px 0 12px; }
+.tlabel { margin: 14px 2px 8px; color: var(--muted); font-size: 13.5px; font-weight: 600; }
+.tgrid { display: grid; grid-template-columns: repeat(6, 1fr); gap: 6px; }
+.tcell { min-height: 44px; border-radius: 12px; border: 1px solid var(--line); background: var(--surface); color: var(--ink); font-size: 16px; font-variant-numeric: tabular-nums; cursor: pointer; }
+.tcell[aria-pressed=true] { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 700; }
+.seg + .chips { margin-top: 10px; }
+.seg + .group, .seg + .card, .group + .seg, .group + * > .group:first-child, .seg + * > .group:first-child, .btn-row + * > .group:first-child { margin-top: 12px; }
+div:not(.group):not(.row):has(> .group:last-child) + .group { margin-top: 12px; }
+
+/* ---------- 3.3.0: one long word (a web address, a name) never makes a page wider than the screen ---------- */
+.citem { min-width: 0; }
+.citem .s.desc { white-space: normal; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; cursor: pointer; }
+.citem .s.desc.open { -webkit-line-clamp: unset; display: block; }
+.citem .t, .note, .hint, .card, dd, .toast, .sheet h2, .page-title, .section-title { overflow-wrap: anywhere; }
+.gtile { min-width: 0; } .gtile .t, .gtile .s { min-width: 0; overflow-wrap: anywhere; }
+
+/* file fields: a tap anywhere opens the phone's file list */
+.filepick { position: relative; display: flex !important; align-items: center; gap: 12px; padding: 6px 0 4px; min-height: 48px; color: var(--ink); }
+.filepick input[type=file] { position: absolute; inset: -6px 0; width: 100%; height: calc(100% + 12px); opacity: 0; cursor: pointer; font-size: 16px; }
+.fp-ic { flex: none; width: 38px; height: 38px; border-radius: 50%; display: grid; place-items: center; color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent); }
+.fp-ic svg { width: 20px; height: 20px; }
+.filepick.has .fp-ic { color: var(--good); background: color-mix(in srgb, var(--good) 14%, transparent); }
+.fp-main { flex: 1; min-width: 0; }
+.fp-name { display: block; font-size: 16px; font-weight: 600; color: var(--ink); line-height: 1.3; overflow-wrap: anywhere; }
+.fp-sub { display: block; font-size: 13px; font-weight: 400; color: var(--muted); }
+.filepick.has .fp-name { font-size: 14px; }
+.fp-act { flex: none; padding: 7px 14px; border-radius: 99px; font-size: 14px; font-weight: 600; color: var(--accent); box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--accent) 55%, transparent); }
+.filepick:focus-within .fp-act { background: color-mix(in srgb, var(--accent) 16%, transparent); }
+.filepick:has(input:focus-visible) .fp-act { outline: 2px solid var(--accent); outline-offset: 2px; }
+/* a mark that moves to the next line starts at the edge, like the text */
+.check .label .tag { margin-left: 0; }
+pre.out.wrap { white-space: pre-wrap; overflow-wrap: anywhere; }
+/* logs: long lines go on in the next line instead of off the screen. "cols" are tables, they scroll sideways */
+pre.log:not(.cols), pre.out:not(.cols) { white-space: pre-wrap; overflow-wrap: anywhere; }

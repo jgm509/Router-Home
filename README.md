@@ -33,6 +33,60 @@ It installs what Router Home needs, checks the download's signature and sets eve
 
 More details: [home-ui/README.md](home-ui/README.md#install).
 
+## What's new in 3.3.0
+
+About 100 improvements, in groups. Test builds come first; the list with every number is in the project's plan.
+
+Changes that can't cut you off any more (1–17):
+
+- Apps: an install is judged by whether the app is there. The package manager also reports an error when only a small script complained, and the page then said "It didn't work". When something really fails, it now says why.
+- Apps: a long web address in a description no longer makes the page wider than the screen. Descriptions are two lines (tap to read all), and the app with the exact name comes first.
+- Apps: parts of the firmware (busybox, base-files, the kernel…) have no Update button any more, and an app that would replace them stops with an explanation. Updating them one by one mixes two system versions and can stop the router from starting.
+- Apps: when something fails you get the reason, what the router said, and where to go next. A download that broke off is tried once more by itself.
+- Choosing a file looks like the rest of the app, everywhere.
+- Connection check: "Large packets get lost" is only reported when large transfers really hang. The fix now also works when the internet comes in over WiFi.
+- Connection check: an empty WAN socket is no fault while the internet comes in another way. Restarts you asked for are told apart from power cuts and crashes.
+- Connection check: finds out when the router can't look up names for itself while your devices can, and why (wrong server, a filter, IPv6 questions without an answer).
+- Apps: when the router's own name lookups fail, installs use another DNS server for the moment. An app whose install broke off no longer comes along with the next one.
+- Restore: keeps the firmware's own WiFi program instead of reporting that another one could not be installed.
+- Logs: long lines wrap instead of being cut off.
+- Connection check: when dnsmasq doesn't start, it says the real reason. If it was updated on its own and no longer fits the firmware, one tap puts the firmware's version back. Otherwise a simple restart is tried before anything is reset.
+- DNS: "Your internet provider" can be saved when no other server was set before ("A setting is missing on the router").
+- Connection check: one lost name lookup no longer turns into "The internet doesn't work", or into an outage in the list.
+- Android app, SSH: `clear` also empties the lines above the screen, and there is a Clear key at the end of the key bar. Hold an arrow key, PgUp or PgDn to keep moving.
+- Alerts in the Android app, also away from home: the app asks once, makes a secret channel and key, and hands them to the router through SSH. Messages are encrypted. The app also tells you when a router goes silent.
+- Android app 1.4: saved commands and "copy output" in SSH, pasting several lines as one block, app lock with fingerprint, repair over SSH, a dot for each router, a home screen widget, and a test that tells whether it's the phone, the WiFi or the line.
+- Drop-down lists and times open in the app's own sheet instead of the phone's popup, with a search for long lists. They look the same everywhere, and no name is cut off.
+- Buttons no longer touch the box above them, on any page.
+- More is one screen: eight groups by what you want to do (Fix a problem, Family, Internet, Privacy & safety, WiFi & networks, Usage, This router, Advanced), with search on top and the pages you used last. It was 24 entries over almost three screens. System settings and Interfaces are shorter too, and descriptions are a few words. Search also finds pages by words like "kids", "reset" or "port".
+- Connection check, new from the ground up. It tests everything side by side (about 4 seconds when all is well, up to 20 in an outage) and shows what it finds as it goes. It follows the real way out of the router and of a home device, and names the app that is in the way: WireGuard, Tailscale's exit node, mwan3, pbr, AdGuard Home, Docker, or a rule left by an app you removed.
+- Connection check: new causes it can find: sign-in pages in hotels, packets that are too large, broken IPv6, IPv6-only providers, an old PPPoE session, a second DHCP server, no free addresses, a wrong clock, overlapping addresses, a bad cable, radar, and a router that is full, hot or restarting. Each has its own explanation, and most have a one-tap fix.
+- Connection check: a fix that doesn't help is taken back, and the next likely cause comes first. It also tests the phone itself, and says what it could not test.
+- Outage history: when, how long, why, and what had just changed. "Copy report" makes a text for your provider or a forum, without your public address, WiFi names or MAC addresses.
+- The status light, alerts and the restore use the same internet test as the page, so a network that blocks ping is not "offline" any more.
+- Android app: it stays on the router's WiFi when that has no internet (Android would move it to mobile data), and when the router can't be reached it says why: not on WiFi, another WiFi, a new address, or a router that is off.
+- A change is only kept when websites still open afterwards. If the internet stops, the router puts the old settings back, and the page asks whether you want to keep the change anyway.
+- A new WiFi name or password sticks. The page shows the new details with a QR code first, and the router keeps them as soon as any device joins with them (5 minutes). The same for channels that listen for radar.
+- The router's address can be changed, also as OpenWrt 25.12 writes it (192.168.1.1/24). Devices reconnect by themselves, fixed addresses and port forwards move along, and the page opens at the new address.
+- "Go back by itself" never undoes your repair during an outage, waits from your last change, and returns your change when going back didn't help. Schedules, pauses and Boost are no longer part of the saved settings.
+- Separate networks each get their own addresses. Routers where they share one get a "Fix it".
+- An imported VPN gets its own route priority, so the internet comes back when the VPN stops.
+- The one-tap fixes test the internet afterwards, and take back what didn't help. "Turn off VPNs" covers every VPN, "Use normal DNS" finds servers that answer, and a kill switch is respected.
+- Tailscale: Connect works when routes are shared, and shows Tailscale's own message when it fails.
+- No connection can be saved without a DNS server. PPPoE and DHCP connections have a VLAN field.
+- Mobile: a new eSIM, SIM slot or band choice gets 3 minutes to find service, then the old one comes back. Mobile data always returns after an eSIM job.
+- Two internet connections: a failed test no longer blocks all traffic, and Tailscale's routes stay.
+- "Reset settings, keep WiFi" keeps the DNS of a fixed address, picks another router address when the provider's box uses 192.168.1.x, and switches off every network app.
+- Home page: says when website names don't work, when a sign-in page is waiting, and why there is no connection (cable, provider's sign-in, modem).
+
+## What's new in 3.2.8
+
+- Clients: "Forget" and "Forget all" really work. They used a command that OpenWrt's own `ip` tool doesn't have, and the page said "Forgotten" anyway. The page now checks, and says so if a device is still there.
+- Clients: names like `dyn-00030001…` are gone. The router made them up from a device's IPv6 ID. A phone that sends no name is shown as "Private device" with the end of its address.
+- Clients: a device with an address typed in on the device itself shows that one, not the older one it had from the router. A name can go with such an address, so it stays when the phone changes its MAC address.
+- Clients: old addresses of phones that use a new address on every connection (GrapheneOS) are one line, "Old private addresses", and are no longer counted as devices. Alerts for a new device can skip private addresses.
+- WiFi: a new network can be created without a password. Before, it had to be created with one and changed afterwards. On 6 GHz an open network uses Enhanced Open (OWE), which that band requires.
+
 ## What's new in 3.2.6
 
 - Networks: Save on a network without wired ports (a WiFi-only guest or game network) failed with "uci.set: Not found". The router answers an update with nothing in it that way; Router Home no longer sends one.

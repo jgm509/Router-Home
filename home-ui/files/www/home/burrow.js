@@ -221,7 +221,7 @@ const Burrow = (() => {
 			const country = input({ placeholder: 'de', maxlength: 2, style: { textTransform: 'lowercase' } });
 			const city = input({ placeholder: 'Berlin (optional)', maxlength: 64 });
 			const text = h('textarea', { rows: 6, placeholder: '[Interface]\nPrivateKey = …', spellcheck: 'false', style: { fontFamily: 'monospace', fontSize: '12px' } });
-			const file = h('input', { type: 'file', accept: '.conf,text/plain', onchange: async () => {
+			const file = App.filePick({ accept: '.conf,text/plain', onchange: async () => {
 				const f = file.files[0]; if (!f) return;
 				text.value = await f.text();
 				if (!name.value) name.value = f.name.replace(/\.conf$/i, '').toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^[-_]+/, '').slice(0, 24);
@@ -244,7 +244,7 @@ const Burrow = (() => {
 			}));
 			return h('div',
 				h('div', { class: 'group' }, field('Name', name), field('Country of the server (2 letters)', country), field('City', city)),
-				h('div', { class: 'group' }, field('Configuration', [file, text])),
+				h('div', { class: 'group' }, field('Configuration', text), field('Or pick the file', file)),
 				note('The file holds a private key. It is stored only on the router, readable by root.', 'info'),
 				hint('Every file added to one WireGuard account must use the same key and addresses (one [Interface]); add a second WireGuard account for another one.'),
 				h('div', { class: 'actions' }, btn('Cancel', close, 'secondary'), go));
@@ -451,7 +451,7 @@ const Burrow = (() => {
 		const { h, row, group, sheet, hint, field, input, btn, busy } = App;
 		const avail = providers.filter(p => !p.unavailable);
 		sheet('Add a VPN service', close => {
-			if (!avail.length) return h('div', App.note('No VPN service app is installed. Install burrow-proton, burrow-nord, burrow-mullvad or burrow-wireguard (System → Apps).', 'warn'));
+			if (!avail.length) return h('div', App.note('No VPN service app is installed. Install burrow-proton, burrow-nord, burrow-mullvad or burrow-wireguard (More → Advanced → Apps).', 'warn'));
 			const body = h('div');
 			const pick = p => {
 				const label = input({ value: provName(p.id).replace(/ VPN$| file$/, ''), maxlength: 32 });
@@ -515,7 +515,7 @@ const Burrow = (() => {
 		box.hidden = false;
 		const [pv, ac, all, conf] = await Promise.all([bq('providers'), bq('accounts'), bq('instances'), uci.load('burrow')]);
 		if (!pv || !ac || !all) {
-			box.replaceChildren(note('burrow is installed but not answering. Restart rpcd (System → Restart) and try again.', 'warn'));
+			box.replaceChildren(note('burrow is installed but not answering. Restart rpcd (More → This router → Restart or reset) and try again.', 'warn'));
 			return;
 		}
 		providers = pv.providers || [];
@@ -609,7 +609,7 @@ const Burrow = (() => {
 				App.toast('Account deleted'); close(); reload();
 			}), 'secondary');
 			kids.push(h('div', { class: 'actions' }, out, del));
-			kids.push(hint('Sign-ins stay on the router: a full backup (System → Back up) keeps them.'));
+			kids.push(hint('Sign-ins stay on the router: a full backup (More → This router → Back up & restore) keeps them.'));
 			return h('div', kids);
 		});
 	}

@@ -1,2 +1,10 @@
 # Router Home: vnStat's traffic history (moved here from /var, which is in memory)
 /etc/vnstat/
+# phones that get alerts (their secret channel and key), and this router's random name for the app
+/etc/home-ui/phones
+/etc/home-ui/id
+# known devices, outages and restarts, so the history goes on after a firmware update
+/etc/home-ui/known-devices
+/etc/home-ui/outages
+/etc/home-ui/boots
+/etc/home-ui/boots.os

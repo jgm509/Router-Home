@@ -47,6 +47,7 @@ public class RouterActivity extends Activity {
 	private ValueCallback<Uri[]> upload;
 	private ScriptHandler pageScript;
 	private boolean clearHistory;
+	private HomeNet net;
 
 	@Override
 	protected void onCreate(Bundle state) {
@@ -60,6 +61,7 @@ public class RouterActivity extends Activity {
 		user = r.optString("user", "root");
 		home = "http://" + addr + "/home/";
 		setTitle(name);
+		net = new HomeNet(this, addr);	// stay on the router's WiFi, also when it has no internet
 
 		web = Web.make(this);
 		web.addJavascriptInterface(new Bridge(), "RouterHomeApp");
@@ -90,6 +92,25 @@ public class RouterActivity extends Activity {
 	private void signInAndLoad() {
 		pageScripts();
 		load();
+	}
+
+	/** Saves the new address and opens the router there. */
+	private void moveTo(String a) {
+		try {
+			JSONObject r = store.get(id);
+			if (r == null) return;
+			boolean named = !r.optString("name").equals(addr);
+			r = new JSONObject(r.toString()).put("addr", a);
+			if (!named) r.put("name", a);
+			store.save(r);
+			name = r.optString("name");
+			addr = a;
+			home = "http://" + addr + "/home/";
+			setTitle(name);
+			net.close();
+			net = new HomeNet(this, addr);
+			signInAndLoad();
+		} catch (org.json.JSONException ignored) { }
 	}
 
 	private void load() {
@@ -211,6 +232,10 @@ public class RouterActivity extends Activity {
 		});
 	}
 
+	private void phonesChanged() {
+		if (!isDestroyed()) web.evaluateJavascript("window.phonesChanged&&phonesChanged()", null);
+	}
+
 	@Override
 	protected void onPause() {
 		if (web != null) readTheme();
@@ -275,6 +300,7 @@ public class RouterActivity extends Activity {
 
 	@Override
 	protected void onDestroy() {
+		if (net != null) net.close();
 		if (web != null) {
 			// detach first: destroying a web view still on screen is refused
 			if (web.getParent() instanceof android.view.ViewGroup) ((android.view.ViewGroup) web.getParent()).removeView(web);
@@ -343,6 +369,44 @@ public class RouterActivity extends Activity {
 			runOnUiThread(RouterActivity.this::finish);
 		}
 
+		/**
+		 * The router got another address (Router Home changed it, or it was found
+		 * on this WiFi). Always asks: the saved password goes to that address.
+		 */
+		@JavascriptInterface
+		public void moved(String to) {
+			String a = Routers.cleanAddr(to);
+			if (a.isEmpty() || a.equalsIgnoreCase(addr) || !Web.isLocal(Uri.parse("http://" + a))) return;
+			runOnUiThread(() -> {
+				if (isFinishing()) return;
+				new Sheet(RouterActivity.this, "Use the new address?", name + " was at " + addr + ". From now on, the app opens it at " + a + " and signs in there.")
+						.show("Use " + a, false, yes -> { if (yes) moveTo(a); });
+			});
+		}
+
+		/** For the offline page: starts looking; the answer goes to window.whyResult(…). */
+		@JavascriptInterface
+		public void why() {
+			new Thread(() -> {
+				HomeNet n = net;
+				JSONObject o = n == null ? new JSONObject() : n.why(addr);
+				runOnUiThread(() -> {
+					String url = web == null ? null : web.getUrl();
+					if (url != null && url.startsWith(OFFLINE)) web.evaluateJavascript("window.whyResult&&whyResult(" + o + ")", null);
+				});
+			}).start();
+		}
+
+		/** The phone's WiFi settings. */
+		@JavascriptInterface
+		public void wifi() {
+			runOnUiThread(() -> {
+				try {
+					startActivity(new Intent(android.provider.Settings.ACTION_WIFI_SETTINGS));
+				} catch (ActivityNotFoundException ignored) { }
+			});
+		}
+
 		@JavascriptInterface
 		public void retry() {
 			runOnUiThread(RouterActivity.this::signInAndLoad);
@@ -351,6 +415,25 @@ public class RouterActivity extends Activity {
 		@JavascriptInterface
 		public void routers() {
 			runOnUiThread(RouterActivity.this::finish);
+		}
+
+		/** Router Home is open and signed in: ask once whether this phone should get alerts. */
+		@JavascriptInterface
+		public void offerAlerts() {
+			new Thread(() -> Probe.learn(RouterActivity.this, store, id)).start();
+			runOnUiThread(() -> Alerts.offer(RouterActivity.this, store, id, false, RouterActivity.this::phonesChanged));
+		}
+
+		/** The button on Router Home's Alerts page. */
+		@JavascriptInterface
+		public void alertsSetup() {
+			runOnUiThread(() -> Alerts.offer(RouterActivity.this, store, id, true, RouterActivity.this::phonesChanged));
+		}
+
+		/** Repair over SSH, from the offline page. */
+		@JavascriptInterface
+		public void rescue() {
+			runOnUiThread(() -> startActivity(new Intent(RouterActivity.this, RescueActivity.class).putExtra("id", id)));
 		}
 
 		@JavascriptInterface

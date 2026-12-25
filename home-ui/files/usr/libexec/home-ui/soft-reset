@@ -3,25 +3,50 @@
 # WiFi (names, passwords), the admin password, installed apps, Router Home
 # and the router's name. Optionally keep the internet connection settings.
 #   soft-reset [keep_uplink 0|1]
-# Reset: network (LAN 192.168.1.1), DHCP/DNS, firewall, WiFi radios, SSH and
-# web server settings; VPNs and DNS apps that take over name lookups are
-# switched off. What was there before is kept as an undo point
-# (/etc/home-ui/good/undo, "goodconf undo").
-KEEP_UPLINK="${1:-1}"
+#   soft-reset plan             only print the address the router will have afterwards
+# Reset: network, DHCP/DNS, firewall, WiFi radios, SSH and web server
+# settings; apps that can stand between home devices and the internet (DNS,
+# ad blocking, VPN, line choice, extra firewalls, sign-in pages) are switched
+# off. What was there before is kept as an undo point ("goodconf undo").
+. /usr/share/home-ui/lib.sh
+JOBS=${JOBS:-/usr/libexec/home-ui}
 CFG=${CFG_DIR:-/etc/config}
 ROM=${ROM_DIR:-/rom}
-INITD=${INITD:-/etc/init.d}
 GEN=${GEN:-/bin/config_generate}
 WIFI=${WIFI:-/sbin/wifi}
 OLD=/tmp/home-ui-softreset.old
-G=${GOOD_DIR:-/etc/home-ui/good}
 log() { logger -t home-ui "reset settings: $*"; }
 
-rm -rf "$OLD"; mkdir -p "$OLD" "$G"
+# the home network's address afterwards: 192.168.1.1, unless the router upstream (a provider's box, another
+# router) uses that range too: then nothing could reach the internet
+plan() {
+	local up a used="" n
+	for up in $(uplinks | cut -d'|' -f5,6 | tr '|' ' '); do case "$up" in */*) used="$used $up" ;; *) used="$used $up/24" ;; esac; done
+	# a fixed address on a line that is down right now
+	for n in $(wan_ifaces); do
+		[ "$(uci -q get "network.$n.proto")" = static ] || continue
+		a="$(uci -q get "network.$n.ipaddr" | cut -d' ' -f1)"; [ -n "$a" ] || continue
+		case "$a" in */*) ;; *) a="$a/$(mask2bits "$(uci -q get "network.$n.netmask" || echo 24)")" ;; esac
+		used="$used $a"
+	done
+	for a in 192.168.1.1 "$(lan_ip)" 192.168.50.1 192.168.60.1 192.168.70.1 10.77.0.1; do
+		[ -n "$a" ] || continue
+		for up in $used; do cidr_hit "$a/24" "$up" && continue 2; done
+		echo "$a"; return
+	done
+	echo 192.168.1.1
+}
+[ "$1" = plan ] && { plan; exit 0; }
+
+KEEP_UPLINK="${1:-1}"
+ADDR="$(plan)"
+PRE="${ADDR%.*}"
+OLDLAN="$(dev_net "$(lan_dev)")"
+
+rm -rf "$OLD"; mkdir -p "$OLD"
 cp -p "$CFG"/* "$OLD"/ 2>/dev/null
-# undo point (same place "Go back" uses)
-rm -rf "$G/undo"; mkdir -p "$G/undo"; cp -p "$CFG"/* "$G/undo"/ 2>/dev/null
-echo "$(date '+%F %T') before “Reset settings”" > "$G/undo/meta"
+# undo point (same place "Go back" uses), with which services started at boot
+"$JOBS/goodconf" undo-point "before “Reset settings”" >/dev/null 2>&1
 
 u() { uci -q -c "$OLD" "$@"; }	# read the old settings
 
@@ -41,7 +66,7 @@ if [ "$KEEP_UPLINK" = 1 ]; then
 		[ "$(u get firewall.$z.name)" = wan ] || continue
 		for n in $(u get firewall.$z.network); do
 			p="$(u get network.$n.proto)"
-			case "$p" in ''|wireguard|openvpn|tailscale) continue ;; esac
+			[ -n "$p" ] && ! is_vpn_proto "$p" || continue
 			UPS="$UPS $n"
 		done
 	done
@@ -51,10 +76,14 @@ fi
 for f in dhcp firewall dropbear uhttpd; do
 	[ -f "$ROM/etc/config/$f" ] && cp "$ROM/etc/config/$f" "$CFG/$f"
 done
-# device names and fixed addresses (only those that fit 192.168.1.x)
+# device names and fixed addresses: the same last number in the new range
 for h in $(u show dhcp | sed -n "s/^dhcp\.\([^.=]*\)=host$/\1/p"); do
 	ip="$(u get dhcp.$h.ip)"
-	case "$ip" in ''|192.168.1.*) ;; *) ip="" ; [ -n "$(u get dhcp.$h.name)" ] || continue ;; esac
+	if [ -n "$ip" ] && [ "$ip" != ignore ]; then
+		if [ "${OLDLAN#*/}" = 24 ] && cidr_hit "$ip/32" "$OLDLAN"; then ip="$PRE.${ip##*.}"
+		elif ! cidr_hit "$ip/32" "$ADDR/24"; then ip=""; fi
+		[ -n "$ip" ] || [ -n "$(u get dhcp.$h.name)" ] || continue
+	fi
 	n="$(uci add dhcp host)"
 	for k in name mac dns leasetime; do v="$(u get dhcp.$h.$k)"; [ -n "$v" ] && uci set dhcp.$n.$k="$v"; done
 	[ -n "$ip" ] && uci set dhcp.$n.ip="$ip"
@@ -64,6 +93,12 @@ rm -rf /tmp/.uci/* 2>/dev/null
 "$GEN" >/dev/null 2>&1
 "$WIFI" config >/dev/null 2>&1
 [ -f "$CFG/wireless" ] || touch "$CFG/wireless"
+# written the way this OpenWrt does it: 192.168.1.1/24 (25.12) or address and mask apart
+case "$(uci -q get network.lan.ipaddr)" in
+"$ADDR"|"$ADDR/24") ;;
+*/*) uci -q delete network.lan.ipaddr; uci add_list network.lan.ipaddr="$ADDR/24" ;;
+*) uci -q delete network.lan.ipaddr; uci set network.lan.ipaddr="$ADDR"; uci set network.lan.netmask=255.255.255.0 ;;
+esac
 
 # keep the WAN port's device names from the new defaults, but bring back
 # the old internet connection settings
@@ -75,7 +110,12 @@ for n in $UPS; do
 		if [ $# -gt 1 ]; then for x in "$@"; do uci add_list network.$n.$k="$x"; done
 		else uci set network.$n.$k="$1"; fi
 	done
-	uci -q delete network.$n.peerdns; uci -q delete network.$n.dns
+	# name lookups through the provider again. A fixed address gets no DNS server from anybody: keep the one it
+	# has, or use public ones
+	if [ "$(u get network.$n.proto)" = static ]; then
+		[ -n "$(u get network.$n.dns)" ] || { uci add_list network.$n.dns=1.1.1.1; uci add_list network.$n.dns=9.9.9.9; }
+	else uci -q delete network.$n.dns; fi
+	uci -q delete network.$n.peerdns
 	# a WiFi uplink: its client section too
 	for i in $(u show wireless | sed -n "s/^wireless\.\([^.]*\)=wifi-iface$/\1/p"); do
 		[ "$(u get wireless.$i.mode)" = sta ] && [ "$(u get wireless.$i.network)" = "$n" ] || continue
@@ -98,8 +138,8 @@ for i in $APS; do
 		uci set wireless.$r.disabled=0
 		for k in country channel htmode txpower; do v="$(u get wireless.$r.$k)"; [ -n "$v" ] && uci set wireless.$r.$k="$v"; done
 		# drop the generated "OpenWrt" network on this radio
-		for t in $(uci show wireless | sed -n "s/^wireless\.\([^.]*\)\.device='$r'$/\1/p"); do
-			[ "$(uci -q get wireless.$t.mode)" = ap ] && uci -q delete wireless.$t
+		for w in $(uci show wireless | sed -n "s/^wireless\.\([^.]*\)\.device='$r'$/\1/p"); do
+			[ "$(uci -q get wireless.$w.mode)" = ap ] && uci -q delete wireless.$w
 		done ;;
 	esac
 	uci set wireless.$i=wifi-iface
@@ -109,29 +149,34 @@ done
 
 # no open "OpenWrt" network on a radio that is on (for example one only
 # used to reach the internet over WiFi)
-for t in $(uci show wireless | sed -n "s/^wireless\.\([^.]*\)=wifi-iface$/\1/p"); do
-	[ "$(uci -q get wireless.$t.mode)" = ap ] && [ "$(uci -q get wireless.$t.encryption)" = none ] && [ "$(uci -q get wireless.$t.ssid)" = OpenWrt ] || continue
-	[ "$(uci -q get wireless.$(uci -q get wireless.$t.device).disabled)" = 1 ] || uci -q delete wireless.$t
+for w in $(uci show wireless | sed -n "s/^wireless\.\([^.]*\)=wifi-iface$/\1/p"); do
+	[ "$(uci -q get wireless.$w.mode)" = ap ] && [ "$(uci -q get wireless.$w.encryption)" = none ] && [ "$(uci -q get wireless.$w.ssid)" = OpenWrt ] || continue
+	[ "$(uci -q get wireless.$(uci -q get wireless.$w.device).disabled)" = 1 ] || uci -q delete wireless.$w
 done
 
-# apps that take over name lookups or traffic: off
-for s in adguardhome AdGuardHome https-dns-proxy; do
-	[ -x $INITD/$s ] && { $INITD/$s stop; $INITD/$s disable; } >/dev/null 2>&1
-done
+# every app that can stand between home devices and the internet: off
+OFF=""
+net_apps > "$RUN/reset.apps"
+while IFS='|' read -r id name s; do svc "$s" stop; svc "$s" disable; OFF="$OFF, $name"; done < "$RUN/reset.apps"
+[ -n "$(uci -q get family-dns.default)" ] && uci set family-dns.default.enabled=0
+have nextdns && nextdns deactivate >/dev/null 2>&1
 for i in $(uci -q show burrow | sed -n "s/^burrow\.\([^.=]*\)=instance$/\1/p"); do
 	[ "$(uci -q get burrow.$i.enabled)" = 1 ] || continue
 	ubus -t 60 call burrow disconnect "{\"instance\":\"$i\"}" >/dev/null 2>&1 || uci set burrow.$i.enabled=0
+	OFF="$OFF, VPN $i"
 done
+have tailscale && t 10 tailscale set --exit-node= >/dev/null 2>&1
 [ -n "$(uci -q get upnpd.config)" ] && uci set upnpd.config.enabled=0
 
 uci commit
-log "network, DHCP/DNS, firewall and WiFi reset to defaults (kept: WiFi names/passwords${UPS:+, internet connection$UPS})"
+log "network, DHCP/DNS, firewall and WiFi reset to defaults, router address $ADDR (kept: WiFi names/passwords${UPS:+, internet connection$UPS})${OFF:+; turned off: ${OFF#, }}"
+mkdir -p /etc/home-ui 2>/dev/null; echo "${OFF#, }" > /etc/home-ui/reset.off 2>/dev/null
 
 # ---------- apply ----------
 sleep 2
 $INITD/network restart >/dev/null 2>&1
 $INITD/firewall restart >/dev/null 2>&1
-$INITD/dnsmasq restart >/dev/null 2>&1
+$INITD/dnsmasq enable >/dev/null 2>&1; $INITD/dnsmasq restart >/dev/null 2>&1
 $INITD/odhcpd restart >/dev/null 2>&1
 $INITD/dropbear restart >/dev/null 2>&1
 $INITD/uhttpd restart >/dev/null 2>&1

@@ -1,140 +1,299 @@
 #!/bin/sh
 # Router Home: "last working settings".
-#   goodconf check        save the settings when the internet works and they
-#                         changed; go back to the last working ones when the
-#                         internet stays down after a change (auto_recover)
-#   goodconf watch        run "check" every 2 minutes (service home-ui-guard)
-#   goodconf save         save now (only if the internet works, unless -f)
-#   goodconf list         saved points, newest first:  <id> <date> <uplink>
-#   goodconf diff [id]    what changed since a saved point (secrets hidden)
-#   goodconf restore [id] put a saved point back and reload the services
-#   goodconf undo         put back what was there before the last restore
-# Saved points: /etc/home-ui/good/<epoch>/  (newest 3 kept)
+#   goodconf check             save the settings when the internet works and they changed; go back to the
+#                              last working ones when a change broke the internet (auto_recover)
+#   goodconf watch             the service (home-ui-guard): a quick look every 30 s, "check" every 2 minutes
+#   goodconf save [-f] [why]   save now (only if the internet works, unless -f)
+#   goodconf list | list -j    saved points, newest first:  <id> <date> <time> <uplink>
+#   goodconf changed [id]      which settings differ from a saved point
+#   goodconf diff [id]         what changed since a saved point (secrets hidden)
+#   goodconf restore [id] [part]   put a saved point back: all (default) | wifi | nowifi
+#   goodconf undo              put back what was there before the last restore
+#   goodconf pin|unpin|delete <id>
+#   goodconf point <dir> | from <dir>   a copy of how it is right now, and back to it
+# A point (/etc/home-ui/good/<epoch>/) holds /etc/config, the settings files of DNS apps, timed jobs,
+# which services start at boot and Tailscale's choices. Kept: the newest 3, one a day for a week, one
+# a week for a month, and pinned ones (only the newest 3 and pinned ones on a small router).
+. /usr/share/home-ui/lib.sh
+JOBS=${JOBS:-/usr/libexec/home-ui}
 G=${GOOD_DIR:-/etc/home-ui/good}
 CFG=${CFG_DIR:-/etc/config}
-RUN=/tmp/home-ui
+ETC=${ETC_DIR:-/etc}
 SKIP=' luci ucitrack rpcd home-ui-guard '
-mkdir -p "$G" "$RUN"
+# saved too, but a change in these alone can't break the internet
+HARMLESS=' home-ui home-ui-light home-ui-iot fan vnstat nlbwmon ddns attendedsysupgrade system.home cbe-led sbe-rgb-led sax-led ksmbd samba4 '
+FILES='dnsmasq.conf firewall.user crontabs/root rc.local sysctl.conf hosts adguardhome.yaml adguardhome/adguardhome.yaml AdGuardHome/AdGuardHome.yaml unbound/unbound_srv.conf unbound/unbound_ext.conf stubby/stubby.yml dnscrypt-proxy2/dnscrypt-proxy.toml smartdns/custom.conf'
+mkdir -p "$G"
 
 log() { logger -t home-ui-guard "$*" 2>/dev/null; echo "$(date '+%F %T') $*" >> "$G/log"; tail -n 200 "$G/log" > "$G/log.tmp" 2>/dev/null && mv "$G/log.tmp" "$G/log"; }
 opt() { local v; v="$(uci -q get "home-ui-guard.main.$1")"; echo "${v:-$2}"; }
-
-latest() { ls -1 "$G" 2>/dev/null | grep -E '^[0-9]+$' | sort -n | tail -n 1; }
+ids() { ls -1 "$G" 2>/dev/null | grep -E '^[0-9]+$' | sort -rn; }
+latest() { ids | head -n 1; }
 
 # config files only (not package leftovers like dhcp.apk-new or fan-opkg)
-files() { for f in "$CFG"/*; do [ -f "$f" ] || continue; n="${f##*/}"; case "$n" in *.*|*-opkg) continue ;; esac; case "$SKIP" in *" $n "*) continue ;; esac; echo "$n"; done; }
+files() { local f n; for f in "$CFG"/*; do [ -f "$f" ] || continue; n="${f##*/}"; case "$n" in *.*|*-opkg) continue ;; esac; case "$SKIP" in *" $n "*) continue ;; esac; echo "$n"; done; }
+# other settings files, as a path below /etc
+others() { local f; for f in $FILES $(cd "$ETC" 2>/dev/null && ls nftables.d/*.nft dnsmasq.d/* 2>/dev/null); do [ -f "$ETC/$f" ] && [ "$(wc -c < "$ETC/$f")" -lt 262144 ] && echo "$f"; done; }
+flat() { echo "$1" | tr / %; }
 
-# do the current settings differ from saved point $1? (prints the configs)
-changed() {
-	local d="$G/$1" n
-	[ -n "$1" ] && [ -d "$d" ] || return 0
-	for n in $(files); do cmp -s "$CFG/$n" "$d/$n" || echo "$n"; done
-	for n in $(ls -1 "$d" 2>/dev/null); do case "$n" in meta) continue ;; esac
-		case "$SKIP" in *" $n "*) continue ;; esac
-		case "$n" in *.*|*-opkg) continue ;; esac
-		[ -f "$CFG/$n" ] || echo "$n"; done
+# The WiFi schedule, screen time, "Pause" and Boost switch settings on and off by themselves. That isn't a
+# change of yours: they are left out when settings are compared and saved, and what they do right now stays
+# when a saved point comes back. (part "rest": without them; part "own": only them)
+AWK_RULES='function out(  i) { if (n && ((v && !timed) == (part == "own"))) for (i = 1; i <= n; i++) print L[i]; n = 0; v = 0; timed = 0 }
+	!NF { next }
+	/^config[ \t]/ { out() }
+	{ L[++n] = $0 }
+	/^[ \t]*option[ \t]+name[ \t]+.?(Pause internet|Pause person|Time limit|Boost):/ { v = 1 }
+	/^[ \t]*option[ \t]+start_time/ { timed = 1 }
+	END { out() }'
+AWK_WIFI='function out(  i) { for (i = 1; i <= n; i++) { if (s) { if (L[i] ~ /^[ \t]*option[ \t]+home_ui_sched/) continue; if (L[i] ~ /^[ \t]*option[ \t]+disabled/) sub(/1/, "0", L[i]) } print L[i] } n = 0; s = 0 }
+	!NF { next }
+	/^config[ \t]/ { out() }
+	{ L[++n] = $0 }
+	/^[ \t]*option[ \t]+home_ui_sched/ { s = 1 }
+	END { out() }'
+rest() {	# rest <name> <file>
+	case "$1" in
+	firewall) awk -v part=rest "$AWK_RULES" "$2" ;;
+	wireless) awk "$AWK_WIFI" "$2" ;;
+	crontabs/root) grep -v 'sqm-boost expire' "$2" ;;
+	*) cat "$2" ;;
+	esac
 }
+differs() {	# differs <name> <file> <saved file>
+	cmp -s "$2" "$3" && return 1
+	case "$1" in firewall|wireless|crontabs/root) [ "$(rest "$1" "$2" | md5sum)" != "$(rest "$1" "$3" | md5sum)" ] ;; *) return 0 ;; esac
+}
+
+# which services start at boot: "name on" / "name off"
+boot_list() {
+	{ ls -1 "$ETC/rc.d" 2>/dev/null | sed -n 's/^S[0-9][0-9]*/:on /p'; ls -1 "$ETC/init.d" 2>/dev/null; } |
+		awk '$1 == ":on" { on[$2] = 1; next } { print $1, (($1 in on) ? "on" : "off") }'
+}
+# Tailscale's choices that change where traffic goes (its keys stay out of the copy)
+ts_prefs() {
+	have tailscale && pidof tailscaled >/dev/null || return 0
+	local k
+	t 4 tailscale debug prefs 2>/dev/null > "$RUN/ts.$$"
+	[ -s "$RUN/ts.$$" ] && for k in exit=ExitNodeID lan=ExitNodeAllowLANAccess dns=CorpDNS accept=RouteAll; do
+		echo "${k%%=*}=$(jsonfilter -i "$RUN/ts.$$" -e "@.${k#*=}" 2>/dev/null)"; done
+	rm -f "$RUN/ts.$$"
+}
+
+put() {	# put <name> <file> <to> <the same file in the point before>: identical files share their space
+	if [ -f "$4" ] && ! differs "$1" "$2" "$4" && ln "$4" "$3" 2>/dev/null; then return; fi
+	( umask 077; rest "$1" "$2" > "$3" )
+}
+snap() {	# snap <dir> <why> [plain]: copy everything there ("plain": exactly as it is now)
+	local d="$1" n p
+	p="$G/$(latest)"; [ "$3" = plain ] && p=/nonexistent
+	mkdir -p "$d/.etc" || return 1
+	for n in $(files); do if [ "$3" = plain ]; then cp -p "$CFG/$n" "$d/$n"; else put "$n" "$CFG/$n" "$d/$n" "$p/$n"; fi; done
+	for n in $(others); do if [ "$3" = plain ]; then cp -p "$ETC/$n" "$d/.etc/$(flat "$n")"; else put "$n" "$ETC/$n" "$d/.etc/$(flat "$n")" "$p/.etc/$(flat "$n")"; fi; done
+	boot_list > "$d/.boot"; ts_prefs > "$d/.tailscale"
+	[ -s "$d/.tailscale" ] || rm -f "$d/.tailscale"
+	echo "$2" > "$d/.why"
+}
+
+# do the current settings differ from saved point $1? prints what does ("all": also what can't break the internet)
+changed() {
+	local d="$G/$1" n f; [ -d "$1" ] && d="$1"
+	[ -n "$1" ] && [ -d "$d" ] || return 0
+	for n in $(files); do
+		[ "$2" = all ] || case "$HARMLESS" in *" $n "*) continue ;; esac
+		[ -f "$d/$n" ] || { [ "$2" = all ] && echo "$n"; continue; }	# an app installed since
+		differs "$n" "$CFG/$n" "$d/$n" && echo "$n"
+	done
+	for n in $(ls -1 "$d" 2>/dev/null); do
+		case "$n" in meta|*.*|*-opkg) continue ;; esac
+		case "$SKIP" in *" $n "*) continue ;; esac
+		[ -f "$CFG/$n" ] || echo "$n"; done
+	for f in "$d"/.etc/*; do
+		[ -f "$f" ] || continue; n="$(echo "${f##*/}" | tr % /)"
+		if [ ! -f "$ETC/$n" ] || differs "$n" "$ETC/$n" "$f"; then echo "/etc/$n"; fi; done
+	[ -f "$d/.boot" ] && [ -n "$(boot_diff "$d/.boot")" ] && echo "starts-at-boot"
+	[ -f "$d/.tailscale" ] && have tailscale && { ts_prefs > "$RUN/ts.now"; [ -s "$RUN/ts.now" ] && ! cmp -s "$RUN/ts.now" "$d/.tailscale" && echo tailscale; }
+	return 0
+}
+# services whose "starts at boot" differs now (only ones that exist in both): "name on|off" as it was saved
+boot_diff() { boot_list > "$RUN/boot.now"; awk 'NR==FNR {now[$1]=$2; next} ($1 in now) && now[$1] != $2' "$RUN/boot.now" "$1"; }
+
+fingerprint() { local n; { for n in $(files); do case "$HARMLESS" in *" $n "*) continue ;; esac; echo "$n"; rest "$n" "$CFG/$n"; done; for n in $(others); do echo "$n"; rest "$n" "$ETC/$n"; done; ls "$ETC/rc.d" 2>/dev/null; } | md5sum | cut -c1-32; }
 
 internet_ok() {
-	ping -c 1 -W 3 1.1.1.1 >/dev/null 2>&1 || ping -c 1 -W 3 8.8.8.8 >/dev/null 2>&1 || ping -c 1 -W 3 9.9.9.9 >/dev/null 2>&1 || return 1
-	# names too: a broken DNS setup counts as broken internet
-	# (the router's own lookups, or the ones devices use on the home network)
-	local lan
-	lan="$(ip -4 -o addr show dev br-lan 2>/dev/null | awk '{split($4,a,"/"); print a[1]; exit}')"
-	nslookup openwrt.org >/dev/null 2>&1 || nslookup openwrt.org 127.0.0.1 >/dev/null 2>&1 ||
-		{ [ -n "$lan" ] && nslookup openwrt.org "$lan" >/dev/null 2>&1; }
+	"$JOBS/nettest" ok 20 && { home_ok; return; }
+	# names work for home devices, only the router itself can't look them up: good enough to count as working
+	local s r; read -r s r < "$RUN/net.state" 2>/dev/null
+	[ "$s" = nodns ] && dns_ask "$(lan_ip)" && home_ok
 }
+# the way home devices go: a redirect to a dead port or a second firewall cuts them off while the router is fine
+home_ok() { [ -x "$JOBS/homeside" ] || return 0; "$JOBS/homeside" ok; }
 
 uplink() { ip route show default 2>/dev/null | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -n 1; }
+
+prune() {
+	local id n=0 day=" " week=" " d w age now small=""
+	now="$(date +%s)"; is_small && small=1
+	for id in $(ids); do
+		[ -f "$G/$id/.pin" ] && continue
+		n=$((n + 1)); d=$((id / 86400)); w=$((id / 604800)); age=$(( (now - id) / 86400 ))
+		if [ $n -le 3 ]; then day="$day$d "; week="$week$w "; continue; fi
+		if [ -z "$small" ]; then
+			case "$day" in *" $d "*) ;; *) [ $age -le 7 ] && { day="$day$d "; week="$week$w "; continue; } ;; esac
+			case "$week" in *" $w "*) ;; *) [ $age -le 35 ] && { week="$week$w "; continue; } ;; esac
+		fi
+		rm -rf "${G:?}/$id"
+	done
+}
 
 save() {
 	local id d
 	id="$(date +%s)"; while [ -d "$G/$id" ]; do id=$((id + 1)); done; d="$G/$id"
-	mkdir -p "$d" || return 1
-	for n in $(files); do cp -p "$CFG/$n" "$d/$n"; done
+	snap "$G/.new" "${1:-auto}" && mv "$G/.new" "$d" || { rm -rf "$G/.new"; return 1; }
 	echo "$(date '+%F %T') $(uplink)" > "$d/meta"
-	# keep the newest 3 (an "undo" point is kept apart)
-	set -- $(ls -1 "$G" | grep -E '^[0-9]+$' | sort -rn)
-	[ $# -gt 3 ] && { shift 3; for o in "$@"; do rm -rf "${G:?}/$o"; done; }
+	[ -n "$2" ] && : > "$d/.pin"
+	prune
 	rm -f "$RUN/guard-down-since" "$G/recovered"
 	echo "$id"
 }
 
+# put a point back: only what differs, and never remove the settings of an app installed since
+put_back() {	# put_back <dir> <all|wifi|nowifi>
+	local d="$1" part="$2" n f v
+	for n in $(changed "$d" all); do
+		case "$part/$n" in wifi/wireless|all/*) ;; nowifi/wireless|wifi/*) continue ;; esac
+		case "$n" in
+		/etc/*) f="$d/.etc/$(flat "${n#/etc/}")"; [ -f "$f" ] && cat "$f" > "$ETC/${n#/etc/}" ;;
+		starts-at-boot)
+			boot_diff "$d/.boot" | while read -r f v; do
+				case "$f" in home-ui-*|boot|done|sysfixtime|system|rpcd|uhttpd|cron|log) continue ;; esac
+				if [ "$v" = on ]; then "$ETC/init.d/$f" enable; "$ETC/init.d/$f" start; else "$ETC/init.d/$f" stop; "$ETC/init.d/$f" disable; fi >/dev/null 2>&1
+			done ;;
+		tailscale) ts_back "$d/.tailscale" ;;
+		*)
+			[ -f "$d/$n" ] || continue
+			if [ "$n" = firewall ]; then
+				# what is paused or boosted right now stays so
+				{ rest firewall "$d/$n"; echo; awk -v part=own "$AWK_RULES" "$CFG/$n"; } > "$RUN/fw.$$" && cat "$RUN/fw.$$" > "$CFG/$n"; rm -f "$RUN/fw.$$"
+			else cp -p "$d/$n" "$CFG/$n"; fi ;;
+		esac
+		echo "$n"
+	done > "$RUN/guard-restored"
+	rm -rf /tmp/.uci/* 2>/dev/null	# throw away anything staged but not saved
+}
+ts_back() {
+	local k v a=""
+	while IFS== read -r k v; do
+		case "$k" in exit) a="$a --exit-node=$v" ;; lan) [ -n "$v" ] && a="$a --exit-node-allow-lan-access=$v" ;; dns) [ -n "$v" ] && a="$a --accept-dns=$v" ;; accept) [ -n "$v" ] && a="$a --accept-routes=$v" ;; esac
+	done < "$1"
+	[ -n "$a" ] && t 10 tailscale set $a >/dev/null 2>&1
+}
+reload_changed() {
+	local r="$RUN/guard-restored" s; ch() { grep -qxE "$1" "$r"; }
+	[ -n "$GOOD_DRY" ] && return 0
+	reload_config >/dev/null 2>&1
+	ch network && /etc/init.d/network reload >/dev/null 2>&1
+	ch 'dhcp|/etc/(dnsmasq.conf|dnsmasq.d/.*|hosts)' && { /etc/init.d/dnsmasq restart; /etc/init.d/odhcpd restart; } >/dev/null 2>&1
+	ch 'firewall|/etc/(firewall.user|nftables.d/.*)' && /etc/init.d/firewall reload >/dev/null 2>&1
+	ch '/etc/crontabs/root' && /etc/init.d/cron restart >/dev/null 2>&1
+	ch wireless && { wifi reload >/dev/null 2>&1; "$JOBS/plus" wifi-now >/dev/null 2>&1; }
+	for s in adguardhome AdGuardHome unbound stubby dnscrypt-proxy smartdns https-dns-proxy; do
+		grep -qi "$(echo "$s" | cut -c1-8)" "$r" && [ -x "/etc/init.d/$s" ] && "/etc/init.d/$s" enabled && "/etc/init.d/$s" restart >/dev/null 2>&1; done
+	return 0
+}
+
 restore() {
-	local id="$1" d n undo
+	local id="$1" part="${2:-all}" d
 	[ -n "$id" ] || id="$(latest)"
 	d="$G/$id"
 	[ -n "$id" ] && [ -d "$d" ] || { echo "no saved settings" >&2; return 1; }
 	# keep what is there now, so it can be undone
-	undo="$G/undo"; rm -rf "$undo"; mkdir -p "$undo"
-	for n in $(files); do cp -p "$CFG/$n" "$undo/$n"; done
-	echo "$(date '+%F %T') before going back to $id" > "$undo/meta"
-	for n in $(changed "$id"); do
-		if [ -f "$d/$n" ]; then cp -p "$d/$n" "$CFG/$n"; else rm -f "$CFG/$n"; fi
-		echo "$n"
-	done > "$RUN/guard-restored"
-	# throw away anything staged but not saved, then reload what changed
-	rm -rf /tmp/.uci/* 2>/dev/null
-	reload_config >/dev/null 2>&1
-	grep -qx network "$RUN/guard-restored" && { /etc/init.d/network reload >/dev/null 2>&1; }
-	grep -qxE 'dhcp' "$RUN/guard-restored" && { /etc/init.d/dnsmasq restart >/dev/null 2>&1; /etc/init.d/odhcpd restart >/dev/null 2>&1; }
-	grep -qx firewall "$RUN/guard-restored" && { /etc/init.d/firewall reload >/dev/null 2>&1; }
-	grep -qx wireless "$RUN/guard-restored" && { wifi reload >/dev/null 2>&1; }
+	rm -rf "$G/undo"; snap "$G/undo" undo plain
+	echo "$(date '+%F %T') before going back to $id" > "$G/undo/meta"
+	put_back "$d" "$part"; reload_changed
 	log "went back to the settings from $(cut -d' ' -f1,2 "$d/meta" 2>/dev/null) ($(tr '\n' ' ' < "$RUN/guard-restored"))"
-	return 0
 }
-
+put_exact() {	# exactly as it was, schedules and pauses included
+	local n
+	for n in $(ls -1 "$1"); do case "$n" in meta) ;; *) cmp -s "$1/$n" "$CFG/$n" || { cp -p "$1/$n" "$CFG/$n"; echo "$n"; } ;; esac; done > "$RUN/undo.cfg"
+	put_back "$1" all; cat "$RUN/undo.cfg" >> "$RUN/guard-restored"
+}
 undo() {
 	[ -d "$G/undo" ] || { echo "nothing to undo" >&2; return 1; }
-	local n
-	for n in $(ls -1 "$G/undo"); do [ "$n" = meta ] || cp -p "$G/undo/$n" "$CFG/$n"; done
-	rm -rf /tmp/.uci/* 2>/dev/null
-	reload_config >/dev/null 2>&1; /etc/init.d/network reload >/dev/null 2>&1
-	/etc/init.d/dnsmasq restart >/dev/null 2>&1; /etc/init.d/firewall reload >/dev/null 2>&1; wifi reload >/dev/null 2>&1
+	put_exact "$G/undo"; reload_changed
 	rm -rf "$G/undo"; date +%s > "$G/recovered.undone"
 	log "undid the last restore"
 }
 
 check() {
 	# a router with a modem keeps its clock from the mobile network when it's off
-	[ -x /usr/libexec/home-ui/modem-extra ] && command -v mmcli >/dev/null 2>&1 && /usr/libexec/home-ui/modem-extra time-auto >/dev/null 2>&1
+	[ -x "$JOBS/modem-extra" ] && have mmcli && "$JOBS/modem-extra" time-auto >/dev/null 2>&1
 	[ "$(opt enabled 1)" = 1 ] || return 0
-	local last now since wait
-	last="$(latest)"
+	local last now fp down since wait
+	last="$(latest)"; now="$(date +%s)"
+	fp="$(fingerprint)"
+	[ "$fp" = "$(cat "$RUN/guard-fp" 2>/dev/null)" ] || { echo "$fp" > "$RUN/guard-fp"; echo "$now" > "$RUN/guard-changed-at"; }
 	if internet_ok; then
-		rm -f "$RUN/guard-down-since"
-		date +%s > "$RUN/guard-last-ok"
-		if [ -z "$last" ] || [ -n "$(changed "$last")" ]; then
+		# going back helped: it may do so again another time
+		[ -f "$RUN/guard-verify" ] && rm -f "$G/recovered"
+		rm -f "$RUN/guard-down-since" "$RUN/guard-cause" "$RUN/guard-verify"
+		echo "$now" > "$RUN/guard-last-ok"
+		# (a copy made by an older version lacks the DNS apps' files and the services: make a complete one)
+		if [ -z "$last" ] || [ ! -f "$G/$last/.boot" ] || [ -n "$(changed "$last")" ]; then
 			# changes count as working after they've worked for a while:
 			# wait one more check so a change that breaks things later isn't saved at once
-			if [ -f "$RUN/guard-pending" ] || [ -z "$last" ]; then rm -f "$RUN/guard-pending"; save >/dev/null
-			else touch "$RUN/guard-pending"; fi
+			if [ "$(cat "$RUN/guard-pending" 2>/dev/null)" = "$fp" ] || [ -z "$last" ]; then rm -f "$RUN/guard-pending"; save >/dev/null
+			else echo "$fp" > "$RUN/guard-pending"; fi
 		else rm -f "$RUN/guard-pending"; fi
 		return 0
 	fi
 	rm -f "$RUN/guard-pending"
-	now="$(date +%s)"
-	[ -f "$RUN/guard-down-since" ] || echo "$now" > "$RUN/guard-down-since"
-	since="$(cat "$RUN/guard-down-since")"
-	[ "$(opt auto_recover 1)" = 1 ] || return 0
-	[ -n "$last" ] || return 0
-	# only when something changed since it last worked (an outage at the
-	# provider changes nothing), and only once per saved point
-	[ -n "$(changed "$last")" ] || return 0
-	[ "$(cat "$G/recovered" 2>/dev/null)" = "$last" ] && return 0
+	if [ ! -f "$RUN/guard-down-since" ]; then
+		echo "$now" > "$RUN/guard-down-since"
+		# was it a settings change that stopped the internet? Only then can going back help. When it stopped by
+		# itself (the provider, the modem), whatever you change during the outage is your repair: never undo that.
+		if [ -n "$last" ] && [ -n "$(changed "$last")" ]; then echo change; else echo outage; fi > "$RUN/guard-cause"
+	fi
+	# going back didn't bring the internet back within 4 minutes: the settings weren't the reason, so they return
+	if [ -f "$RUN/guard-verify" ]; then
+		[ $((now - $(cat "$RUN/guard-verify"))) -ge 240 ] || return 0
+		rm -f "$RUN/guard-verify"
+		log "still no internet after going back: the change wasn't the reason, putting it back"
+		undo; return 0
+	fi
+	[ "$(opt auto_recover 1)" = 1 ] && [ -n "$last" ] || return 0
+	[ "$(cat "$RUN/guard-cause" 2>/dev/null)" = change ] && [ -n "$(changed "$last")" ] || return 0
+	[ "$(cat "$G/recovered" 2>/dev/null)" = "$last" ] && return 0	# it didn't help before
 	wait="$(opt wait 10)"; [ "$wait" -ge 2 ] 2>/dev/null || wait=10
+	# counted from the last change: someone may still be working on it
+	down="$(cat "$RUN/guard-down-since")"; since="$(cat "$RUN/guard-changed-at" 2>/dev/null || echo "$down")"
+	[ "$down" -gt "$since" ] && since="$down"
 	[ $((now - since)) -ge $((wait * 60)) ] || return 0
 	log "no internet for $wait minutes after a settings change"
-	restore "$last" && echo "$last" > "$G/recovered" && date +%s > "$G/recovered.at"
-	rm -f "$RUN/guard-down-since"
+	restore "$last" && echo "$last" > "$G/recovered" && date +%s > "$G/recovered.at" && date +%s > "$RUN/guard-verify"
+}
+
+# every 30 s a quick look (the internet test's own result, so nothing is tested twice), a full check every
+# 2 minutes and right when the state changes: an outage gets its real start time
+watch() {
+	local n=0 was="" s r
+	[ -x "$JOBS/modem-extra" ] && ( "$JOBS/modem-extra" restore & ) >/dev/null 2>&1 </dev/null
+	while :; do
+		"$JOBS/nettest" ok 25; read -r s r < "$RUN/net.state" 2>/dev/null
+		if [ $((n % 4)) = 0 ] || [ "$s" != "$was" ]; then check; n=0; fi
+		[ -x "$JOBS/outage" ] && "$JOBS/outage" tick "$s" >/dev/null 2>&1
+		was="$s"; n=$((n + 1))
+		sleep 30
+	done
 }
 
 # show what changed (secrets hidden)
 diffp() {
 	local id="${1:-$(latest)}" n
 	[ -n "$id" ] && [ -d "$G/$id" ] || return 0
-	for n in $(changed "$id"); do
+	for n in $(changed "$id" all); do
 		echo "### $n"
+		case "$n" in /etc/*|tailscale) echo "~ (changed)"; continue ;; starts-at-boot) boot_diff "$G/$id/.boot" | sed 's/\(.*\) on$/~ \1: started at boot, not any more/; s/\(.*\) off$/~ \1: starts at boot now/'; continue ;; esac
 		# 3.4.1: OpenWrt has no "diff": compare setting by setting (uci show of the saved copy and now)
 		{ [ -f "$G/$id/$n" ] && uci -q -c "$G/$id" show "$n"; echo "@@NOW@@"; [ -f "$CFG/$n" ] && uci -q show "$n"; } 2>/dev/null | awk '
 			function hide(k, v) { return (k ~ /\.(key|password|private_key|preshared_key|psk|secret|token|auth_key|sae_password|tg_token)$/) ? "••••••" : v }
@@ -150,14 +309,34 @@ diffp() {
 	done
 }
 
+list() {
+	local id c=""
+	[ "$1" = -j ] || { for id in $(ids); do echo "$id $(cat "$G/$id/meta" 2>/dev/null)"; done; return; }
+	printf '['
+	for id in $(ids); do
+		printf '%s{"id":"%s","uplink":"%s","why":"%s","pinned":%s}' "$c" "$id" "$(jesc "$(cut -d' ' -f3- "$G/$id/meta" 2>/dev/null)")" "$(jesc "$(cat "$G/$id/.why" 2>/dev/null)")" "$([ -f "$G/$id/.pin" ] && echo true || echo false)"
+		c=,
+	done
+	printf ']\n'
+}
+
 case "$1" in
 	check) check ;;
-	watch) while :; do check; sleep 120; done ;;
-	save) if [ "$2" = -f ] || internet_ok; then save; else echo "the internet doesn't work right now" >&2; exit 1; fi ;;
-	list) for id in $(ls -1 "$G" 2>/dev/null | grep -E '^[0-9]+$' | sort -rn); do echo "$id $(cat "$G/$id/meta" 2>/dev/null)"; done ;;
-	changed) changed "${2:-$(latest)}" ;;
+	watch) watch ;;
+	save)
+		f=""; [ "$2" = -f ] && { f=1; shift; }
+		if [ -n "$f" ] || internet_ok; then save "${2:-you}" "$3"; else echo "the internet doesn't work right now" >&2; exit 1; fi ;;
+	list) list "$2" ;;
+	changed) changed "${2:-$(latest)}" "$3" ;;
 	diff) diffp "$2" ;;
-	restore) restore "$2" ;;
+	restore) restore "$2" "$3" ;;
 	undo) undo ;;
-	*) sed -n '2,13p' "$0"; exit 1 ;;
+	pin) [ -d "$G/$2" ] && : > "$G/$2/.pin" ;;
+	unpin) rm -f "$G/$2/.pin"; prune ;;
+	undo-point) rm -rf "$G/undo"; snap "$G/undo" undo plain; echo "$(date '+%F %T') ${2:-before a change}" > "$G/undo/meta" ;;
+	# a copy outside the list, to try something and get back exactly (the one-tap fixes use it)
+	point) [ -n "$2" ] && rm -rf "$2" && snap "$2" try plain ;;
+	from) [ -d "$2" ] || exit 1; put_exact "$2"; reload_changed ;;
+	delete) case "$2" in ''|*[!0-9]*) exit 1 ;; esac; rm -rf "${G:?}/$2" ;;
+	*) sed -n '2,17p' "$0"; exit 1 ;;
 esac

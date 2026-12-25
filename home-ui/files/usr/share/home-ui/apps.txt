@@ -1,0 +1,122 @@
+# Router Home: who does what. Apps that do the same job get in each other's way; OpenWrt doesn't warn about it.
+# Used by the Clashes page, the warning before an install, the Connection check, "Get me online" and
+# "Reset settings". One line per app; the parts between | are:
+#   id | name | packages (* allowed) | service names | program | jobs | ports it wants by default | optional?
+# optional "off": a router works without it, so it may be switched off to get back online.
+#
+# =job lines: =job | what it is | how many at once | what goes wrong with two
+#   one    only one can do it
+#   front  one in front, the others can stand behind it on another port
+#   all    they run together, but one "no" from any of them is enough to block something
+=dns|Answer website names|front|The second one can't start. If dnsmasq is the one that loses, devices get no address either.
+=dnsup|Choose which DNS service is asked|one|The last one to write its servers wins. Dead servers can stay behind when one of them stops.
+=forcedns|Send all name lookups to the router|one|Their redirects point to different apps, and one that stays behind cuts website names off.
+=ads|Block ads and sites|one|It costs memory, and you can't tell which one blocks a site.
+=tunnel|Carry all your traffic|one|Traffic goes round in circles between two tunnels, or one wins without saying so.
+=line|Choose the internet line|one|The first rules win. The settings of the other one are ignored.
+=filter|Block traffic|all|A block in any one of them stops the traffic, whatever the others allow.
+=shaper|Shape the internet speed|one|Two of them fight, or the traffic goes around them.
+=dhcp|Give devices an address|one|The second one can't start, or devices get different settings each time.
+=portal|Show a sign-in page to guests|one|Guests accepted by one are still blocked by the other.
+=watchdog|Act when the internet fails|one|They restart or undo each other's work.
+=wifi|Switch or steer WiFi|one|One turns WiFi off after the other turned it on, or devices jump between access points.
+=web|Web pages on ports 80 and 443|one|The second one can't start. If that is uhttpd, Router Home is gone.
+=modem|Talk to the modem|one|Both open the same modem port, and the connection drops.
+=clock|Set the clock|one|Two programs pull the clock in different directions.
+=mdns|Announce device names (port 5353)|one|The second one can't start, or printers and TVs disappear.
+=files|Share files (port 445)|one|The second one can't start.
+=ssh|Accept SSH (port 22)|one|The second one can't start.
+#
+dnsmasq|dnsmasq|dnsmasq dnsmasq-dhcpv6 dnsmasq-full|dnsmasq|dnsmasq|dns dhcp|53 67|
+adguardhome|AdGuard Home|adguardhome luci-app-adguardhome|adguardhome AdGuardHome|AdGuardHome|dns ads|53 3000|off
+unbound|Unbound|unbound-daemon|unbound|unbound|dns|53|off
+bind|BIND|bind-server|named|named|dns|53|off
+smartdns|SmartDNS|smartdns|smartdns|smartdns|dns|53|off
+antiblock|AntiBlock|antiblock|antiblock|antiblock|dns|53|off
+kresd|Knot Resolver|knot-resolver|kresd|kresd|dns|53|off
+pdnsrec|PowerDNS Recursor|pdns-recursor|pdns-recursor|pdns_recursor|dns|53|off
+pdns|PowerDNS|pdns|pdns|pdns_server|dns|53|off
+nsd|NSD|nsd|nsd|nsd|dns|53|off
+knot|Knot DNS|knot|knotd|knotd|dns|53|off
+dnsdist|dnsdist|dnsdist dnsdist-full|dnsdist|dnsdist|dns|53|off
+coredns|CoreDNS|coredns|coredns|coredns|dns|5353|off
+dnsproxy|dnsproxy|dnsproxy|dnsproxy|dnsproxy|dns|5353|off
+dnscrypt|dnscrypt-proxy|dnscrypt-proxy2 dnscrypt-proxy|dnscrypt-proxy|dnscrypt-proxy|dns|53|off
+stubby|Stubby|stubby|stubby|stubby|dns|5453|off
+doh|https-dns-proxy|https-dns-proxy luci-app-https-dns-proxy|https-dns-proxy|https-dns-proxy|dnsup forcedns|5053 5054|off
+nextdns|NextDNS|nextdns|nextdns|nextdns|dnsup||off
+familydns|family-dns|family-dns|||dnsup forcedns ads||off
+adblock|adblock|adblock luci-app-adblock|adblock||ads forcedns||off
+adblockfast|adblock-fast|adblock-fast luci-app-adblock-fast|adblock-fast||ads forcedns||off
+wireguard|WireGuard VPN|wireguard-tools|||tunnel|51820|off
+amneziawg|AmneziaWG VPN|amneziawg-tools|||tunnel|51820|off
+burrow|VPN services (burrow)|burrow|burrow||tunnel||off
+tailscale|Tailscale|tailscale|tailscale|tailscaled|tunnel|41641|off
+zerotier|ZeroTier|zerotier|zerotier|zerotier-one|tunnel|9993|off
+netbird|NetBird|netbird|netbird|netbird|tunnel|51820|off
+openvpn|OpenVPN|openvpn-openssl openvpn-mbedtls openvpn-wolfssl|openvpn|openvpn|tunnel|1194|off
+openconnect|OpenConnect|openconnect luci-proto-openconnect||openconnect|tunnel||off
+strongswan|strongSwan|strongswan strongswan-*|swanctl ipsec|charon|tunnel|500 4500|off
+libreswan|Libreswan|libreswan|ipsec|pluto|tunnel|500 4500|off
+softether|SoftEther|softethervpn5-client softethervpn5-bridge softethervpn5-server|softethervpnclient softethervpnbridge softethervpnserver|vpnclient|tunnel||off
+singbox|sing-box|sing-box|sing-box|sing-box|tunnel||off
+v2raya|v2rayA|v2raya|v2raya|v2raya|tunnel|2017|off
+xray|Xray|xray-core|xray|xray|tunnel||off
+hev|hev-socks5-tunnel|hev-socks5-tunnel|hev-socks5-tunnel|hev-socks5-tunnel|tunnel||off
+nebula|Nebula|nebula|nebula|nebula|tunnel|4242|off
+tinc|tinc|tinc|tinc|tincd|tunnel|655|off
+mwan3|mwan3|mwan3 luci-app-mwan3|mwan3|mwan3track|line watchdog||off
+pbr|pbr|pbr pbr-* luci-app-pbr|pbr||line||off
+shunt|shunt|shunt|shunt||line||off
+travelmate|travelmate|travelmate luci-app-travelmate|travelmate||line watchdog wifi||off
+keepalived|keepalived|keepalived keepalived-sync|keepalived|keepalived|line||off
+firewall|OpenWrt's firewall|firewall4 firewall|firewall||filter||
+banip|banIP|banip luci-app-banip|banip||filter||off
+crowdsec|CrowdSec|crowdsec-firewall-bouncer|crowdsec-firewall-bouncer|cs-firewall-bouncer|filter||off
+fail2ban|fail2ban|fail2ban|fail2ban||filter||off
+docker|Docker|dockerd docker luci-app-dockerman|dockerd|dockerd|filter||off
+geoip|geoip-shell|geoip-shell geoip-shell-*|geoip-shell-init||filter||off
+snort|Snort|snort3|snort|snort|filter||off
+sqm|SQM|sqm-scripts luci-app-sqm|sqm||shaper||off
+qosify|qosify|qosify luci-app-qosify|qosify||shaper||off
+qos|qos-scripts|qos-scripts luci-app-qos|qos||shaper||off
+trafficshaper|trafficshaper|trafficshaper|trafficshaper||shaper||off
+ppeqos|Qualcomm hardware QoS|qca-ppe-qos|qca-ppe-qos||shaper||off
+odhcpd|odhcpd|odhcpd odhcpd-ipv6only|odhcpd|odhcpd|dhcp|547|
+iscdhcp|ISC DHCP|isc-dhcp-server-ipv4 isc-dhcp-server-ipv6|dhcpd dhcpd6|dhcpd|dhcp|67|off
+kea|Kea DHCP|kea-dhcp4 kea-dhcp6|kea|kea-dhcp4|dhcp|67|off
+chilli|CoovaChilli|coova-chilli|chilli|chilli|portal dhcp|67 3990|off
+opennds|openNDS|opennds|opennds|opennds|portal filter|2050|off
+nodogsplash|nodogsplash|nodogsplash|nodogsplash|nodogsplash|portal filter|2050|off
+uspot|uspot|uspot|uspot uspotfilter||portal filter||off
+wifidog|wifidog|wifidog wifidog-tls|wifidog|wifidog|portal filter|2060|off
+wifidogx|apfree-wifidog|apfree-wifidog|wifidogx|wifidogx|portal filter|2060|off
+simpleportal|simple-captive-portal|simple-captive-portal|simple-captive-portal||portal filter||off
+watchcat|watchcat|watchcat luci-app-watchcat|watchcat||watchdog||off
+apinger|apinger|apinger|apinger|apinger|watchdog||off
+foolsm|foolsm|foolsm|foolsm|foolsm|watchdog||off
+pingcheck|pingcheck|pingcheck|pingcheck|pingcheck|watchdog||off
+wifischedule|wifischedule|wifischedule luci-app-wifischedule|wifi_schedule||wifi||off
+usteer|usteer|usteer luci-app-usteer|usteer|usteerd|wifi||off
+dawn|DAWN|dawn luci-app-dawn|dawn|dawn|wifi||off
+prplmesh|prplMesh|prplmesh|prplmesh||wifi||off
+uhttpd|uhttpd (this page)|uhttpd|uhttpd|uhttpd|web|80 443|
+nginx|nginx|nginx-ssl nginx-full nginx|nginx|nginx|web|80 443|off
+lighttpd|lighttpd|lighttpd|lighttpd|lighttpd|web|80|off
+apache|Apache|apache|apache2|apache2|web|80|off
+haproxy|HAProxy|haproxy|haproxy|haproxy|web|80 443|off
+sslh|sslh|sslh|sslh|sslh|web|443|off
+modemmanager|ModemManager|modemmanager luci-proto-modemmanager|modemmanager|ModemManager|modem||
+qmi|uqmi|uqmi luci-proto-qmi|||modem||
+mbim|umbim|umbim luci-proto-mbim|||modem||
+ncm|comgt|comgt comgt-ncm luci-proto-ncm luci-proto-3g|||modem||
+sysntpd|OpenWrt's time sync||sysntpd|ntpd|clock|123|
+chrony|chrony|chrony chrony-nts|chronyd|chronyd|clock|123|off
+ntpd|ntpd|ntpd|ntpd|ntpd|clock|123|off
+umdns|umdns|umdns|umdns|umdns|mdns|5353|off
+avahi|Avahi|avahi-dbus-daemon avahi-nodbus-daemon|avahi-daemon|avahi-daemon|mdns|5353|off
+mdnsd|mDNSResponder|mdnsresponder|mDNSResponder mdnsd|mdnsd|mdns|5353|off
+ksmbd|ksmbd|ksmbd-server luci-app-ksmbd|ksmbd|ksmbd.mountd|files|445|off
+samba|Samba|samba4-server luci-app-samba4|samba4|smbd|files|445|off
+dropbear|Dropbear|dropbear|dropbear|dropbear|ssh|22|
+openssh|OpenSSH|openssh-server openssh-server-pam|sshd|sshd|ssh|22|off

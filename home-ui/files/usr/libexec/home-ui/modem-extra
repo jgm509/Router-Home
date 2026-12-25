@@ -5,16 +5,17 @@
 #   modem-extra sim-slot <n>      make SIM slot n the one the modem uses (it restarts)
 #   modem-extra sms-list | sms-send <file with number\ntext> | sms-delete <index>
 #   modem-extra time | time-set   network time from the carrier / set the router clock from it
+#   modem-extra trial <esim|slot|bands> <old value>   give a new choice 3 minutes to find service, else go back
+#   modem-extra trial-status | trial-keep | trial-back | restore (after a restart in the middle of a test)
 #   modem-extra gps-status | gps-get | gps-install <tar.gz> | gps-remove
 # Every call to the modem has a time limit, so a silent port can't hang Router Home.
-RUN=/tmp/home-ui
+. /usr/share/home-ui/lib.sh
+JOBS=${JOBS:-/usr/libexec/home-ui}
 GPSDIR=${GPSDIR:-/usr/lib/stockgnss}
-mkdir -p "$RUN"
+KEEPDIR=${KEEPDIR:-/etc/home-ui}	# survives a restart
 
-have() { command -v "$1" >/dev/null 2>&1; }
-t() { local s="$1"; shift; if have timeout; then timeout "$s" "$@"; else "$@"; fi; }
 mm() { t 15 mmcli "$@" 2>/dev/null; }
-esc() { printf '%s' "$1" | awk 'BEGIN{ORS=""} {gsub(/\\/,"\\\\"); gsub(/"/,"\\\""); gsub(/\t/,"\\t"); gsub(/\r/,""); if (NR>1) printf "\\n"; print}'; }
+esc() { jesc "$1"; }
 json_or_null() { case "$1" in \{*) printf '%s' "$1" ;; *) printf 'null' ;; esac; }
 
 # the modem's QMI channel for qmicli: through MBIM (shared with ModemManager) or a QMI port
@@ -25,6 +26,26 @@ qmi() {
 	if [ -n "$p" ]; then t 12 qmicli -p -d "/dev/$p" --device-open-mbim "$@" 2>&1; return; fi
 	p="$(echo "$j" | jsonfilter -e '@.modem.generic.ports[*]' 2>/dev/null | sed -n 's/^\([^ ]*\) (qmi)$/\1/p' | head -n1)"
 	[ -n "$p" ] && t 12 qmicli -p -d "/dev/$p" "$@" 2>&1
+}
+
+mget() { mm -J -m any | jsonfilter -e "$1" 2>/dev/null; }
+registered() { case "$(mget '@.modem["3gpp"]["registration-state"]')" in home|roaming) return 0 ;; esac; return 1; }
+cur_bands() { mget '@.modem.generic["current-bands"][*]' | tr '\n' '|' | sed 's/|$//'; }
+up_s() { cut -d. -f1 /proc/uptime; }
+bg() { if have setsid; then ( setsid "$@" & ) </dev/null >/dev/null 2>&1; else ( "$@" & ) </dev/null >/dev/null 2>&1; fi; }
+# the mobile connection's network device
+modem_dev() {
+	local i
+	for i in $(uci -q show network | sed -n "s/^network\.\([^.=]*\)\.proto='\(modemmanager\|qmi\|mbim\|ncm\)'$/\1/p"); do
+		ifstatus "$i" 2>/dev/null | jsonfilter -e '@.l3_device' 2>/dev/null; done | head -n1
+}
+# put back what worked before
+go_back() {
+	case "$1" in
+	bands) mm -m any --set-current-bands="${2:-any}" >/dev/null || mm -m any --set-current-bands=any >/dev/null ;;
+	slot) mm -m any --set-primary-sim-slot="$2" >/dev/null ;;
+	esim) NO_TRIAL=1 "$JOBS/esim-job" enable "$2" ;;
+	esac
 }
 
 case "$1" in
@@ -46,14 +67,23 @@ info)
 	;;
 bands)
 	case "$2" in ''|*[!a-z0-9\|-]*) echo '{"error":"bad band list"}'; exit 0 ;; esac
+	had=""; registered && had=1; old="$(cur_bands)"
 	out="$(mm -m any --set-current-bands="$2" 2>&1)"
-	if echo "$out" | grep -qi 'success'; then logger -t home-ui "modem bands set to $2"; echo '{"ok":true}'
+	if echo "$out" | grep -qi 'success'; then
+		logger -t home-ui "modem bands set to $2"
+		# no service on them within 3 minutes: the old ones come back
+		[ -n "$had" ] && [ "$2" != any ] && { bg "$0" trial bands "$old"; echo '{"ok":true,"trial":true}'; exit 0; }
+		echo '{"ok":true}'
 	else printf '{"error":"%s"}\n' "$(esc "$(echo "$out" | tail -n 2)")"; fi
 	;;
 sim-slot)
 	case "$2" in [1-9]) ;; *) echo '{"error":"bad slot"}'; exit 0 ;; esac
+	had=""; registered && had=1; old="$(mget '@.modem.generic["primary-sim-slot"]')"
 	out="$(mm -m any --set-primary-sim-slot="$2" 2>&1)"
-	if echo "$out" | grep -qi 'success'; then logger -t home-ui "modem primary SIM slot set to $2"; echo '{"ok":true}'
+	if echo "$out" | grep -qi 'success'; then
+		logger -t home-ui "modem primary SIM slot set to $2"
+		case "$had/$old" in 1/[1-9]) [ "$old" != "$2" ] && { bg "$0" trial slot "$old"; echo '{"ok":true,"trial":true}'; exit 0; } ;; esac
+		echo '{"ok":true}'
 	else printf '{"error":"%s"}\n' "$(esc "$(echo "$out" | tail -n 2)")"; fi
 	;;
 sms-list)
@@ -111,6 +141,51 @@ time-set|time-auto)
 	logger -t home-ui "clock set from the mobile network ($n, was $diff s off)"
 	printf '{"ok":true,"changed":true,"time":"%s"}\n' "$(date '+%F %T %Z')"
 	;;
+trial)
+	# a wrong SIM, eSIM or band leaves a router with only mobile internet offline, and nobody can reach it from
+	# far away: the new choice is only kept when it finds service (or somebody taps "Keep it")
+	what="$2"; old="$3"; F="$RUN/trial.json"
+	[ -n "$old" ] || exit 0
+	rm -f "$RUN/trial.keep" "$RUN/trial.back"; echo $$ > "$RUN/trial.pid"
+	mkdir -p "$KEEPDIR"; echo "$what $old" > "$KEEPDIR/modem-trial"
+	limit=${TRIAL_LIMIT:-180}; [ "$what" = bands ] || limit=$((limit * 3 / 2))		# the modem itself restarts for another SIM
+	T0="$(up_s)"; sleep 10; end=""
+	while :; do
+		el=$(( $(up_s) - T0 )); reg="$(mget '@.modem["3gpp"]["registration-state"]')"; net=false
+		op="$(mget '@.modem["3gpp"]["operator-name"]')"; [ "$op" = "--" ] && op=""
+		case "$reg" in home|roaming)
+			d="$(modem_dev)"
+			if [ -n "$d" ]; then
+				if "$JOBS/nettest" dev "$d" || { [ "$(out_dev)" = "$d" ] && "$JOBS/nettest" ok 5; }; then net=true; fi
+			else net=true; fi ;;		# no connection set up on it: registered is all it can do
+		esac
+		printf '{"state":"running","what":"%s","left":%s,"reg":"%s","operator":"%s","net":%s}\n' "$what" "$((limit - el))" "$reg" "$(esc "$op")" "$net" > "$F"
+		[ $net = true ] && { end=kept; break; }
+		[ -f "$RUN/trial.keep" ] && { end=kept; break; }
+		{ [ -f "$RUN/trial.back" ] || [ $el -ge $limit ]; } && { end=back; break; }
+		sleep 4
+	done
+	if [ $end = back ]; then
+		printf '{"state":"running","what":"%s","left":0,"back":true}\n' "$what" > "$F"
+		logger -t home-ui "mobile: no service with the new $what choice, going back"
+		go_back "$what" "$old"
+	else logger -t home-ui "mobile: the new $what choice works, kept"; fi
+	rm -f "$KEEPDIR/modem-trial" "$RUN/trial.pid" "$RUN/trial.keep" "$RUN/trial.back"
+	printf '{"state":"%s","what":"%s","at":%s}\n' "$end" "$what" "$(date +%s)" > "$F"
+	;;
+trial-status) cat "$RUN/trial.json" 2>/dev/null || echo '{"state":"idle"}' ;;
+trial-keep) : > "$RUN/trial.keep"; echo '{"ok":true}' ;;
+trial-back) : > "$RUN/trial.back"; echo '{"ok":true}' ;;
+restore)
+	# the router lost power during a band test or a trial: the modem remembers its last bands, so without this
+	# it could stay locked to one band for good
+	[ -f "$KEEPDIR/band-test" ] || [ -f "$KEEPDIR/modem-trial" ] || exit 0
+	[ -f "$RUN/bandtest.pid" ] && kill -0 "$(cat "$RUN/bandtest.pid")" 2>/dev/null && exit 0
+	[ -f "$RUN/trial.pid" ] && kill -0 "$(cat "$RUN/trial.pid")" 2>/dev/null && exit 0
+	i=0; while [ $i -lt 60 ]; do [ -n "$(mget '@.modem.generic.state')" ] && break; sleep 5; i=$((i + 1)); done
+	if [ -f "$KEEPDIR/band-test" ]; then go_back bands "$(cat "$KEEPDIR/band-test")"; rm -f "$KEEPDIR/band-test"; logger -t home-ui "bands put back after an interrupted band test"; fi
+	if [ -f "$KEEPDIR/modem-trial" ]; then read -r what old < "$KEEPDIR/modem-trial"; exec "$0" trial "$what" "$old"; fi
+	;;
 band-test)
 	# lock to one LTE band at a time (5G bands stay allowed, as 5G here
 	# needs an LTE anchor), measure, then put the old bands back
@@ -119,12 +194,12 @@ band-test)
 	OUT="$RUN/bandtest.json"
 	orig="$(mm -J -m any | jsonfilter -e '@.modem.generic["current-bands"][*]' 2>/dev/null | tr '\n' '|' | sed 's/|$//')"
 	nr="$(mm -J -m any | jsonfilter -e '@.modem.generic["supported-bands"][*]' 2>/dev/null | grep '^ngran-' | tr '\n' '|' | sed 's/|$//')"
-	echo "$orig" > "$RUN/bandtest.orig"
+	echo "$orig" > "$RUN/bandtest.orig"; mkdir -p "$KEEPDIR"; echo "$orig" > "$KEEPDIR/band-test"
 	mm -m any --signal-setup=5 >/dev/null
 	res=""; n=0; total=$(echo $list | wc -w)
 	restore() {
 		mm -m any --set-current-bands="${orig:-any}" >/dev/null || mm -m any --set-current-bands=any >/dev/null
-		rm -f "$RUN/bandtest.orig"
+		rm -f "$RUN/bandtest.orig" "$KEEPDIR/band-test"
 	}
 	trap 'restore; printf "{\"state\":\"stopped\",\"results\":[%s]}\n" "${res#,}" > "$OUT"; exit 0' INT TERM
 	for b in $list; do
@@ -164,7 +239,7 @@ band-test-stop)
 	[ -f "$RUN/bandtest.pid" ] && kill "$(cat "$RUN/bandtest.pid")" 2>/dev/null
 	sleep 1
 	o="$(cat "$RUN/bandtest.orig" 2>/dev/null)"
-	[ -f "$RUN/bandtest.orig" ] && { mm -m any --set-current-bands="${o:-any}" >/dev/null || mm -m any --set-current-bands=any >/dev/null; rm -f "$RUN/bandtest.orig"; }
+	[ -f "$RUN/bandtest.orig" ] && { mm -m any --set-current-bands="${o:-any}" >/dev/null || mm -m any --set-current-bands=any >/dev/null; rm -f "$RUN/bandtest.orig" "$KEEPDIR/band-test"; }
 	echo '{"ok":true}'
 	;;
 gps-status)
@@ -210,5 +285,5 @@ gps-install)
 	echo '{"ok":true}'
 	;;
 gps-remove) rm -rf "$GPSDIR" /lib/upgrade/keep.d/home-ui-gps "$RUN/gps.json"; echo '{"ok":true}' ;;
-*) sed -n '2,9p' "$0"; exit 1 ;;
+*) sed -n '2,11p' "$0"; exit 1 ;;
 esac

@@ -4,7 +4,7 @@
 App.register('devices', {
 	async render(page) {
 		const { h, row, group, sectionTitle, icon, fmt, every, hint, seg } = App;
-		let filter = 'all', query = '', list = [], view = 'list', hasNlbw = false, nlbw = null, wifi = null, guestIfs = new Set();
+		let showOld = false, filter = 'all', query = '', list = [], view = 'list', hasNlbw = false, nlbw = null, wifi = null, guestIfs = new Set();
 
 		const search = h('input', { class: 'search', type: 'search', placeholder: 'Search by name, address or MAC', 'aria-label': 'Search devices',
 			oninput: e => { query = e.target.value.toLowerCase(); draw(); } });
@@ -22,7 +22,7 @@ App.register('devices', {
 		}).catch(() => { });
 
 		function drawChips() {
-			const counts = { all: list.length, online: list.filter(d => d.online).length, paused: list.filter(d => d.paused).length };
+			const counts = { all: list.filter(d => !d.leftover).length, online: list.filter(d => d.online).length, paused: list.filter(d => d.paused).length };
 			chips.replaceChildren(...[['all', 'All'], ['online', 'Connected'], ['paused', 'Paused']].map(([k, l]) =>
 				h('button', { type: 'button', class: 'chip', 'aria-pressed': filter === k ? 'true' : 'false', onclick: () => { filter = k; drawChips(); draw(); } }, `${l} ${counts[k]}`)));
 		}
@@ -41,7 +41,7 @@ App.register('devices', {
 					list.length ? 'No devices match.' : 'No devices yet. They show up here once they connect to your WiFi or a LAN port.')));
 				return;
 			}
-			const on = shown.filter(d => d.online), off = shown.filter(d => !d.online);
+			const on = shown.filter(d => d.online), off = shown.filter(d => !d.online && !d.leftover), old = shown.filter(d => d.leftover);
 			const mk = d => {
 				/* the button only toggles this device's own pause rule; a pause
 				 * set by a person (see people.js) is left alone */
@@ -65,15 +65,17 @@ App.register('devices', {
 			body.replaceChildren(
 				on.length ? sectionTitle(`Connected now`) : null, on.length ? group(...on.map(mk)) : null,
 				off.length ? sectionTitle('Seen before', forgetAll(off)) : null, off.length ? group(...off.map(mk)) : null,
+				old.length ? sectionTitle('Old private addresses', forgetAll(old)) : null,
+				old.length ? group(row({ icon: 'phone', label: `${old.length} old address${old.length > 1 ? 'es' : ''}`, sub: 'From phones that change their address. They go away by themselves when their time is up', right: showOld ? 'Hide' : 'Show', onClick: () => { showOld = !showOld; draw(); } }), ...(showOld ? old.map(mk) : [])) : null,
 				hint('Tap a device to rename it, give it a fixed address or pause its internet.'),
-				hasNlbw || !on.some(d => !d.wifi) ? null : hint('Live speeds of devices on a cable need nlbwmon: install it from System settings → Software, or run apk add nlbwmon. Monthly totals per device are on Interfaces → Data usage.')
+				hasNlbw || !on.some(d => !d.wifi) ? null : hint('Live speeds of devices on a cable need nlbwmon: install it under More → Advanced → Apps, or run apk add nlbwmon. Monthly totals per device are on Interfaces → Data usage.')
 			);
 		}
 
 		/* the network as a picture: the router at the top, devices grouped by
 		 * how they connect (WiFi band and network, cable, seen before) */
 		function drawMap(shown) {
-			const on = shown.filter(d => d.online), off = shown.filter(d => !d.online);
+			const on = shown.filter(d => d.online), off = shown.filter(d => !d.online && !d.leftover);
 			const node = d => h('button', { type: 'button', class: 'map-node', onclick: () => openDevice(d, load) },
 				h('span', { class: 'ic' }, icon(d.kind)),
 				h('span', { class: 't' }, d.label),
@@ -101,7 +103,7 @@ App.register('devices', {
 				kids.push(h('div', { class: 'map-nodes' }, ...off.map(node)));
 			}
 			if (!shown.length) kids.push(h('div', { class: 'group' }, h('div', { class: 'empty' }, 'No devices match.')));
-			if (!hasNlbw && on.some(d => !d.wifi)) kids.push(hint('Live speeds of devices on a cable need nlbwmon: install it from System settings → Software, or run apk add nlbwmon.'));
+			if (!hasNlbw && on.some(d => !d.wifi)) kids.push(hint('Live speeds of devices on a cable need nlbwmon: install it under More → Advanced → Apps, or run apk add nlbwmon.'));
 			body.replaceChildren(...kids);
 		}
 
@@ -109,10 +111,14 @@ App.register('devices', {
 		function forgetAll(off) {
 			return h('a', { class: 'link', href: '#', onclick: async e => {
 				e.preventDefault();
-				if (!await App.confirm(`Forget ${off.length} device${off.length > 1 ? 's' : ''}?`, 'Every device under "Seen before" is removed from the list, with its name, fixed address, pause rules and screen-time limit. A device that connects again shows up as new.', 'Forget all', true)) return;
+				if (!await App.confirm(`Forget ${off.length} device${off.length > 1 ? 's' : ''}?`, off[0].leftover ? 'These old addresses are removed from the list. Nothing was saved for them.' : 'Every device under "Seen before" is removed from the list, with its name, fixed address, pause rules and screen-time limit. A device that connects again shows up as new.', 'Forget all', true)) return;
 				await App.busy(null, async () => {
-					await App.rpc('home-ui', 'plus', { action: 'forget', a: off.map(d => d.mac).join(' ') }, { raw: true });
-					App.toast('Forgotten'); await load();
+					const r = await App.rpc('home-ui', 'plus', { action: 'forget', a: off.map(d => d.mac).join(' ') }, { raw: true });
+					if (r && r.error) throw new Error(r.error);
+					await load();
+					/* say what really happened */
+					const left = off.filter(d => list.some(x => x.mac === d.mac && !x.online)).length;
+					App.toast(left ? `${left} of ${off.length} are still there` : 'Forgotten', { bad: !!left });
 				});
 			} }, 'Forget all');
 		}
@@ -179,6 +185,7 @@ function openDevice(d, reload) {
 		h('div', { class: 'field' }, h('span', 'Days'), dayChips),
 		field('Pause from', from), field('Until', to));
 
+	const byAddr = d.private && d.ownIp && !(d.ips[0] || '').includes(':');
 	const w = d.wifi;
 	const facts = h('dl', { class: 'kv' },
 		h('dt', 'Status'), h('dd', d.paused ? 'Internet paused' : (d.online ? 'Connected' : 'Not connected')),
@@ -187,7 +194,8 @@ function openDevice(d, reload) {
 			w.rx && w.rx.rate ? [h('dt', 'Link speed'), h('dd', `↓ ${Math.round(w.rx.rate / 1000)} / ↑ ${Math.round((w.tx && w.tx.rate || 0) / 1000)} Mbps${w.rx.mhz ? ` · ${w.rx.mhz} MHz` : ''}`)] : null,
 			w.connected ? [h('dt', 'Connected for'), h('dd', fmt.duration(w.connected))] : null] :
 			(d.online ? [h('dt', 'Connection'), h('dd', 'Cable (LAN port)')] : null),
-		d.ips.length ? [h('dt', 'Address'), h('dd', d.ips.join(', '))] : null,
+		d.ips.length ? [h('dt', 'Address'), h('dd', d.ips.join(', ') + (d.ownIp && d.private ? ' (set on the device)' : ''))] : null,
+		(d.oldIps || []).length ? [h('dt', 'Before'), h('dd', d.oldIps.join(', '))] : null,
 		h('dt', 'MAC'), h('dd', { class: 'mono' }, fmt.mac(d.mac)));
 
 	sheet(d.label, close => {
@@ -195,7 +203,14 @@ function openDevice(d, reload) {
 			const label = hostName(name.value) || d.label;
 			const hostVals = {};
 			/* name + reserved address live in a DHCP "host" entry */
-			if (name.value.trim() || reserve.checked) {
+			/* a private address that can change, with an address typed in on the device: only the address stays the same,
+			 * so the name goes with that */
+			if (byAddr && !reserve.checked) {
+				const nm = hostName(name.value);
+				if (nm && d.nameEntry) await uci.set('dhcp', d.nameEntry['.name'], { name: nm });
+				else if (nm) await uci.add('dhcp', 'domain', { name: nm, ip: d.ips[0], home_ui: '1' });
+				else if (d.nameEntry) await uci.remove('dhcp', d.nameEntry['.name']);
+			} else if (name.value.trim() || reserve.checked) {
 				if (reserve.checked && !/^\d{1,3}(\.\d{1,3}){3}$/.test(ip.value.trim())) throw new Error('Enter an address like 192.168.1.50');
 				hostVals.mac = d.mac; hostVals.name = hostName(name.value) || undefined;
 				hostVals.dns = '1';
@@ -240,6 +255,8 @@ function openDevice(d, reload) {
 			sectionTitle('Name'),
 			h('div', { class: 'group' }, field('Device name', name)),
 			hint('Letters, numbers and dashes. Spaces become dashes. Other devices can reach it as name.lan.'),
+			byAddr ? App.note(`Its address ${d.ips[0]} was typed in on the device, so it never tells the router its name. Give it a name here: the name stays with ${d.ips[0]}, also when its MAC address changes. A pause doesn't stay: that goes by MAC address.`) :
+			d.private && !d.host ? App.note('This device uses a private address. If it changes for every connection (the default on GrapheneOS), the router sees a new device each time, and a name, fixed address or pause doesn\'t stick. To change that for your own WiFi: on the phone, open this WiFi network → Privacy → per-network address.') : null,
 			sectionTitle('Internet access'),
 			d.person ? group(row({ icon: 'user', label: `Part of ${d.person}`,
 				sub: d.personPause.length ? 'Paused by this person — change it on the People page' : 'Pause and bedtime are set for the whole person',
@@ -259,7 +276,7 @@ function openDevice(d, reload) {
 			d.ips.some(x => !x.includes(':')) ? group(row({ icon: 'globe', label: 'Forward a port to this device', sub: 'For a game server, camera or home server', onClick: () => { close(); Firewall.openForward(null, null, null, { ip: (d.host && d.host.ip) || d.ips.find(x => !x.includes(':')), name: d.name }); } })) : null,
 			h('div', { class: 'actions' }, btn('Cancel', close, 'secondary'), save),
 			/* 3.2.6: on the router (plus forget): also its DHCP lease, so it leaves "Seen before", and its screen-time limit */
-			(!d.online || d.host || d.pause.length) ? h('div', { class: 'btn-row', style: { justifyContent: 'center' } },
+			(!d.online || d.host || d.nameEntry || d.pause.length) ? h('div', { class: 'btn-row', style: { justifyContent: 'center' } },
 				btn('Forget this device', async ev => {
 					if (!await confirm('Forget this device?', d.online ? 'Its name, fixed address, pause rules and screen-time limit will be removed. It can still connect.' : 'It is removed from "Seen before", with its name, fixed address, pause rules and screen-time limit. If it connects again, it shows up as a new device.', 'Forget', true)) return;
 					await busy(null, async () => {
@@ -289,7 +306,7 @@ async function toggleRowPause(d, wasPaused, reload) {
 			src: '*', dest: '*', src_mac: [d.mac], proto: 'all', target: 'REJECT', family: 'any'
 		});
 	}
-	if (await uci.apply()) {
+	if (await uci.apply(null, { net: false })) {
 		if (!wasPaused) for (const a of d.ips) await call('home-ui', 'flush_device', { ip: a });
 		toast(wasPaused ? `Internet back on for ${d.label}` : `Internet paused for ${d.label}`);
 		reload();

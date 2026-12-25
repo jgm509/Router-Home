@@ -104,10 +104,10 @@ const Data = (() => {
 			if (!m || !m[3]) continue;
 			if (lanDevs.length && !lanDevs.includes(m[2])) continue;
 			const mac = m[3].toLowerCase();
-			const e = out[mac] || (out[mac] = { ips: [], ip6s: [], state: 'STALE' });
+			const e = out[mac] || (out[mac] = { ips: [], ip6s: [], fresh: [], state: 'STALE' });
 			(m[1].includes(':') ? e.ip6s : e.ips).push(m[1]);
 			/* STALE entries linger for minutes after a device leaves */
-			if (/REACHABLE|DELAY|PROBE|PERMANENT/.test(m[4])) e.state = 'REACHABLE';
+			if (/REACHABLE|DELAY|PROBE|PERMANENT/.test(m[4])) { e.state = 'REACHABLE'; if (/REACHABLE/.test(m[4])) e.fresh.push(m[1]); }
 		}
 		return out;
 	}
@@ -143,14 +143,14 @@ const Data = (() => {
 
 		for (const l of (leases && leases.dhcp_leases) || []) {
 			const d = get(l.macaddr); if (!d) continue;
-			d.lease = l; if (l.hostname && !d.name) d.name = l.hostname;
+			d.lease = l; if (l.hostname && !d.name && !madeUp(l.hostname)) d.name = l.hostname;
 			if (l.ipaddr && !d.ips.includes(l.ipaddr)) d.ips.push(l.ipaddr);
 		}
 		for (const h of uci.sections(dhcp, 'host')) {
 			const macs = [].concat(h.mac || []).join(' ').split(/\s+/).filter(Boolean);
 			for (const m of macs) {
 				const d = get(m); if (!d) continue;
-				d.host = h; if (h.name) d.name = h.name;
+				d.host = h; if (h.name && !madeUp(h.name)) d.name = h.name;
 				if (h.ip && !d.ips.includes(h.ip)) d.ips.unshift(h.ip);
 			}
 		}
@@ -166,10 +166,15 @@ const Data = (() => {
 			if (nb[mac].state === 'REACHABLE' && !wiredMacs) d.online = true;
 		}
 		if (wiredMacs) for (const mac of wiredMacs) { const d = devs[mac]; if (d) d.online = true; }
+		/* names that belong to an address (dhcp "domain"): for a device with a fixed address of its own, which never
+		 * tells the router its name. Router Home's own go first; one made in LuCI helps when there is no name. */
+		const byIp = {};
+		for (const s of uci.sections(dhcp, 'domain')) if (s.ip && s.name && (s.home_ui === '1' || !byIp[s.ip])) byIp[s.ip] = s;
+
 		/* only show hints for devices we already know are on the LAN */
 		for (const mac in hints || {}) {
 			const d = devs[mac.toLowerCase()];
-			if (d && !d.name && hints[mac].name) d.name = hints[mac].name;
+			if (d && !d.name && hints[mac].name && !madeUp(hints[mac].name)) d.name = hints[mac].name;
 		}
 
 		await Promise.all(radios.flatMap(r => r.ifaces.filter(i => i.ifname && (i.config.mode || 'ap') === 'ap').map(async i => {
@@ -181,6 +186,19 @@ const Data = (() => {
 			}
 		})));
 
+		/* a device can have more than one address here: the one the router gave it, and one typed in on the device
+		 * itself. The one that answers comes first; the others are old. */
+		const alive = new Set((neigh && neigh.alive || '').split(/\s+/).filter(Boolean));
+		for (const mac in devs) {
+			const d = devs[mac], n = nb[mac];
+			if (!d.online && !d.ips.some(ip => alive.has(ip))) continue;
+			if (d.ips.length < 2) continue;
+			const rank = ip => alive.has(ip) && n && n.ips.includes(ip) ? 3 : n && n.fresh.includes(ip) ? 2 : n && n.ips.includes(ip) ? 1 : 0;
+			d.ips = d.ips.map((ip, i) => [ip, rank(ip), i]).sort((a, b) => b[1] - a[1] || a[2] - b[2]).map(x => x[0]);
+			const top = rank(d.ips[0]);
+			if (top === 3) { d.oldIps = d.ips.filter(ip => rank(ip) < 3); d.ips = d.ips.filter(ip => rank(ip) === 3); }
+			else if (top) { d.oldIps = d.ips.filter(ip => !rank(ip)); d.ips = d.ips.filter(ip => rank(ip)); }
+		}
 		for (const rule of uci.sections(fw, 'rule')) {
 			if (!(rule.name || '').startsWith(PAUSE_PREFIX) && !(rule.name || '').startsWith(PERSON_PREFIX)) continue;
 			for (const m of [].concat(rule.src_mac || [])) {
@@ -189,19 +207,37 @@ const Data = (() => {
 			}
 		}
 
+		/* the newest device with each name that came with a lease: a phone that changes its address leaves the others behind */
+		const newest = {};
+		const age = d => (d.online ? 1e12 : 0) + (d.lease ? +d.lease.expires || 0 : 0);
 		const list = Object.values(devs).map(d => {
-			d.label = d.name || 'Unnamed device';
+			const own = d.online && !d.host && byIp[d.ips[0]];
+			if (own && (own.home_ui === '1' || !d.name)) { d.name = own.home_ui === '1' ? own.name : own.name.replace(/\..*/, ''); if (own.home_ui === '1') d.nameEntry = own; }
+			/* its address was typed in on the device itself: the router didn't give it */
+			d.ownIp = !!(d.online && d.ips.length && !d.host && !(d.lease && d.lease.ipaddr === d.ips[0]));
+			if (d.name && (!newest[d.name] || age(d) > age(newest[d.name]))) newest[d.name] = d;
+			return d;
+		}).map(d => {
+			d.private = isPrivate(d.mac);
+			d.label = d.name || (d.private ? `Private device (${d.mac.slice(-5)})` : 'Unnamed device');
 			d.kind = d.wifi ? (kindOfName(d.name) === 'devices' ? 'phone' : kindOfName(d.name)) : kindOfName(d.name);
 			if (!d.wifi && d.kind === 'devices') d.kind = 'cable';
 			d.paused = d.pause.some(r => r.enabled !== '0');
 			d.scheduled = d.pause.some(r => r.enabled !== '0' && (r.start_time || r.weekdays));
 			d.person = personOf[d.mac] || null;
 			d.personPause = d.pause.filter(r => (r.name || '').startsWith(PERSON_PREFIX));
+			/* an address some phone used once and will never use again: nothing is saved for it */
+			d.leftover = d.private && !d.online && (!d.name || newest[d.name] !== d) && !d.host && !d.pause.length && !d.person;
 			return d;
-		});
+		}).filter(d => !d.leftover || d.lease);	/* without even a lease, it is only a trace in the router's memory */
 		list.sort((a, b) => (b.online - a.online) || a.label.localeCompare(b.label));
 		return list;
 	}
+
+	/* a name the router made up from a device's IPv6 ID ("dyn-00030001" and its MAC): the device sent no name */
+	const madeUp = n => /^dyn-[0-9a-f]{8,}(\.|$)/i.test(n || '');
+	/* a private (random) address: phones make one up per network, or, like GrapheneOS, for every connection */
+	const isPrivate = mac => /^.[26ae]/i.test(mac || '');
 
 	function connText(d) {
 		if (d.wifi) {

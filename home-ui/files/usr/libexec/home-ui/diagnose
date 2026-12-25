@@ -1,235 +1,543 @@
 #!/bin/sh
-# Router Home: find out why the internet doesn't work.
-# Prints JSON: {"checks":[{"id","level","title","text","fix","fix_label"}...],"ok":bool}
-# level: ok | info | warn | bad      fix: an id for "diag_fix" (or empty)
-# Every test is short (a few seconds at most).
+# Router Home: find out why the internet doesn't work, for the router and for the devices at home.
+#   diagnose          prints JSON: {"checks":[…],"tested":[…],"skipped":[…],"ok":…,"net":"online|nodns|portal|offline",…}
+#                     while it runs, what is known so far is in $RUN/diag.progress
+#   diagnose cause    one line for the outage history: id|title
+# One check: level (ok info warn bad), id, title, text, fix + fix_label (an id for "diag-fix"), link (a page), url.
+# The order is the order to look at them: the first "bad" one is the most likely cause.
+# 1. what the router knows by itself (at once)  2. all tests side by side, each with its own time limit  3. verdicts
+. /usr/share/home-ui/lib.sh
+JOBS=${JOBS:-/usr/libexec/home-ui}
+QUIET=""; [ "$1" = cause ] && QUIET=1
+D="$RUN/diag.$$"; rm -rf "$RUN"/diag.[0-9]*; mkdir -p "$D/c"; trap 'rm -rf "$D"' EXIT
+START="$(date +%s)"
+SEQ=100
+LOGS="$(logread 2>/dev/null | tail -n 600)"
 
-. /usr/share/libubox/jshn.sh
-
-have() { command -v "$1" >/dev/null 2>&1; }
-t() { local s="$1"; shift; if have timeout; then timeout "$s" "$@"; else "$@"; fi; }
-pingok() { ping -c 1 -W 2 "$1" >/dev/null 2>&1 || ping -c 1 -W 2 "$1" >/dev/null 2>&1; }
-lookup() { t 5 nslookup "${2:-openwrt.org}" $1 2>/dev/null | grep -q '^Name:'; }
-
-json_init
-json_add_array checks
-add() {	# level id title text [fix fix_label]
-	json_add_object
-	json_add_string level "$1"; json_add_string id "$2"; json_add_string title "$3"; json_add_string text "$4"
-	[ -n "$5" ] && { json_add_string fix "$5"; json_add_string fix_label "$6"; }
-	json_close_object
-	[ "$1" = bad ] && BAD=1
-}
-BAD=0
-LOGS="$(logread 2>/dev/null | tail -n 400)"
-
-# ---------- which connection should carry the internet ----------
-lan_sub="$(ip -4 -o addr show dev br-lan 2>/dev/null | awk '{print $4; exit}')"
-wan_nets="$(uci -q show firewall | sed -n "s/^firewall\.\([^.]*\)\.name='wan'$/\1/p" | head -n1)"
-wan_nets="$( [ -n "$wan_nets" ] && uci -q get firewall.$wan_nets.network)"
-up_if=""; up_dev=""; up_gw=""
-for i in $(ubus list 'network.interface.*' 2>/dev/null | sed 's/^network\.interface\.//'); do
-	st="$(ifstatus "$i" 2>/dev/null)"
-	gw="$(echo "$st" | jsonfilter -e '@.route[@.target="0.0.0.0"].nexthop' 2>/dev/null | head -n1)"
-	[ -n "$gw" ] || continue
-	proto="$(echo "$st" | jsonfilter -e '@.proto')"
-	[ "$proto" = wireguard ] && continue
-	up_if="$i"; up_gw="$gw"; up_dev="$(echo "$st" | jsonfilter -e '@.l3_device')"
-	up_addr="$(echo "$st" | jsonfilter -e '@["ipv4-address"][0].address' -e '@["ipv4-address"][0].mask' | tr '\n' '/' | sed 's#/$##')"
-	break
-done
-def_dev="$(ip route show default 2>/dev/null | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -n1)"
-
-wifi_sta_check() {	# $1 = network name; reports problems of a WiFi uplink
-	local sec dev ssid link
-	sec="$(uci -q show wireless | sed -n "s/^wireless\.\([^.]*\)\.network='\?\([^']*\)'\?$/\1 \2/p" | awk -v n="$1" '{for(i=2;i<=NF;i++) if($i==n) print $1}' | while read -r s; do [ "$(uci -q get wireless.$s.mode)" = sta ] && echo "$s"; done | head -n1)"
-	[ -n "$sec" ] || return 1
-	ssid="$(uci -q get wireless.$sec.ssid)"
-	if [ "$(uci -q get wireless.$sec.disabled)" = 1 ]; then
-		add bad wifi_off "The WiFi connection to “$ssid” is turned off" "Turn it on in Internet → the connection." "ifup:$1" "Turn it on"; return 0
-	fi
-	dev="$(ifstatus "$1" 2>/dev/null | jsonfilter -e '@.l3_device' -e '@.device' 2>/dev/null | head -n1)"
-	[ -n "$dev" ] || dev="$(iw dev 2>/dev/null | awk '/Interface/{i=$2} /type managed/{print i; exit}')"
-	link="$( [ -n "$dev" ] && iw dev "$dev" link 2>/dev/null)"
-	if [ -z "$dev" ] || echo "$link" | grep -q 'Not connected'; then
-		if echo "$LOGS" | grep -qiE 'WRONG_KEY|4-Way Handshake failed|reason=15|pre-shared key may be incorrect'; then
-			add bad wifi_key "Wrong WiFi password for “$ssid”" "The router could not join “$ssid”: the network refused the password. Check it in Internet → the connection."
-		elif echo "$LOGS" | grep -qiE 'NETWORK-NOT-FOUND|No suitable network found'; then
-			add bad wifi_notfound "“$ssid” is not found" "The router doesn't see that network. Check that it is on and in range, and that the name is spelled exactly."
-		else
-			add bad wifi_down "Not connected to “$ssid”" "The router is not joined to the WiFi network it uses for internet."
-		fi
-		return 0
-	fi
-	sig="$(echo "$link" | sed -n 's/.*signal: \(-*[0-9]*\).*/\1/p')"
-	[ -n "$sig" ] && [ "$sig" -lt -78 ] && add warn wifi_weak "Weak WiFi signal from “$ssid” ($sig dBm)" "The connection may drop or be slow. Move the router closer, or use a cable."
-	drv="$(basename "$(readlink "/sys/class/net/$dev/device/driver" 2>/dev/null)")"
-	if echo "$link" | grep -q '160MHz.*HE-NSS [34]' && case "$drv" in ath11k*) true ;; *) false ;; esac; then
-		add bad sta160 "This WiFi chip loses data at 160 MHz" "The connection to “$ssid” uses 160 MHz with more streams than this chip can handle as a client. Most data is lost." sta160 "Fix it"
-	fi
+# c <order> <level> <id> <title> <text> [fix] [fix label] [page to link to] [web address]
+c() {
+	SEQ=$((SEQ + 1))
+	{ printf '{"level":"%s","id":"%s","title":"%s","text":"%s"' "$2" "$3" "$(jesc "$4")" "$(jesc "$5")"
+	  [ -n "$6" ] && printf ',"fix":"%s","fix_label":"%s"' "$(jesc "$6")" "$(jesc "${7:-Fix it}")"
+	  [ -n "$8" ] && printf ',"link":"%s"' "$8"
+	  [ -n "$9" ] && printf ',"url":"%s"' "$(jesc "$9")"
+	  printf '}\n'; } > "$D/c/$1.$SEQ"
+	[ "$2" = bad ] && [ ! -f "$D/bad" ] && echo "$3|$4" > "$D/bad"
+	[ "$2" = bad ] && BAD=1
 	return 0
 }
+BAD=0
+did() { echo "$1" >> "$D/tested"; }
+skipped() { echo "$1" >> "$D/skipped"; }
+list() { [ -f "$1" ] && awk '{ gsub(/["\\]/, ""); printf "%s\"%s\"", (NR > 1 ? "," : ""), $0 }' "$1"; }
+checks() { cat "$D"/c/* 2>/dev/null | sed '$!s/$/,/'; }
+step() { [ -n "$QUIET" ] || { printf '{"state":"running","step":"%s","done":%s,"of":%s,"checks":[%s]}\n' "$1" "${2:-0}" "${3:-0}" "$(checks)" > "$RUN/diag.p.$$" && mv "$RUN/diag.p.$$" "$RUN/diag.progress"; }; }
+js() { jsonfilter "$@" 2>/dev/null; }
+log_has() { echo "$LOGS" | grep -qiE "$1"; }
+cat_n() { cat "$1" 2>/dev/null | head -n1; }
+own() { local o; o="$(dev_owner "$1")"; echo "${o##*|}"; }	# the name of the VPN or app behind a device
+private() { case "$1" in 10.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*) return 0 ;; esac; return 1; }
+cgnat() { local b; case "$1" in 100.*) b="${1#100.}"; b="${b%%.*}"; [ "$b" -ge 64 ] && [ "$b" -le 127 ] ;; *) return 1 ;; esac; }
+prt() { case "$1" in *'#'*) echo "${1##*'#'}" ;; *) echo 53 ;; esac; }	# 127.0.0.1#5053 -> 5053
+up_ok() { [ -f "$D/dev.$1" ]; }	# did this internet line pass its own test?
 
-if [ -z "$up_if" ]; then
-	add bad no_uplink "No internet connection is up" "None of the router's connections to the internet has a working link right now."
-	for i in $wan_nets; do
-		st="$(ifstatus "$i" 2>/dev/null)" || continue
-		proto="$(echo "$st" | jsonfilter -e '@.proto')"
-		[ "$proto" = wireguard ] && continue
-		[ "$(uci -q get network.$i.disabled)" = 1 ] || [ "$(uci -q get network.$i.auto)" = 0 ] && { add info "if_off_$i" "“$i” is switched off" "It doesn't start by itself." "ifup:$i" "Start it"; continue; }
-		wifi_sta_check "$i" && continue
-		err="$(echo "$st" | jsonfilter -e '@.errors[*].code' 2>/dev/null | tr '\n' ' ')"
-		case "$proto" in
-		pppoe)
-			if echo "$LOGS" | grep -qiE 'authentication failed|PAP authentication failed|CHAP authentication failed'; then
-				add bad ppp_auth "PPPoE: wrong username or password" "Your provider refused the PPPoE sign-in on “$i”. Check the username and password from your provider."
-			elif echo "$LOGS" | grep -qiE 'Timeout waiting for PADO'; then
-				add bad ppp_pado "PPPoE: the provider doesn't answer" "Nothing answers PPPoE on the cable of “$i”. Check the cable and the modem; some providers also need a VLAN ID."
-			else add bad "down_$i" "“$i” (PPPoE) is not connected" "${err:+Error: $err. }It may still be trying."; fi ;;
-		dhcp)
-			dev="$(echo "$st" | jsonfilter -e '@.device')"
-			if [ -n "$dev" ] && [ "$(cat /sys/class/net/$dev/carrier 2>/dev/null)" = 0 ]; then
-				add bad "nolink_$i" "No cable on “$i”" "The port ($dev) has no link. Check that the cable is plugged into the modem or upstream router and that it is on."
-			else add bad "nodhcp_$i" "“$i” got no address" "The modem or upstream router did not hand out an address. Restart the modem, or check that it is in router/bridge mode as needed." "ifup:$i" "Try again"; fi ;;
-		modemmanager|qmi|mbim|ncm|3g)
-			add bad "down_$i" "Mobile connection “$i” is not connected" "${err:+Error: $err. }Check the SIM, the APN and the signal on the Mobile page." ;;
-		*) add bad "down_$i" "“$i” is not connected" "${err:+Error: $err.}" "ifup:$i" "Try again" ;;
-		esac
+# ====================== 1. what the router knows ======================
+step "Looking at your connections…"
+LAN="$(lan_dev)"; LNET="$(dev_net "$LAN")"; LIP="${LNET%%/*}"
+UPS="$(uplinks)"
+UDEVS=" $(echo "$UPS" | cut -d'|' -f4 | tr '\n' ' ') "
+P="$(echo "$UPS" | head -n1)"; UIF="$(echo "$P" | cut -d'|' -f2)"; UPROTO="$(echo "$P" | cut -d'|' -f3)"; UDEV="$(echo "$P" | cut -d'|' -f4)"; UGW="$(echo "$P" | cut -d'|' -f5)"; UADDR="$(echo "$P" | cut -d'|' -f6)"
+[ "$UGW" = 0.0.0.0 ] && UGW=""
+OUT="$(out_dev)"
+# the way of a home device can differ from the router's own (mwan3, pbr and VPN rules)
+CLIP="$(ip -4 neigh show dev "$LAN" 2>/dev/null | awk '/REACHABLE|DELAY|STALE/ {print $1; exit}')"; CLIP="${CLIP:-${LIP%.*}.250}"
+COUT="$( [ -n "$LIP" ] && ip route get 1.1.1.1 from "$CLIP" iif "$LAN" 2>/dev/null | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -n1)"
+case "$UDEVS" in *" $OUT "*) VIA="" ;; *) VIA="$(own "$OUT")"; [ -n "$OUT" ] && VIA="${VIA:-“$OUT”}" ;; esac
+case "$UDEVS" in *" $COUT "*) CVIA="" ;; *) CVIA="$(own "$COUT")"; [ -n "$COUT" ] && CVIA="${CVIA:-“$COUT”}" ;; esac
+MWAN=""; [ -x "$INITD/mwan3" ] && svc_running mwan3 && MWAN="$(ubus -t 5 call mwan3 status 2>/dev/null)"
+PBR=""; [ -x "$INITD/pbr" ] && { svc_running pbr || [ "$(uci -q get pbr.config.enabled)" = 1 ]; } && PBR=1
+TS=""; have tailscale && pidof tailscaled >/dev/null 2>&1 && TS=1
+KS="$(killswitch)"
+
+# ---------- WiFi as the internet line ----------
+wifi_line() {	# <network name>: 0 when it explains why this line is down
+	local s sec="" dev ssid link sig drv
+	for s in $(uci -q show wireless | sed -n "s/^wireless\.\([^.=]*\)=wifi-iface$/\1/p"); do
+		[ "$(uci -q get "wireless.$s.mode")" = sta ] && case " $(uci -q get "wireless.$s.network") " in *" $1 "*) sec="$s"; break ;; esac
 	done
-else
-	add ok uplink "Connected through “$up_if”" "Address ${up_addr:-?}, upstream router $up_gw."
-	wifi_sta_check "$up_if" >/dev/null
-	# same address range as the home network
-	if [ -n "$lan_sub" ] && [ -n "$up_addr" ]; then
-		l="${lan_sub%.*}"; u="${up_addr%.*}"
-		[ "$l" = "$u" ] && add bad overlap "Your home network uses the same addresses as the upstream network" "Both use ${l}.x. Change the router's address (Internet → Home network) to something else, for example 192.168.10.1."
+	[ -n "$sec" ] || return 1
+	ssid="$(uci -q get "wireless.$sec.ssid")"
+	if [ "$(uci -q get "wireless.$sec.disabled")" = 1 ]; then
+		c 10 bad wifi_off "The WiFi connection to “$ssid” is turned off" "The router uses that WiFi for internet." "ifup:$1" "Turn it on"; return 0
 	fi
-	# routing: the default route should use the uplink
-	if [ -n "$def_dev" ] && [ "$def_dev" != "$up_dev" ]; then
-		case "$def_dev" in
-			*wg*|pv_*|*tun*|tailscale*) add warn route_vpn "Internet traffic goes into a VPN ($def_dev)" "If the VPN isn't connected, nothing gets through." vpn_off "Turn off the VPN services" ;;
+	dev="$(ifstatus "$1" 2>/dev/null | js -e '@.l3_device' -e '@.device' | head -n1)"
+	[ -n "$dev" ] || dev="$(iw dev 2>/dev/null | awk '/Interface/{i=$2} /type managed/{print i; exit}')"
+	link="$( [ -n "$dev" ] && iw dev "$dev" link 2>/dev/null)"
+	if [ -z "$dev" ] || [ -z "$link" ] || echo "$link" | grep -q 'Not connected'; then
+		if log_has 'WRONG_KEY|4-Way Handshake failed|reason=15|pre-shared key may be incorrect'; then
+			c 10 bad wifi_key "Wrong WiFi password for “$ssid”" "That network refused the password. Type it again under Interfaces → the connection." "" "" network
+		elif log_has 'NETWORK-NOT-FOUND|No suitable network found'; then
+			c 10 bad wifi_notfound "“$ssid” is not found" "The router doesn't see that network. Is it on and close enough? A changed name or channel can also be the reason." "" "" network
+		else c 10 bad wifi_down "Not connected to “$ssid”" "The router is not joined to the WiFi it uses for internet." "ifup:$1" "Try again"; fi
+		return 0
+	fi
+	sig="$(echo "$link" | sed -n 's/.*signal: \(-*[0-9]*\).*/\1/p' | head -n1)"
+	[ -n "$sig" ] && [ "$sig" -lt -78 ] && c 70 warn wifi_weak "Weak WiFi signal from “$ssid” ($sig dBm)" "The connection may drop or be slow. Move the router closer, or use a cable."
+	drv="$(readlink "/sys/class/net/$dev/device/driver" 2>/dev/null)"
+	case "${drv##*/}" in ath11k*) echo "$link" | grep -q '160MHz.*HE-NSS [34]' &&
+		c 11 bad sta160 "This WiFi chip loses data at 160 MHz" "The connection to “$ssid” uses 160 MHz with more streams than this chip can handle. Most data is lost." sta160 "Fix it" ;; esac
+	return 1
+}
+phy_of() {	# the real port under a device: pppoe-wan -> wan, wan.35 -> wan
+	local d="$1" l; l="$(ifstatus "$2" 2>/dev/null | js -e '@.device')"; [ -n "$l" ] && d="$l"
+	while :; do case "$d" in *.*) d="${d%.*}" ;; *) break ;; esac; done
+	echo "$d"
+}
+ppp_why() {	# <interface>: what the provider said
+	local l; l="$(echo "$LOGS" | grep -iE 'pppd|pppoe' | tail -n 60)"
+	if echo "$l" | grep -qiE 'already (online|logged|connected|in use)|session limit|simultaneous|multiple login|too many (sessions|connections)|duplicate|Timeout waiting for PADS'; then
+		c 10 bad ppp_busy "PPPoE: your old session is still open" "The provider thinks this line is still signed in, often after a power cut or with a second router. Turn the modem off for 5 minutes, then on. It also goes away by itself, usually within 15 minutes." "ifup:$1" "Try again"
+	elif echo "$l" | grep -qiE 'authentication failed|auth.*fail|peer refused|not authorized'; then
+		c 10 bad ppp_auth "PPPoE: wrong username or password" "Your provider refused the sign-in on “$1”. Check both, exactly as your provider wrote them." "" "" network
+	elif echo "$l" | grep -qiE 'Timeout waiting for PADO'; then
+		c 10 bad ppp_pado "PPPoE: the provider doesn't answer" "Nothing answers on that cable. Check the cable and the modem or fibre box. Some providers need a VLAN number: you can type it in the connection's settings.$( [ -n "$(uci -q get "network.$1.device" | grep -F .)" ] && echo " Now it is ${2##*.}.")" "" "" network
+	else return 1; fi
+}
+line_down() {	# <interface>: why isn't this line up?
+	local i="$1" st proto dev phy err cr
+	st="$(ifstatus "$i" 2>/dev/null)"; [ -n "$st" ] || return
+	[ "$(echo "$st" | js -e '@.up')" = true ] && return
+	proto="$(uci -q get "network.$i.proto")"; [ "$proto" = dhcpv6 ] && return
+	if [ "$(uci -q get "network.$i.disabled")" = 1 ] || [ "$(uci -q get "network.$i.auto")" = 0 ]; then
+		c "$( [ -n "$UPS" ] && echo 80 || echo 12)" "$( [ -n "$UPS" ] && echo info || echo bad)" "if_off_$i" "“$i” is switched off" "It doesn't start by itself." "ifup:$i" "Start it"; return
+	fi
+	if [ -n "$UPS" ] && [ "$proto" != pppoe ]; then	# an empty socket is no fault while another line works
+		dev="$(echo "$st" | js -e '@.device')"; phy="$(phy_of "${dev:-$(uci -q get "network.$i.device")}" "$i")"
+		if [ -n "$phy" ] && [ ! -e "/sys/class/net/$phy/phy80211" ] && [ "$(cat_n "/sys/class/net/$phy/carrier")" = 0 ]; then
+			c 94 info "nocable_$i" "Nothing is plugged into “$i”" "That's fine: the internet goes through “$UIF”."; return
+		fi
+	fi
+	if [ -n "$UPS" ]; then c 71 warn "down_$i" "Your other line “$i” is not connected" "The internet goes through “$UIF”." "ifup:$i" "Try again"; return; fi
+	wifi_line "$i" && return
+	dev="$(echo "$st" | js -e '@.device')"; phy="$(phy_of "$dev" "$i")"; cr="$(cat_n "/sys/class/net/$phy/carrier")"
+	err="$(echo "$st" | js -e '@.errors[*].code' | tr '\n' ' ')"
+	case "$proto" in modemmanager|qmi|mbim|ncm|3g|wwan) ;; *)
+		if [ -n "$phy" ] && [ "$cr" = 0 ]; then
+			c 10 bad "nolink_$i" "No cable on “$i”" "The port ($phy) has no link. Is the cable plugged in at both ends, and is the modem or upstream router on?"; return
+		fi ;;
+	esac
+	case "$proto" in
+	pppoe) ppp_why "$i" "$dev" || c 10 bad "down_$i" "“$i” (PPPoE) is not connected" "${err:+Error: $err. }It may still be trying." "ifup:$i" "Try again" ;;
+	dhcp) c 10 bad "nodhcp_$i" "“$i” got no address" "The cable works, but the modem or upstream router doesn't hand out an address. Turn it off for 30 seconds and on again: many modems only talk to the first router they see after a start." "ifup:$i" "Try again" ;;
+	modemmanager|qmi|mbim|ncm|3g) c 10 bad "down_$i" "The mobile connection “$i” is not connected" "${err:+Error: $err. }Check the SIM, the APN and the signal." "" "" network/mobile ;;
+	*) c 10 bad "down_$i" "“$i” is not connected" "${err:+Error: $err.}" "ifup:$i" "Try again" ;;
+	esac
+}
+WIFS="$(wan_ifaces)"
+[ -n "$WIFS" ] || WIFS="$(for i in $(uci -q show network | sed -n "s/^network\.\([^.=]*\)=interface$/\1/p"); do case "$(uci -q get "network.$i.proto")" in dhcp|pppoe|pptp|l2tp|modemmanager|qmi|mbim|ncm|3g) echo "$i" ;; esac; done)"
+V6UP=""; ip -6 route show default 2>/dev/null | grep -q . && V6UP=1
+for i in $WIFS; do line_down "$i"; done
+if [ -z "$UPS" ]; then
+	if [ -n "$V6UP" ]; then
+		c 12 bad no_ipv4 "Your line only has IPv6" "Your provider gives this router an IPv6 address and no IPv4. Many providers then carry IPv4 inside IPv6 (DS-Lite, MAP or 464XLAT). OpenWrt needs an add-on for that: “ds-lite”, “map” or “464xlat”. Ask your provider which one it uses." "" "" more/packages
+	elif [ -z "$WIFS" ]; then
+		c 10 bad no_uplink "No internet connection is set up" "The router has no connection to a modem, a WiFi or a SIM card yet." "" "" network
+	elif [ $BAD = 0 ]; then c 10 bad no_uplink "No internet connection is up" "None of the router's connections to the internet works right now." "" "" network; fi
+else
+	case "$UPROTO" in dslite|map|464xlat|ipip6|lw4o6) c 95 info v4in6 "IPv4 travels inside IPv6" "Your provider uses ${UPROTO}. That is normal: this router has no IPv4 address of its own, so port forwards can't work." ;; esac
+	wifi_line "$UIF" >/dev/null
+fi
+did "Connections"
+
+# ====================== 2. the tests, side by side ======================
+bg() { local n="$1"; shift; TESTS="$TESTS $n"; ( "$@"; : > "$D/done.$n" ) >/dev/null 2>&1 </dev/null & }
+TESTS=""
+t_net() { "$JOBS/nettest" now; cp "$RUN/net.state" "$D/net"; }
+t_gw() { ping -c 2 -W 1 "$UGW" && : > "$D/gw"; ip neigh show "$UGW" > "$D/gwn"; }
+t_dev() { "$JOBS/nettest" dev "$1" && : > "$D/dev.$1"; }
+t_dns() { if dns_ask "$1" "$2"; then echo ok; else echo "$DNS_WHY"; fi > "$D/dns.$1.${2:-53}"; }
+t_name() {	# the way every program on the router does it: the servers in resolv.conf, IPv4 and IPv6
+	local n=downloads.openwrt.org q
+	names_ok && { echo ok > "$D/name"; return; }
+	for q in a aaaa; do t 6 nslookup -type=$q -timeout=2 -retry=2 $n 127.0.0.1 > "$D/name.$q" 2>&1; done
+	t 6 nslookup -type=a -timeout=2 -retry=2 $n 1.1.1.1 > "$D/name.pub" 2>&1
+	echo bad > "$D/name"
+}
+t_home() { "$JOBS/homeside" check > "$D/home"; }
+t_date() { "$JOBS/nettest" date > "$D/date"; }
+t_v6() { local h; for h in 2606:4700:4700::1111 2001:4860:4860::8888; do ( ping -6 -c 2 -W 2 $h && : > "$D/v6" ) & done; wait; }
+t_mtu() {	# big packets that never arrive while small ones do: which size fits?
+	local m s h; m="$(cat_n "/sys/class/net/$1/mtu")"; m="${m:-1500}"
+	for h in 1.1.1.1 9.9.9.9; do ( ping -c 2 -W 2 -s 56 $h && : > "$D/mtu.s.$h"; ping -c 2 -W 2 -s $((m - 28)) $h && : > "$D/mtu.b.$h" ) & done; wait
+	for h in 1.1.1.1 9.9.9.9; do [ -f "$D/mtu.b.$h" ] && return; done
+	for h in 1.1.1.1 9.9.9.9; do [ -f "$D/mtu.s.$h" ] && break; h=""; done; [ -n "$h" ] || return
+	for s in 1492 1480 1472 1460 1452 1440 1432 1420 1412 1400 1380 1360 1340 1320 1300 1280; do [ $s -lt "$m" ] && ( ping -c 2 -W 2 -s $((s - 28)) $h && : > "$D/mtu.ok.$s" ) & done; wait
+	ls "$D" | sed -n 's/^mtu\.ok\.//p' | sort -n | tail -n1 > "$D/mtu.fits"
+	big_ok; echo $? > "$D/mtu.big"; mv "$D/mtu.fits" "$D/mtu"
+}
+t_dhcpd() { t 8 udhcpc -n -q -R -t 2 -T 2 -i "$LAN" -s /bin/true > "$D/dhcpd" 2>&1; }
+t_ts() { t 6 tailscale status --json > "$D/ts.json" 2>/dev/null; t 5 tailscale debug prefs > "$D/ts.prefs" 2>/dev/null; }
+t_https() { t 12 uclient-fetch -T 8 -q -O /dev/null https://downloads.openwrt.org/ && : > "$D/https"; }
+
+# the chain of name servers: who answers on port 53, and whom does it ask?
+dm="$(uci -q show dhcp | sed -n "s/^dhcp\.\([^.=]*\)=dnsmasq$/\1/p" | head -n1)"
+DPORT="$(uci -q get "dhcp.$dm.port")"; DPORT="${DPORT:-53}"; NORES="$(uci -q get "dhcp.$dm.noresolv")"
+W53="$(port_owner 53 udp)"
+[ -z "$W53" ] && [ "$DPORT" = 53 ] && pidof dnsmasq >/dev/null 2>&1 && netstat -lnu 2>/dev/null | grep -qE '[:.]53 ' && W53=dnsmasq	# a netstat that can't name programs
+DMRUN=""; pidof dnsmasq >/dev/null 2>&1 && DMRUN=1
+PDNS=""; for i in $(echo "$UPS" | cut -d'|' -f2); do PDNS="$PDNS $(ifstatus "$i" 2>/dev/null | js -e '@["dns-server"][*]' | grep -v : | tr '\n' ' ')"; done
+SRV=""; for s in $(uci -q get "dhcp.$dm.server"); do case "$s" in /*|*:*) ;; *) SRV="$SRV $s" ;; esac; done
+[ "$NORES" = 1 ] || SRV="$SRV $PDNS"
+SRV="$(echo $(echo $SRV | tr ' ' '\n' | awk '!x[$0]++' | head -n 8))"
+
+bg net t_net; bg date t_date
+[ -n "$UGW" ] && bg gw t_gw
+for d in $UDEVS; do bg "dev-$d" t_dev "$d"; done
+[ -n "$OUT" ] && [ -n "$VIA" ] && bg "dev-$OUT" t_dev "$OUT"
+[ -n "$COUT" ] && [ -n "$CVIA" ] && [ "$COUT" != "$OUT" ] && bg "dev-$COUT" t_dev "$COUT"
+bg dns0 t_dns 127.0.0.1 53; [ -n "$LIP" ] && bg dns1 t_dns "$LIP" 53
+n=2; for s in $SRV; do bg "dns$n" t_dns "${s%%#*}" "$(prt "$s")"; n=$((n + 1)); done
+for s in 1.1.1.1 9.9.9.9; do case " $SRV " in *" $s "*) ;; *) bg "dns$n" t_dns $s 53; n=$((n + 1)) ;; esac; done
+for o in $(uci -q get dhcp.lan.dhcp_option); do case "$o" in 6,*) for a in $(echo "${o#6,}" | tr ',' ' '); do case "$a" in *:*|"$LIP") ;; *) bg "dns$n" t_dns "$a" 53; n=$((n + 1)) ;; esac; done ;; esac; done
+bg name t_name; bg home t_home; bg mtu t_mtu "${OUT:-$UDEV}"
+[ -n "$V6UP" ] && bg v6 t_v6
+[ -n "$LIP" ] && have udhcpc && bg dhcpd t_dhcpd
+[ -n "$TS" ] && bg ts t_ts
+bg https t_https
+ALL="$(echo $TESTS | wc -w)"; i=0
+while [ $i -lt 34 ]; do
+	n="$(ls "$D" | grep -c '^done\.')"; step "Testing…" "$n" "$ALL"
+	[ "$n" -ge "$ALL" ] && break
+	sleep 1; i=$((i + 1))
+done
+step "Working out what it means…" "$ALL" "$ALL"
+
+# ====================== 3. what it means ======================
+read -r NET at MS PING WEB DNS WHY URL full < "$D/net" 2>/dev/null; NET="${NET:-offline}"
+# the quick test missed one answer, but names are found
+[ "$NET" = nodns ] && [ "$(cat_n "$D/dns.127.0.0.1.53")" = ok ] && [ "$(cat_n "$D/name")" = ok ] && NET=online
+NOW="$(date +%s)"
+LINES=""; for d in $UDEVS; do up_ok "$d" && LINES="$LINES $d"; done	# lines that work by themselves
+LIVE=""; [ "$PING$WEB" != 00 ] && [ "$NET" != offline ] && [ "$NET" != portal ] && LIVE=1
+dns_r() { cat_n "$D/dns.$1.${2:-53}"; }
+
+# ---------- the clock ----------
+REF="$(cat_n "$D/date")"; BUILD="$(date -r /etc/openwrt_release +%s 2>/dev/null)"
+CLOCK=""
+if [ -n "$REF" ]; then
+	k=$((NOW - REF)); [ $k -lt 0 ] && k=$((-k)); did "Clock"
+	if [ $k -gt 600 ]; then
+		CLOCK=1; [ $k -ge 172800 ] && a="$((k / 86400)) days" || { [ $k -ge 7200 ] && a="$((k / 3600)) hours" || a="$((k / 60)) minutes"; }
+		c "$( [ $k -gt 86400 ] && echo 34 || echo 82)" "$( [ $k -gt 86400 ] && echo bad || echo warn)" clock "The router's clock is $a $( [ $NOW -lt "$REF" ] && echo behind || echo ahead)" "It says $(date '+%F %H:%M'). A wrong clock breaks secure websites, encrypted DNS and VPNs, and time sync needs names that then can't be looked up." clock "Set it from the internet"
+	fi
+elif [ -n "$BUILD" ] && [ "$NOW" -lt "$BUILD" ]; then
+	CLOCK=1; c 82 warn clock_old "The router's clock is wrong ($(date '+%F'))" "That is before this firmware was made. It is set by itself when the internet is back."
+else skipped "Clock: no web server answered with the time"; fi
+
+# ---------- VPNs, looked at from the inside ----------
+VPNBAD=""	# device of a tunnel that is dead
+WG="$( have wg && wg show all dump 2>/dev/null)"
+wg_check() {	# <device> <name> <interface name or empty> <burrow instance or empty>
+	local d="$1" nm="$2" i="$3" b="$4" pr hs ep cfg lvl ord why="" fx lb allow edev x
+	pr="$(echo "$WG" | awk -F'\t' -v d="$d" '$1 == d && NF >= 9' | sort -t"$(printf '\t')" -k6 -rn | head -n1)"
+	[ -n "$pr" ] || return 0
+	ep="$(echo "$pr" | cut -f4)"; allow="$(echo "$pr" | cut -f5)"; hs="$(echo "$pr" | cut -f6)"; hs="${hs:-0}"
+	cfg="$b"; for x in $( [ -n "$i" ] && uci -q show network | sed -n "s/^network\.\([^.=]*\)=[a-z]*wireguard_$i$/\1/p; s/^network\.\([^.=]*\)=amneziawg_$i$/\1/p"); do x="$(uci -q get "network.$x.endpoint_host")"; [ -n "$x" ] && cfg="$x"; done
+	[ -n "$cfg" ] || [ "$ep" != "(none)" ] || return 0	# a server that waits for your phone: quiet is normal
+	[ -n "$cfg" ] || return 0
+	[ "$hs" -gt 0 ] && [ $((NOW - hs)) -lt 200 ] && { c 90 ok "vpn_$d" "$nm is connected" "Its server answered $((NOW - hs)) seconds ago."; return 0; }
+	lvl=warn; ord=72
+	if [ "$OUT" = "$d" ] || [ "$COUT" = "$d" ] || case " $KS " in *" $i "*|*" $d "*) true ;; *) false ;; esac; then lvl=bad; ord=20; VPNBAD="$VPNBAD $d"
+	elif [ "$hs" -gt 0 ] && [ -z "$(echo "$pr" | cut -f9 | grep -v off)" ]; then return 0; fi	# no traffic for a while and no keepalive: asleep, not broken
+	fx="${i:+wg_restart:$i}"; lb="Connect it again"
+	edev="$( [ "$ep" != "(none)" ] && ip route get "$(echo "${ep%:*}" | tr -d '[]')" 2>/dev/null | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -n1)"
+	if [ "$ep" = "(none)" ]; then why="The name of its server ($cfg) was not found when it started. WireGuard doesn't look again by itself."
+	elif [ "$edev" = "$d" ]; then why="The way to its own server goes through the tunnel itself, so nothing ever arrives."
+	elif [ -n "$CLOCK" ]; then why="The router's clock is wrong. WireGuard servers refuse a sign-in with an old time."
+	elif [ -z "$LINES" ]; then why="The internet line under it doesn't work, see there."; [ $lvl = bad ] && ord=24
+	elif [ "$hs" = 0 ]; then why="Its server ($ep) has not answered once. Is the subscription or key still valid? Some networks block WireGuard."
+	else why="Its server ($ep) last answered $(( (NOW - hs) / 60 )) minutes ago."; fi
+	[ $lvl = bad ] && why="$why All your traffic goes into it, so nothing gets through. Your internet line $( [ -n "$LINES" ] && echo "itself works." || echo "has to be fixed first.")"
+	[ $lvl = bad ] && [ -n "$LINES" ] && c 21 bad "vpnoff_$d" "Or go on without $(echo "$nm" | sed "s/^The/the/")" "Your home then uses the internet line directly, without the VPN's protection." vpn_off "Turn off the VPN"
+	c $ord $lvl "vpn_$d" "$nm is on but not connected" "$why" "$fx" "$lb" network/vpn
+}
+if [ -n "$WG" ]; then
+	did "WireGuard"
+	for d in $(echo "$WG" | cut -f1 | sort -u); do
+		o="$(dev_owner "$d")"; a="${o%%|*}"; i="${o#*|}"; i="${i%%|*}"
+		case "$a" in burrow) wg_check "$d" "The VPN “$i”" "" "$i" ;; *) wg_check "$d" "The VPN “${i:-$d}”" "${i:-$d}" "" ;; esac
+	done
+fi
+for i in $(uci -q show burrow | sed -n "s/^burrow\.\([^.=]*\)=instance$/\1/p"); do	# on, but its tunnel isn't even there
+	[ "$(uci -q get "burrow.$i.enabled")" = 1 ] || continue
+	d="$(uci -q get "burrow.$i.interface")"; d="${d:-pv_$i}"
+	echo "$WG" | grep -q "^$d	" || c "$( [ -n "$LIVE" ] && echo 72 || echo 20)" "$( [ -n "$LIVE" ] && echo warn || echo bad)" "vpn_$i" "The VPN “$i” is on but didn't start" "With its kill switch on, that blocks the internet. Sign in again on the VPN page, or turn it off." vpn_off "Turn off the VPN" network/vpn
+done
+if [ -n "$TS" ] && [ -s "$D/ts.json" ]; then
+	did "Tailscale"
+	st="$(js -i "$D/ts.json" -e '@.BackendState')"; ex="$(js -i "$D/ts.prefs" -e '@.ExitNodeID')$(js -i "$D/ts.prefs" -e '@.ExitNodeIP')"
+	exo="$(js -i "$D/ts.json" -e '@.ExitNodeStatus.Online')"
+	case "$st" in
+	NeedsLogin) c 72 warn ts_login "Tailscale is signed out" "$( [ "$(js -i "$D/ts.json" -e '@.Self.Expired')" = true ] && echo "Its key has expired. " )Sign in again on the VPN page. Until then, devices on your Tailscale network can't reach this router." "" "" network/vpn ;;
+	NeedsMachineAuth) c 72 warn ts_auth "Tailscale waits for your approval" "Approve this router in the Tailscale admin page." "" "" "" https://login.tailscale.com/admin/machines ;;
+	Running)
+		if [ -n "$ex" ] && [ "$exo" != true ]; then
+			c 20 bad ts_exit "Tailscale's exit node is offline" "All internet traffic goes to another device on your Tailscale network, and that one doesn't answer. Your own internet line $( [ -n "$LINES" ] && echo works || echo "has a problem too, see below")." ts_exit_off "Stop using the exit node" network/vpn; VPNBAD="$VPNBAD tailscale0"
+		elif [ -n "$ex" ]; then c 90 ok ts_exit_ok "Tailscale's exit node is online" "Your internet traffic goes through it."; fi
+		if [ -n "$ex" ] && [ "$(js -i "$D/ts.prefs" -e '@.ExitNodeAllowLANAccess')" != true ]; then
+			c 23 bad ts_lan "Tailscale cuts the router off from your home network" "An exit node is in use, but access to the local network is off. The router then can't answer devices at home." ts_lan "Allow the home network" network/vpn
+		fi
+		x="$(ip route show table 52 2>/dev/null | awk '$1 ~ /^[0-9]/ && $1 !~ /^100\./ && !/throw/ {print $1}')"
+		for r in $x; do [ -n "$LNET" ] && cidr_hit "$r" "$LNET" && { c 15 bad ts_overlap "Another place on Tailscale uses your home's addresses" "A device there shares $r, and your home network is $LNET. Answers to your devices go into Tailscale instead." ts_noroutes "Don't use shared networks" network/vpn; break; }; done ;;
+	esac
+fi
+
+# ---------- mwan3 and pbr ----------
+if [ -n "$MWAN" ]; then
+	did "mwan3 (which line is used)"
+	mon=""; moff=""
+	for i in $(uci -q show mwan3 | sed -n "s/^mwan3\.\([^.=]*\)=interface$/\1/p"); do
+		[ "$(uci -q get "mwan3.$i.enabled")" = 1 ] || continue
+		if [ "$(echo "$MWAN" | js -e "@.interfaces['$i'].status")" = online ]; then mon="$mon $i"; else moff="$moff $i"; fi
+	done
+	if [ -z "$mon" ] && [ -n "$moff" ]; then
+		if [ -n "$LINES" ]; then c 20 bad mwan_blind "mwan3 thinks every line is down, but one works" "It tests lines with ping, and those pings get no answer. Its rules then block or skip the working line." mwan_open "Let traffic through anyway"
+		elif [ -n "$UPS" ]; then c 26 info mwan_all "mwan3 has no working line" "It tried:$moff."; fi
+	elif [ -n "$moff" ]; then c 71 warn mwan_off "One internet line is down:$moff" "mwan3 uses$mon now."
+	elif [ -z "$OUT" ] && [ -n "$UPS" ]; then c 20 bad mwan_block "mwan3 blocks your traffic" "Its lines work, but its rules send this traffic nowhere." mwan_open "Let traffic through"
+	else c 90 ok mwan "mwan3 uses$mon" "Every line it watches works."; fi
+fi
+if [ -n "$PBR" ]; then
+	did "pbr (which line is used)"
+	for s in $(uci -q show pbr | sed -n "s/^pbr\.\([^.=]*\)=policy$/\1/p; s/^pbr\.\(@policy\[[0-9]*\]\)=policy$/\1/p"); do
+		[ "$(uci -q get "pbr.$s.enabled")" = 0 ] && continue
+		i="$(uci -q get "pbr.$s.interface")"; case "$i" in ''|ignore|tor|wan) continue ;; esac
+		[ "$(ifstatus "$i" 2>/dev/null | js -e '@.up')" = true ] || {
+			a="$(uci -q get "pbr.$s.name")"; c "$( [ -n "$CVIA" ] && echo 20 || echo 73)" warn "pbr_$i" "pbr sends traffic into “$i”, which is down" "The rule “${a:-$i}” does that. What it covers has no internet until “$i” is back." "ifup:$i" "Connect it" network/vpn; break; }
+	done
+fi
+
+# ---------- the line, the path ----------
+if [ -n "$UPS" ]; then
+	if [ "$(echo "$UPS" | wc -l)" -gt 1 ]; then	# a result for each line
+		echo "$UPS" | while IFS='|' read -r m i pr d g a; do
+			echo "$i $d $(up_ok "$d" && echo 1 || echo 0) $m"
+		done > "$D/lines"
+		a="$(awk '{printf "%s%s: %s", (NR > 1 ? ", " : ""), $1, ($3 ? "works" : "no internet")}' "$D/lines")"
+		if [ -z "$LINES" ]; then :
+		elif ! up_ok "$UDEV" && [ -z "$MWAN" ]; then
+			c 25 "$( [ -n "$LIVE" ] && echo warn || echo bad)" line_first "Your first line “$UIF” has no internet, another one works" "$a. The router keeps using the first one. “Two internet lines” switches by itself." "" "" plus/wan2
+		else c 91 ok lines "Your internet lines" "$a. The first one is used first."; fi
+	fi
+	case "$NET" in
+	online) c 25 ok ping "The internet answers" "Through ${VIA:-“$UIF”}$( [ "${MS:--}" != - ] && echo ", in ${MS%%.*} ms")." ;;
+	nodns) c 25 ok ping "The internet answers" "Through ${VIA:-“$UIF”}. Only website names have a problem." ;;
+	portal) c 13 bad portal "A sign-in page is in the way" "Like in a hotel or a café, this network wants you to sign in or accept its terms first. Open the page, sign in, and all your devices are online." "" "" "" "${URL}" ;;
+	*)
+		r="$( [ -n "$OUT" ] && "$JOBS/fwsim" output "$OUT" 1.1.1.1 tcp 443)"
+		if [ -n "$VPNBAD" ] && [ -n "$LINES" ]; then :	# said above
+		elif [ -z "$OUT" ] && [ -n "$LINES" ]; then
+			[ -f "$D/bad" ] || c 21 bad no_route "The router doesn't know the way out" "“$UIF” works, but the route to the internet is missing. An app or a VPN may have removed it." "ifup:$UIF" "Connect “$UIF” again"
+		elif [ -z "$OUT" ] && [ -n "$MWAN" ]; then [ -f "$D/bad" ] || c 21 bad mwan_block "mwan3 blocks your traffic" "Its rules send this traffic nowhere." mwan_open "Let traffic through"
+		elif [ -n "$VIA" ] && [ -n "$LINES" ]; then
+			c 20 bad route_vpn "Your traffic goes into $VIA, which has no internet" "Your internet line “$UIF” itself works." vpn_off "Turn it off" network/vpn
+		elif case "$r" in drop*) true ;; *) false ;; esac; then
+			c 22 bad fw_output "A firewall stops the router's own traffic" "In the table “$(echo "$r" | cut -d'|' -f2)”: $(echo "$r" | cut -d'|' -f4 | cut -c1-90). That can be a VPN's kill switch." "" "" network/firewall
+		elif [ -f "$D/gw" ] || { [ -z "$UGW" ] && [ -n "$UPS" ]; }; then
+			# a private address: another box in between. A public one: straight to the provider
+			if private "${UADDR%%/*}"; then c 25 bad ping "The upstream router answers, the internet doesn't" "Your router reaches $UGW, but nothing past it. The modem or router there has no internet, or blocks this one. Test with a phone on that one's WiFi." "newip:$UIF" "Get a new address"
+			else c 25 bad ping_provider "Your provider has a problem" "Your router reaches the provider${UGW:+ ($UGW)}, but nothing past it. Nothing on this router can fix that. Restart the modem, or ask your provider."; fi
+		elif grep -qE 'FAILED|INCOMPLETE' "$D/gwn" 2>/dev/null; then
+			c 25 bad ping "The upstream router ignores this router" "It never answers, even though the connection is up with address ${UADDR%%/*}. Common causes: a reserved address or MAC filter there, client isolation, or a modem that wants a restart after another router was used." "$( [ "$UPROTO" = dhcp ] && echo "newip:$UIF" || echo "ifup:$UIF")" "$( [ "$UPROTO" = dhcp ] && echo "Get a new address" || echo Reconnect)"
+		else c 25 bad ping "Nothing answers past this router" "Neither the upstream router${UGW:+ ($UGW)} nor the internet answers. Reconnecting often helps. If not, restart the modem or upstream router." "ifup:$UIF" "Reconnect"; fi ;;
+	esac
+	did "Internet line$( [ "$(echo "$UPS" | wc -l)" -gt 1 ] && echo s)"
+	# home devices can take another way than the router
+	if [ -n "$COUT" ] && [ "$COUT" != "$OUT" ] && [ -n "$CVIA" ] && ! up_ok "$COUT" && case " $VPNBAD " in *" $COUT "*) false ;; *) true ;; esac; then
+		c 20 bad home_via "Home devices are sent into $CVIA, which has no internet" "The router itself uses ${VIA:-“$UIF”} and is fine." vpn_off "Turn it off" network/vpn
+	elif [ -n "$CVIA" ] && [ -z "$VPNBAD" ]; then c 90 ok home_via_ok "Your devices use $CVIA" "That is how it is set up."; fi
+fi
+
+# ---------- firewall and the home side ----------
+if [ -n "$UPS" ]; then
+	z="$(zone_of "$UIF")"
+	if [ -n "$KS" ]; then
+		[ -n "$VPNBAD" ] || c 90 info killswitch "Devices may only go out through a VPN ($KS)" "That is a kill switch. When the VPN stops, so does their internet."
+	elif [ -z "$z" ]; then c 40 bad fw_zone "“$UIF” is in no firewall zone" "Home devices can't use it." fw_uplink "Add it to the internet zone"
+	else
+		zn="$(uci -q get "firewall.$z.name")"
+		[ "$(uci -q get "firewall.$z.masq")" = 1 ] || c 40 bad fw_masq "Address sharing (NAT) is off for “$zn”" "Home devices can't share the router's internet address." fw_uplink "Turn NAT on"
+		fwd_dests lan | grep -qx "$zn" || c 40 bad fw_fwd "The home network may not use “$zn”" "The firewall has no rule that lets home devices go there." fw_uplink "Allow it"
+	fi
+	if [ -s "$D/home" ]; then while IFS='|' read -r l i tt tx fx fl; do c "$( [ "$l" = bad ] && echo 41 || echo 74)" "$l" "$i" "$tt" "$tx" "$fx" "$fl"; done < "$D/home"; fi
+	[ -f "$D/done.home" ] && did "From a home device's side (firewalls, DNS redirects)" || skipped "From a home device's side: took too long"
+fi
+
+# ---------- names ----------
+app_on() { pidof "$1" >/dev/null 2>&1; }
+A53="$(app_name "$(app_by 5 "$W53" | cut -d'|' -f1)")"; A53ID="$(app_by 5 "$W53" | cut -d'|' -f1)"
+AGHS=""; for s in adguardhome AdGuardHome; do [ -x "$INITD/$s" ] && AGHS=$s; done
+if [ -n "$W53" ] && [ "$W53" != dnsmasq ] && [ -z "$DMRUN" ] && [ "$DPORT" = 53 ]; then
+	if [ "$W53" = AdGuardHome ]; then c 42 bad dnsmasq_port "dnsmasq can't start: AdGuard Home uses its port" "Both want port 53. Without dnsmasq, devices get no address and names like “nas.lan” don't work." agh_dnsmasq "Move dnsmasq to port 54"
+	else c 42 bad dnsmasq_port "dnsmasq can't start: ${A53:-$W53} uses its port" "Both want port 53. Without dnsmasq, devices get no address, so new ones can't join." "${A53ID:+app_off:$A53ID}" "Turn off ${A53:-$W53}"; fi
+fi
+L0="$(dns_r 127.0.0.1)"; L1="$(dns_r "$LIP")"
+nm_srv() { local p; case "$1" in 127.*'#'*|"$LIP"'#'*) p="$(apps | awk -F'|' -v p="${1##*#}" '{n = split($7, a, " "); for (i = 1; i <= n; i++) if (a[i] == p) {print $2; exit}}')"; echo "$1${p:+ ($p)}" ;; *) echo "$1" ;; esac; }
+if [ "$L0" = ok ]; then
+	did "Website names"; c 35 ok dns "Website names are found" "Asked: $(if [ "$W53" = dnsmasq ]; then for s in $SRV; do nm_srv "$s"; done | tr '\n' ' ' | sed 's/ $//'; else echo "${A53:-$W53}"; fi)."
+	RS="$(sed -n 's/^nameserver *//p' "${RESOLV:-/tmp/resolv.conf}" 2>/dev/null | tr '\n' ' ' | sed 's/ $//')"
+	if [ "$(cat_n "$D/name")" = bad ]; then a2="The router then can't install apps, update or set its clock. Your devices ask it directly, and that works."
+		case " ${RS:-127.0.0.1} " in
+		*" 127.0.0.1 "*|*" ::1 "*|*" $LIP "*)
+			if grep -q 'Address: ' "$D/name.a" && ! grep -qE 'Address: |No answer' "$D/name.aaaa"; then c 36 bad dns_v6q "Questions about IPv6 addresses get no answer" "Programs on the router ask for both kinds of address, and give up when one stays open. Your DNS server doesn't answer the IPv6 kind. $a2" dns_default "Reset name lookups" network/dns
+			elif grep -qE 'NXDOMAIN|No answer|Address: (0\.0\.0\.0|127\.)' "$D/name.a" && grep -q 'Address: ' "$D/name.pub"; then c 36 bad dns_filter "A filter blocks downloads.openwrt.org" "Your DNS server or an ad blocker says that this name doesn't exist. Allow it there. $a2" "" "" network/dns
+			else c 36 bad dns_prog "The router can't look up downloads.openwrt.org" "Other names work. $a2" dns_default "Reset name lookups" network/dns; fi ;;
+		*) c 36 bad dns_resolv "The router asks the wrong server for its own name lookups" "It asks $RS, which doesn't answer. $a2" resolv "Let it ask itself" ;;
 		esac
 	fi
-fi
-
-# ---------- reachability ----------
-gw_ok=0; net_ok=0
-[ -n "$up_gw" ] && pingok "$up_gw" && gw_ok=1
-for a in 1.1.1.1 8.8.8.8 9.9.9.9; do pingok "$a" && { net_ok=1; break; }; done
-if [ -n "$up_if" ]; then
-	if [ $net_ok = 1 ]; then add ok ping "The internet answers" "The router reaches 1.1.1.1 / 8.8.8.8."
-	elif [ $gw_ok = 1 ]; then add bad ping "The upstream router answers, the internet doesn't" "The router reaches $up_gw but nothing past it. The modem or upstream router has no internet, or blocks this router."
-	elif ip neigh show "$up_gw" 2>/dev/null | grep -qE 'FAILED|INCOMPLETE'; then
-		add bad ping "The upstream router doesn't answer this router at all" "This router asks for $up_gw but never gets a reply, even though it is connected and got address ${up_addr%/*}. The upstream router is ignoring it. Common causes: an address reservation or IP-MAC binding for this router there (for example after changing this router's name or the upstream router's settings), MAC filtering or client isolation, or another device with the same MAC. Remove or update the reservation on the upstream router, or restart it. Or ask it for a new address." "newip:$up_if" "Get a new address"
-	else add bad ping "Nothing answers past this router" "Neither the upstream router ($up_gw) nor the internet answers. The link may be broken (WiFi, cable) even though it looks connected. Reconnecting often helps; if not, restart the upstream router." "ifup:$up_if" "Reconnect"; fi
-fi
-
-# ---------- names (DNS) ----------
-dm="$(uci -q show dhcp | sed -n "s/^dhcp\.\([^.=]*\)=dnsmasq$/\1/p" | head -n1)"
-port="$(uci -q get dhcp.$dm.port)"; noresolv="$(uci -q get dhcp.$dm.noresolv)"; servers="$(uci -q get dhcp.$dm.server)"
-listen53="$(netstat -lnu 2>/dev/null | grep -E '[:.]53 ' | head -n1)"
-agh=""; for s in adguardhome AdGuardHome; do [ -x /etc/init.d/$s ] && agh=$s; done
-lan_ip="${lan_sub%/*}"
-agh_run=""; pidof AdGuardHome >/dev/null 2>&1 && agh_run=1
-# AdGuard Home on port 53 and dnsmasq set to the same port: dnsmasq can't
-# start, and with it go DHCP (addresses for devices) and local names
-if [ -n "$agh_run" ] && ! pidof dnsmasq >/dev/null && { [ -z "$port" ] || [ "$port" = 53 ]; }; then
-	add bad dnsmasq_port "dnsmasq can't start: AdGuard Home uses its port" "Both want port 53. Without dnsmasq, devices don't get addresses (DHCP) and local names (.lan) don't work. With AdGuard Home, dnsmasq belongs on port 54." agh_dnsmasq "Move dnsmasq to port 54"
-fi
-if [ $net_ok = 1 ] && lookup 127.0.0.1; then
-	add ok dns "Name lookups work" "Website names are found."
-elif [ $net_ok = 1 ] && [ -n "$lan_ip" ] && lookup "$lan_ip"; then
-	# devices are fine, the router itself isn't: AdGuard Home (or another
-	# DNS app) answering on the LAN address only is the usual reason
-	if [ -n "$agh" ] && pidof AdGuardHome >/dev/null; then
-		add bad dns_self "The router itself can't look up names (your devices can)" "AdGuard Home answers on $lan_ip but not on the router's own address (127.0.0.1). The router then can't sync its clock, update or install apps." agh_bind "Let the router use AdGuard Home"
-	else
-		add bad dns_self "The router itself can't look up names (your devices can)" "Something answers on $lan_ip, but not on 127.0.0.1, which the router uses for itself. The router then can't sync its clock, update or install apps." dns_default "Reset name lookups"
-	fi
-elif [ $net_ok = 0 ] && [ -n "$listen53" ] && [ "$noresolv" != 1 ]; then
-	add info dns_wait "Name lookups can't be tested yet" "The router's name service is running; it needs the internet to answer first."
-elif [ -n "$agh_run" ] && [ -n "$listen53" ]; then
-	clk=""; [ "$(date +%Y)" -lt 2025 ] && clk=" The router's clock is wrong, which breaks encrypted DNS."
-	add bad dns_agh_fail "AdGuard Home answers, but can't find websites" "It can't get answers from its upstream DNS servers (AdGuard Home → Settings → DNS settings → Upstream DNS).$clk If an upstream is 127.0.0.1:54, dnsmasq must run on port 54. To get back online now, turn AdGuard Home off; turn it on again when it's set up." agh_off "Turn off AdGuard Home"
+	if [ "$W53" = dnsmasq ]; then a=""; for s in $SRV; do r="$(dns_r "${s%%#*}" "$(prt "$s")")"; [ "$r" = ok ] || a="$a, $(nm_srv "$s")"; done
+		[ -n "$a" ] && c 75 warn dns_some "One of your DNS servers doesn't answer: ${a#, }" "Another one does, so websites open, but the first try can be slow." "" "" network/dns; fi
+elif [ -z "$LIVE" ] && [ -n "$W53" ]; then skipped "Website names: they need the internet first"
+elif [ "$L1" = ok ]; then
+	did "Website names"
+	if [ "$W53" = AdGuardHome ]; then c 36 bad dns_self "The router itself can't look up names (your devices can)" "AdGuard Home answers on $LIP but not on the router's own address (127.0.0.1). The router then can't set its clock, update or install apps." agh_bind "Let the router use AdGuard Home"
+	else c 36 bad dns_self "The router itself can't look up names (your devices can)" "${A53:-Something} answers on $LIP, but not on 127.0.0.1, which the router uses for itself. It then can't set its clock, update or install apps." dns_default "Reset name lookups"; fi
+elif [ -z "$W53" ]; then
+	did "Website names"
+	if [ "$DPORT" != 53 ] && [ -n "$AGHS" ]; then c 35 bad dns_agh "AdGuard Home isn't running" "Name lookups were given to AdGuard Home (dnsmasq moved to port $DPORT), and it doesn't run. No device can open websites." agh_start "Start AdGuard Home" network/adguard
+	elif [ "$DPORT" != 53 ]; then c 35 bad dns_moved "Name lookups were given to an app that isn't there" "dnsmasq was moved to port $DPORT to make room, but nothing answers on the normal port. No device can open websites." dns_default "Put name lookups back"
+	elif [ -n "$(rom_diff dnsmasq)" ]; then c 35 bad dns_dead "The router's name service (dnsmasq) was updated on its own and doesn't start any more" "The newer one doesn't fit the rest of this firmware. New devices get no address, and websites aren't found.$(x="$(dnsmasq_why)"; [ -n "$x" ] && echo " It said: $x")" rom_dnsmasq "Put the firmware's one back"
+	else c 35 bad dns_dead "The router's name service (dnsmasq) isn't running" "No device can open websites or get an address.$(x="$(dnsmasq_why)"; [ -n "$x" ] && echo " It said: $x")" dns_default "Start it"; fi
+elif [ "$W53" != dnsmasq ]; then
+	did "Website names"
+	x="The servers it asks don't answer."; [ -n "$CLOCK" ] && x="The router's clock is wrong, and that breaks encrypted DNS: set the clock first."
+	if [ "$W53" = AdGuardHome ]; then c 35 bad dns_agh_fail "AdGuard Home answers, but can't find websites" "$x Its list is under AdGuard Home → DNS settings → Upstream DNS." agh_off "Turn off AdGuard Home" network/adguard
+	else c 35 bad dns_app_fail "${A53:-$W53} answers, but can't find websites" "$x" "${A53ID:+app_off:$A53ID}" "Turn off ${A53:-$W53}"; fi
 else
-	if [ -z "$listen53" ]; then
-		if [ -n "$port" ] && [ "$port" != 53 ]; then
-			if [ -n "$agh" ]; then
-				add bad dns_agh "AdGuard Home isn't answering" "Name lookups were moved to AdGuard Home (dnsmasq on port $port), but AdGuard Home isn't running." agh_start "Start AdGuard Home"
-			else
-				add bad dns_moved "Name lookups were moved to an app that isn't installed" "dnsmasq was moved to port $port (for AdGuard Home or similar), but nothing answers on the normal port. No device can find websites." dns_default "Put name lookups back"
-			fi
-		elif ! pidof dnsmasq >/dev/null; then
-			add bad dns_dead "The router's name service (dnsmasq) isn't running" "No device can find websites. $(echo "$LOGS" | grep -i dnsmasq | grep -iE 'error|fail|bad|illegal' | tail -n1 | cut -c1-200)" dns_default "Reset and start it"
-		else
-			add bad dns_none "Nothing answers name lookups" "" dns_default "Reset name lookups"
-		fi
-	elif [ "$noresolv" = 1 ] && [ -n "$servers" ]; then
-		good=""; for s in $servers; do a="${s%%#*}"; case "$a" in /*) continue ;; esac; lookup "$a" && good=1; done
-		if [ -z "$good" ]; then
-			add bad dns_servers "The DNS servers set on the router don't answer" "The router only asks: $servers. None of them answers." dns_default "Use normal DNS"
-		else add bad dns_fail "Name lookups fail" "The router's name service answers, but can't find websites." dns_default "Reset name lookups"; fi
-	elif [ $net_ok = 1 ] && lookup 1.1.1.1; then
-		add bad dns_fail "Name lookups fail on the router" "Public DNS works, the router's own setup doesn't." dns_default "Reset name lookups"
-	else
-		add bad dns_fail "Name lookups fail" "$( [ $net_ok = 1 ] && echo 'Public DNS servers do not answer either; your provider may block them.' || echo 'Fix the connection first.')"
+	did "Website names"
+	good=""; dead=""; loc=""
+	for s in $SRV; do p=53; case "$s" in *#*) p="${s##*#}" ;; esac
+		if [ "$(dns_r "${s%%#*}" "$p")" = ok ]; then good=1; else dead="$dead, $(nm_srv "$s")"; case "$s" in 127.*) loc="$s" ;; esac; fi; done
+	pub=""; for s in 1.1.1.1 9.9.9.9; do [ "$(dns_r $s)" = ok ] && pub="$s"; done
+	if [ -z "$SRV" ]; then c 35 bad dns_none "The router has no DNS server to ask" "$( [ "$NORES" = 1 ] && echo "“Use my provider's DNS” is off and no other server is chosen." || echo "Your provider didn't name one.")" dns_default "Choose one that works" network/dns
+	elif [ -z "$good" ] && [ -n "$loc" ]; then
+		a="$(nm_srv "$loc")"; [ -n "$(port_owner "${loc##*#}" udp)" ] && x="It runs, but can't reach its own servers." || x="It isn't running."
+		[ -n "$CLOCK" ] && x="$x The router's clock is wrong, and that breaks encrypted DNS."
+		c 35 bad dns_local "The router asks an app for names that doesn't answer: $a" "$x" dns_default "Use normal DNS" network/dns
+	elif [ -z "$good" ] && [ -n "$pub" ]; then
+		if [ "$NORES" = 1 ]; then c 35 bad dns_servers "The DNS servers you chose don't answer" "The router only asks: ${dead#, }. Others do answer." dns_default "Use normal DNS" network/dns
+		else c 35 bad dns_provider "Your provider's DNS servers don't answer" "They are ${dead#, }. The internet itself works, and other DNS servers answer." dns_default "Use servers that work" network/dns; fi
+	elif [ -z "$good" ]; then
+		c 35 bad dns_blocked "No DNS server answers, not even public ones" "The internet answers, but every name lookup gets lost: ${dead#, }, 1.1.1.1 and 9.9.9.9. Your provider or the upstream router may only allow its own DNS server, or an app here stops lookups." dns_default "Try the provider's DNS" network/dns
+	else c 35 bad dns_fail "The router can't find website names, though its DNS servers can" "A setting of dnsmasq is in the way, for example DNSSEC with a wrong clock." dns_default "Reset name lookups" network/dns; fi
+fi
+for o in $(uci -q get dhcp.lan.dhcp_option); do case "$o" in 6,*) for a in $(echo "${o#6,}" | tr ',' ' '); do
+	r="$(dns_r "$a")"; [ -n "$r" ] && [ "$r" != ok ] && [ -n "$LIVE" ] && c 43 bad dhcp_dns "Devices are told to use DNS server $a, which doesn't answer" "It is set in the home network's settings (DHCP option 6)." dhcp_opt6 "Remove it"
+done ;; esac; done
+
+# ---------- the size of packets, secure pages, IPv6 ----------
+if [ -n "$LIVE" ]; then
+	m="$(cat_n "$D/mtu")"; MD="${OUT:-$UDEV}"
+	if [ -n "$m" ] && [ "$(cat_n "$D/mtu.big")" = 0 ]; then
+		c 39 ok mtu "Large downloads and uploads get through" "The line carries $m bytes at a time instead of 1500. That is normal behind many providers, and websites adapt by themselves."
+	elif [ -n "$m" ] && [ "$(cat_n "$D/mtu.big")" = 1 ]; then
+		mi="$UIF"; [ -n "$VIA" ] && { o="$(dev_owner "$OUT")"; o="${o#*|}"; mi="${o%%|*}"; }
+		c 37 bad mtu "Large packets get lost (only up to $m bytes fit)" "Small things like ping work, but websites hang while loading. ${VIA:-“$UIF”} is set to $(cat_n "/sys/class/net/$MD/mtu") bytes." "${mi:+mtu:$mi:$m}" "Make them fit"
+	fi
+	[ -f "$D/done.mtu" ] && { [ "$PING" = 1 ] && did "Large packets" || skipped "Large packets: ping is blocked here"; }
+	if [ "$L0" = ok ]; then
+		if [ -f "$D/https" ]; then did "Secure websites"; c 38 ok https "Secure websites load" "The router can download updates and apps."
+		elif { [ -z "$m" ] || [ "$(cat_n "$D/mtu.big")" != 1 ]; } && [ "$(cat_n "$D/name")" != bad ] && [ "$CLOCK" != 1 ]; then did "Secure websites"; c 76 warn https "The router can't open downloads.openwrt.org" "Names and pings work. That one site may be down, or a filter or VPN rule stops the router's own traffic."; fi
+	fi
+	if [ -n "$V6UP" ]; then
+		did "IPv6"
+		if [ -f "$D/v6" ]; then c 91 ok ipv6 "IPv6 works" ""
+		else c 45 warn ipv6_dead "IPv6 is on but doesn't work" "Devices try IPv6 first, so websites open slowly or not at all. IPv4 works." ipv6_off "Turn IPv6 off" network; fi
+	fi
+else skipped "Large packets, secure websites and IPv6: they need the internet first"; fi
+
+# ---------- do devices get an address? ----------
+IGN="$(uci -q get dhcp.lan.ignore)"
+OTHER="$(sed -n 's/.*lease of [0-9.]* obtained from \([0-9.]*\).*/\1/p' "$D/dhcpd" 2>/dev/null | head -n1)"
+if [ -n "$LIP" ]; then
+	did "Addresses for devices"
+	if [ -n "$OTHER" ] && [ "$OTHER" != "$LIP" ] && [ "$IGN" != 1 ]; then c 44 bad dhcp_two "Another router hands out addresses at home ($OTHER)" "Devices that listen to it get the wrong way out, so some have internet and some don't. Often it is a second router plugged in with its LAN port. Turn DHCP off there, or use its WAN port."
+	elif [ "$IGN" = 1 ] && [ -z "$OTHER" ]; then c 44 warn dhcp_off "The home network hands out no addresses" "It is switched off here, and no other router does it. New devices can't join." dhcp_on "Turn it on"
+	elif [ "$IGN" != 1 ] && [ -n "$DMRUN" ]; then
+		lim="$(uci -q get dhcp.lan.limit)"; lim="${lim:-150}"; lf="$(uci -q get "dhcp.$dm.leasefile")"
+		n="$(awk -v p="${LIP%.*}." 'index($3, p) == 1' "${lf:-/tmp/dhcp.leases}" 2>/dev/null | wc -l)"
+		if [ "$n" -ge "$lim" ]; then c 44 bad dhcp_full "No free addresses left for new devices" "All $lim are taken. Phones that use a new private address for every connection fill the list quickly." dhcp_more "Make room"
+		elif [ $((n * 10)) -ge $((lim * 9)) ]; then c 77 warn dhcp_near "Almost all addresses are taken ($n of $lim)" "Phones that use a new private address for every connection fill the list quickly." dhcp_more "Make room"
+		elif ! netstat -lnu 2>/dev/null | grep -qE '[:.]67 '; then c 44 bad dhcp_dead "dnsmasq runs, but hands out no addresses" "Nothing listens for devices that ask for one. It stays quiet when it saw another DHCP server at its start." dns_default "Start it again"; fi
 	fi
 fi
-# what devices are told to use for DNS
-for o in $(uci -q get dhcp.lan.dhcp_option); do
-	case "$o" in 6,*) for a in $(echo "${o#6,}" | tr ',' ' '); do
-		lookup "$a" || add warn dhcp_dns "Devices are told to use DNS server $a, which doesn't answer" "Set by DHCP option 6 on the home network." dhcp_opt6 "Remove it"
-	done ;; esac
+
+# ---------- overlapping addresses ----------
+RNG="$(ip -4 -o addr show 2>/dev/null | awk '$2 != "lo" {print $2, $4}')"; did "Overlapping addresses"
+if [ -n "$LNET" ] && [ -n "$UADDR" ] && cidr_hit "$LNET" "$UADDR" && [ "${UADDR#*/}" != 32 ]; then
+	c 15 bad overlap "Your home uses the same addresses as the upstream network" "Here $LNET, there $UADDR. The router can't tell them apart. Give your home network another address." lan_move "Move my home to free addresses" network
+fi
+echo "$RNG" | while read -r d1 a1; do echo "$RNG" | while read -r d2 a2; do
+	expr "$d1" '<' "$d2" >/dev/null && [ "${a1#*/}" != 32 ] && [ "${a2#*/}" != 32 ] && cidr_hit "$a1" "$a2" && echo "$d1 $a1 $d2 $a2"
+done; done | sort -u > "$D/ovl"
+while read -r d1 a1 d2 a2; do
+	case " $d1 $d2 " in *" $LAN "*) case "$UDEVS" in *" $d1 "*|*" $d2 "*) continue ;; esac ;; esac
+	[ "$d1" = "$d2" ] || c 73 warn "overlap_$d1" "Two networks use the same addresses" "$(own "$d1" | grep . || echo "$d1") ($a1) and $(own "$d2" | grep . || echo "$d2") ($a2). Traffic for one can end up in the other." "" "" network/lans
+done < "$D/ovl"
+A="${UADDR%%/*}"
+if cgnat "$A"; then c 96 info cgnat "Your provider shares your internet address" "Many homes use the same one (CGNAT). Browsing is fine. Port forwards and a VPN server at home can't be reached from outside; Tailscale can."
+elif [ -n "$A" ] && private "$A"; then c 96 info double_nat "There is another router in front of this one" "It gives this router the address $A. Browsing is fine. Port forwards must be set on both."; fi
+
+# ---------- the health of the link ----------
+if [ -n "$UDEV" ]; then
+	d="$(phy_of "$UDEV" "$UIF")"; did "Cable and WiFi"
+	if [ -n "$d" ] && [ ! -e "/sys/class/net/$d/phy80211" ] && [ -e "/sys/class/net/$d" ]; then
+		x="$(ubus call network.device status "{\"name\":\"$d\"}" 2>/dev/null)"; sp="$(cat_n "/sys/class/net/$d/speed")"; dx="$(cat_n "/sys/class/net/$d/duplex")"
+		if [ "${sp:-0}" -gt 0 ] 2>/dev/null && [ "$sp" -le 100 ] && echo "$x" | grep -q '1000base'; then c 70 warn link_slow "The internet cable only runs at $sp Mbit/s" "Both ends can usually do ten times that. One broken wire in the cable is the usual reason: try another cable."; fi
+		[ "$dx" = half ] && c 70 warn link_half "The internet cable can't send and receive at the same time" "“Half duplex” is a sign of a bad cable or a fixed speed on the other side."
+		n="$(echo "$LOGS" | grep -cE "[ /:]$d(:| ).*[Ll]ink is [Dd]own|'$d' link is down")"
+		[ "$n" -ge 3 ] && c 70 warn link_flap "The internet cable keeps losing its link ($n times lately)" "Check the plugs, try another cable, and look whether the modem restarts."
+		e="$(cat_n "/sys/class/net/$d/statistics/rx_crc_errors")"; p="$(cat_n "/sys/class/net/$d/statistics/rx_packets")"
+		[ "${e:-0}" -gt 100 ] && [ $((e * 1000)) -gt "${p:-0}" ] && c 70 warn link_err "Damaged data on the internet cable ($e packets)" "A bad cable or plug. Try another one."
+	fi
+fi
+for o in $(ubus list 'hostapd.*' 2>/dev/null); do
+	x="$(ubus call "$o" get_status 2>/dev/null)"
+	[ "$(echo "$x" | js -e '@.dfs.cac_active')" = true ] && { n="$(echo "$x" | js -e '@.dfs.cac_seconds_left')"; c 70 info radar "Your WiFi waits before it may start (${o#hostapd.})" "This channel is shared with weather radar, so the router must listen first.${n:+ $n seconds left.}"; }
 done
+log_has 'DFS-RADAR-DETECTED' && c 83 info radar_hit "Radar was seen on your WiFi channel" "The router had to change channel, and devices lost WiFi for a moment. A channel from 36 to 48 never has that." "" "" wifi
 
-# ---------- the router's own downloads ----------
-if [ $net_ok = 1 ] && { lookup 127.0.0.1 downloads.openwrt.org || lookup "$lan_ip" downloads.openwrt.org; }; then
-	if t 12 uclient-fetch -T 8 -q -O /dev/null https://downloads.openwrt.org/ 2>/dev/null; then
-		add ok https "Secure websites load" "The router can download (updates, apps)."
-	else
-		y="$(date +%Y)"
-		if [ "$y" -lt 2025 ]; then add bad clock "The router's clock is wrong ($(date '+%F'))" "Secure websites refuse a wrong date. It fixes itself once time sync (NTP) reaches the internet."
-		else add warn https "The router can't open secure websites" "Pings and names work, but downloads fail. A VPN kill switch or a firewall rule may block the router's own traffic."; fi
-	fi
+# ---------- the router itself ----------
+did "The router itself"
+n="$(cat_n /proc/sys/net/netfilter/nf_conntrack_count)"; m="$(cat_n /proc/sys/net/netfilter/nf_conntrack_max)"
+[ "${m:-0}" -gt 0 ] && [ $((${n:-0} * 100 / m)) -ge 90 ] && c 46 bad ct_full "The connection table is full ($n of $m)" "New connections are refused, so pages fail at random. A download app or a sick device can cause it." ct_more "Make it bigger" plus/conns
+x="$(awk '/^MemTotal/{t=$2} /^MemAvailable/{a=$2} END{if (t) print int(a * 100 / t), int(a / 1024)}' /proc/meminfo 2>/dev/null)"
+[ -n "$x" ] && [ "${x% *}" -lt 6 ] && c 84 warn mem "Almost no memory left (${x#* } MB)" "Apps can stop without warning. Turn off apps you don't need, or restart the router." "" "" more/services
+x="$(echo "$LOGS" | sed -n 's/.*Killed process [0-9]* (\([^)]*\)).*/\1/p' | tail -n1)"
+[ -n "$x" ] && c 84 warn oom "The router ran out of memory and stopped “$x”" "It happened since the last restart. Too many apps, or one with too much to do." "" "" more/services
+x="$(df -kP /overlay 2>/dev/null | awk 'NR == 2 {sub(/%/, "", $5); print $5}')"
+[ -n "$x" ] && [ "$x" -ge 97 ] && c 84 warn disk "The router's storage is full" "Settings can't be saved, and changes may be lost at the next restart. Remove an app or old files." "" "" more/storage
+x="$(cat /sys/class/thermal/thermal_zone*/temp 2>/dev/null | sort -n | tail -n1)"; x=$((${x:-0} / 1000))
+[ $x -ge 100 ] && [ $x -lt 200 ] && c 84 warn heat "The router is very hot ($x °C)" "It slows down or restarts to protect itself. Give it air, and don't put it in a cupboard."
+ls /sys/fs/pstore 2>/dev/null | grep -q . && c 84 warn crash "The router crashed and restarted by itself" "It kept a record of the crash (in /sys/fs/pstore). If it happens again, copy the report and ask on the OpenWrt forum."
+# only the starts nobody asked for (lost power, crashed); older notes don't say which kind they were
+x="$( [ -x "$JOBS/outage" ] && "$JOBS/outage" boots)"; y="${x#* }"; x="${x%% *}"
+if [ "${x:-0}" -ge 2 ]; then c 84 warn boots "The router lost power or crashed $x times in the last 24 hours" "Nobody asked for those restarts. Suspect the power supply first, then heat."
+elif [ "${y:-0}" -ge 4 ]; then c 93 info boots "The router started $y times in the last 24 hours" "If those were your own restarts or updates, all is well. From now on Router Home notes which ones weren't."; fi
+
+# ---------- what changed ----------
+if [ -x "$JOBS/goodconf" ] && [ $BAD = 1 ]; then
+	x="$("$JOBS/goodconf" changed 2>/dev/null | tr '\n' ' ')"; last="$("$JOBS/goodconf" list 2>/dev/null | head -n1 | cut -d' ' -f2,3)"
+	[ -n "$x" ] && [ -n "$last" ] && c 60 info changed "Settings changed since the internet last worked ($last)" "Changed: $x" goback "Go back to working settings"
 fi
 
-# ---------- firewall ----------
-if [ -n "$up_if" ]; then
-	z=""; for s in $(uci -q show firewall | sed -n "s/^firewall\.\([^.=]*\)=zone$/\1/p"); do
-		for n in $(uci -q get firewall.$s.network); do [ "$n" = "$up_if" ] && z="$s"; done; done
-	if [ -z "$z" ]; then
-		add bad fw_zone "“$up_if” has no firewall zone" "Devices at home can't go through it." fw_uplink "Add it to the internet zone"
-	else
-		zn="$(uci -q get firewall.$z.name)"
-		[ "$(uci -q get firewall.$z.masq)" = 1 ] || add bad fw_masq "NAT is off for the internet zone ($zn)" "Devices at home can't share the router's internet address." fw_uplink "Turn NAT on"
-		fwd=0; for s in $(uci -q show firewall | sed -n "s/^firewall\.\([^.=]*\)=forwarding$/\1/p"); do
-			[ "$(uci -q get firewall.$s.src)" = lan ] && [ "$(uci -q get firewall.$s.dest)" = "$zn" ] && [ "$(uci -q get firewall.$s.enabled)" != 0 ] && fwd=1; done
-		[ $fwd = 1 ] || add bad fw_fwd "The home network may not reach the internet zone ($zn)" "There is no forwarding from lan to $zn." fw_uplink "Allow it"
-	fi
+# ====================== the answer ======================
+F="$(grep -l '"level":"bad"' "$D"/c/* 2>/dev/null | head -n1)"
+if [ -n "$QUIET" ]; then
+	[ -n "$F" ] || F="$(grep -l '"level":"warn"' "$D"/c/* 2>/dev/null | head -n1)"
+	[ -n "$F" ] && js -i "$F" -e '@.id' -e '@.title' | tr '\n' '|' | sed 's/|$//'
+	exit 0
 fi
-[ "$(uci -q get dhcp.lan.ignore)" = 1 ] && add warn dhcp_off "The home network hands out no addresses" "DHCP is off on lan: new devices get no address unless set by hand."
-
-# ---------- VPNs ----------
-# burrow tunnels (Proton VPN, NordVPN, Mullvad, WireGuard files) that are on but get no answer
-now="$(date +%s)"
-for i in $(uci -q show burrow | sed -n "s/^burrow\.\([^.=]*\)=instance$/\1/p"); do
-	[ "$(uci -q get burrow.$i.enabled)" = 1 ] || continue
-	ifc="$(uci -q get burrow.$i.interface)"; ifc="${ifc:-pv_$i}"
-	hs="$(wg show "$ifc" latest-handshakes 2>/dev/null | awk '{print $2; exit}')"
-	if [ -z "$hs" ] || [ "$hs" = 0 ] || [ $((now - hs)) -gt 300 ]; then
-		add warn "vpn_$i" "The VPN tunnel “$i” is on but not connected" "With the kill switch or “every home device” on, this blocks the internet. Sign in again on the VPN page, or turn it off." vpn_off "Turn off the VPN services"
-	fi
-done
-
-# ---------- what changed since it last worked ----------
-if [ -x /usr/libexec/home-ui/goodconf ]; then
-	ch="$(/usr/libexec/home-ui/goodconf changed 2>/dev/null | tr '\n' ' ')"
-	last="$(/usr/libexec/home-ui/goodconf list 2>/dev/null | head -n1 | cut -d' ' -f2,3)"
-	[ -n "$ch" ] && [ -n "$last" ] && [ "$BAD" = 1 ] && add info changed "Settings changed since the internet last worked ($last)" "Changed: $ch" goback "Go back to working settings"
-fi
-
-json_close_array
-json_add_boolean ok "$([ "$BAD" = 0 ] && echo 1 || echo 0)"
-json_add_string time "$(date '+%F %T')"
-json_add_int epoch "$(date +%s)"
-json_dump
+printf '{"checks":[%s],"tested":[%s],"skipped":[%s],"ok":%s,"net":"%s","time":"%s","epoch":%s,"took":%s}\n' "$(checks)" "$(list "$D/tested")" "$(list "$D/skipped")" \
+	"$( [ $BAD = 0 ] && [ "$NET" = online ] && echo true || echo false)" "$NET" "$(date '+%F %T')" "$NOW" "$(( $(date +%s) - START ))"
+rm -f "$RUN/diag.progress"

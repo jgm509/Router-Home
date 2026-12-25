@@ -25,9 +25,9 @@
 #   iot ble-scan | ble-adv <on|off>
 #   iot services                      what the init script should start
 #   iot run-cpcd | run-otbr | run-ble | run-zigbee  (from /etc/init.d/home-ui-iot)
+. /usr/share/home-ui/lib.sh
 KIT=${KIT:-/usr/lib/iotkit}
-ETC=/etc/home-ui/iot
-RUN=/tmp/home-ui
+ETC=${IOT_ETC:-/etc/home-ui/iot}
 TTY=/dev/ttyMSM2
 ZPORT=9999
 mkdir -p "$RUN" "$ETC"
@@ -65,7 +65,9 @@ cands() {
 # run a program, with the kit's libraries if it comes from the kit
 x() { case "$1" in "$KIT"/*) LD_LIBRARY_PATH="$KIT/lib" "$@" ;; *) "$@" ;; esac; }
 xexec() { case "$1" in "$KIT"/*) LD_LIBRARY_PATH="$KIT/lib" exec "$@" ;; *) exec "$@" ;; esac; }
-ver() { x timeout 5 "$1" -v 2>&1 | grep -o '[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*' | head -n1; }
+# (time limits go around x, not inside it: "x timeout 5 <program>" lost the kit's library folder, and OpenWrt has
+# no "timeout" at all)
+ver() { t 5 x "$1" -v 2>&1 | grep -o '[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*' | head -n1; }
 vnum() { echo "$1" | awk -F. '{ printf "%d", $1*10000 + $2*100 + $3 }'; }
 # cpcd that speaks CPC protocol $1: v3 is cpcd 4.2/4.3, v4+ needs 4.4 or newer
 pick_cpcd() {
@@ -105,7 +107,7 @@ pick1() { command -v "$1" || cands "$1" | head -n1; }
 BTATTACH=$(pick1 btattach); HCICONFIG=$(pick1 hciconfig); BTMGMT=$(pick1 btmgmt)
 SRC=packages; case "$CPCD$OTBR" in "$KIT"/*) SRC=kit ;; esac
 
-otc() { [ -n "$OTCTL" ] || return 1; x timeout 10 "$OTCTL" "$@" 2>/dev/null | sed '/^Done$/d'; }
+otc() { [ -n "$OTCTL" ] || return 1; t 10 x "$OTCTL" "$@" 2>/dev/null | sed '/^Done$/d'; }
 has_thread() { [ -n "$fw" ]; }
 has_ble() { [ "$fw" = stock ] || [ "$fw" = multipan ]; }
 has_zigbee() { [ "$fw" = multipan ]; }
@@ -129,7 +131,6 @@ supported() {
 # Thread already set up by hand in /etc/config/network (openthread-br's netifd
 # protocol): two otbr-agents can't share the radio
 netifd_thread() { uci -q show network | sed -n "s/^network\.\([^.]*\)\.proto='openthread'$/\1/p" | head -n1; }
-lan_ip() { local a=""; . /lib/functions/network.sh 2>/dev/null && network_get_ipaddr a lan; [ -n "$a" ] || a=$(uci -q get network.lan.ipaddr | cut -d/ -f1); echo "$a"; }
 
 gpio() {	# gpio <line> <0|1>
 	local c base=""
@@ -183,7 +184,7 @@ EOC
 	[ "${p:-3}" -ge 4 ] && echo "multicast_endpoints: [12]"
 	} > "$ETC/cpcd.conf"
 }
-cpcd_once() { local c="$1"; shift; x timeout "${T:-25}" "$c" -c "$ETC/cpcd.conf" "$@" > "$RUN/iot-cpcd-once.log" 2>&1; cat "$RUN/iot-cpcd-once.log"; }
+cpcd_once() { local c="$1"; shift; t "${T:-25}" x "$c" -c "$ETC/cpcd.conf" "$@" > "$RUN/iot-cpcd-once.log" 2>&1; cat "$RUN/iot-cpcd-once.log"; }
 
 firewall_zone() {
 	uci -q get firewall.home_ui_thread >/dev/null && return
@@ -281,11 +282,11 @@ detect)	# run as a job: writes $RUN/iotdetect.json
 		for s in 460800 115200; do
 			job running "Looking for an OpenThread radio at $s baud…" progress iotdetect
 			reset_radio
-			x "$O" -I wpan9 -B br-lan --auto-attach=0 -d 3 "spinel+hdlc+uart://$TTY?uart-baudrate=$s" > "$RUN/iot-detect-otbr.log" 2>&1 &
+			x "$O" -I wpan9 -B "$(lan_dev)" --auto-attach=0 -d 3 "spinel+hdlc+uart://$TTY?uart-baudrate=$s" > "$RUN/iot-detect-otbr.log" 2>&1 &
 			op=$!
 			v=""
 			for i in $(seq 1 20); do sleep 1; kill -0 $op 2>/dev/null || break
-				v="$(x timeout 3 "$CTL" -I wpan9 rcp version 2>/dev/null | head -n1)"; [ -n "$v" ] && break; done
+				v="$(t 3 x "$CTL" -I wpan9 rcp version 2>/dev/null | head -n1)"; [ -n "$v" ] && break; done
 			kill $op 2>/dev/null; sleep 1; kill -9 $op 2>/dev/null; wait $op 2>/dev/null
 			[ -n "$v" ] && case "$v" in Error*) ;; *) found="fw=rcp baud=$s flow=false proto="; break ;; esac
 		done
@@ -414,14 +415,14 @@ run-otbr)
 	case "$fw" in
 	rcp)
 		reset_radio
-		xexec "$OTBR" -I wpan0 -B br-lan -d 3 "spinel+hdlc+uart://$TTY?uart-baudrate=${baud:-460800}" "trel://br-lan" ;;
+		xexec "$OTBR" -I wpan0 -B "$(lan_dev)" -d 3 "spinel+hdlc+uart://$TTY?uart-baudrate=${baud:-460800}" "trel://$(lan_dev)" ;;
 	*)
 		# wait for cpcd: it resets the radio (and on the stock firmware does
 		# the encrypted handshake) before Thread can open its channel
 		for i in $(seq 1 60); do pidof cpcd >/dev/null && [ -S /dev/shm/cpcd/cpcd_0/ctrl.cpcd.sock ] && break; sleep 1; done
 		sleep 6
 		if [ "$fw" = multipan ]; then u='spinel+cpc://cpcd_0?iid=2&iid-list=0'; else u='spinel+cpc://cpcd_0?iid=2'; fi
-		xexec "$OTBR" -I wpan0 -B br-lan -d 3 "$u" ;;
+		xexec "$OTBR" -I wpan0 -B "$(lan_dev)" -d 3 "$u" ;;
 	esac
 	;;
 run-ble)
@@ -447,7 +448,7 @@ run-zigbee)
 	# Zigbee2MQTT ("ember" adapter) or Home Assistant ZHA ("socket://…")
 	for i in $(seq 1 60); do pidof cpcd >/dev/null && [ -S /dev/shm/cpcd/cpcd_0/ctrl.cpcd.sock ] && break; sleep 1; done
 	sleep 4
-	A="$(lan_ip)"; [ -n "$A" ] || { logger -t home-ui-iot "Zigbee: br-lan has no IPv4 address"; sleep 30; exit 1; }
+	A="$(lan_ip)"; [ -n "$A" ] || { logger -t home-ui-iot "Zigbee: the home network has no IPv4 address"; sleep 30; exit 1; }
 	mkdir -p "$ETC/zigbeed"; cd "$ETC/zigbeed" || exit 1
 	xexec "$ZIGBEED" --radio-url 'spinel+cpc://cpcd_0?iid=1&iid-list=0' --ezsp-listen "$A" --ezsp-listen-port "$ZPORT"
 	;;
@@ -490,7 +491,7 @@ ble-scan)
 	printf '{"devices":['
 	# let btmgmt end the discovery itself (about 10.3 s): killed before that,
 	# it loses its output, which is buffered when it writes to a pipe
-	timeout 20 "$BTMGMT" -i hci0 find -l 2>/dev/null | awk '
+	t 20 x "$BTMGMT" -i hci0 find -l 2>/dev/null | awk '
 		# a device is often reported several times (advert, then scan
 		# response with its name): keep the strongest signal and any name
 		/dev_found:/ {

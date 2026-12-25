@@ -27,7 +27,9 @@ import javax.crypto.spec.GCMParameterSpec;
  *              where root's password was never set); also
  *              keystore (the key can't be read out of the phone)
  *   hk.<id>    the router's SSH host key: {type, key, fp}
- * Deleting a router deletes all three.
+ *   tag.<id>   the random name its Router Home gave itself (/home/id.txt),
+ *              to tell routers with the same address apart
+ * Deleting a router deletes them all.
  */
 final class Routers {
 	private static final String ALIAS = "routerhome-passwords";
@@ -121,7 +123,15 @@ final class Routers {
 			JSONObject o = a.optJSONObject(i);
 			if (o != null && !o.optString("id").equals(id)) next.put(o);
 		}
-		sp.edit().putString("list", next.toString()).remove("pw." + id).remove("hk." + id).apply();
+		sp.edit().putString("list", next.toString()).remove("pw." + id).remove("hk." + id).remove("tag." + id).apply();
+	}
+
+	synchronized String tag(String id) {
+		return sp.getString("tag." + id, null);
+	}
+
+	synchronized void setTag(String id, String tag) {
+		sp.edit().putString("tag." + id, tag).apply();
 	}
 
 	/* ---------------- addresses ---------------- */
@@ -154,6 +164,26 @@ final class Routers {
 		String v = sp.getString("pw." + id, null);
 		if (v == null) return null;
 		if (v.isEmpty()) return "";	// the router has no password
+		String pw = unlock(v);
+		// the keystore key is gone (app data restored elsewhere, phone reset):
+		// the saved password can't be used any more
+		if (pw == null) sp.edit().remove("pw." + id).apply();
+		return pw;
+	}
+
+	/** Encrypts a secret with the key in the Android keystore; null when that fails. */
+	String lock(String secret) {
+		try {
+			Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
+			c.init(Cipher.ENCRYPT_MODE, key());
+			byte[] ct = c.doFinal(secret.getBytes(StandardCharsets.UTF_8));
+			return Base64.encodeToString(c.getIV(), Base64.NO_WRAP) + ":" + Base64.encodeToString(ct, Base64.NO_WRAP);
+		} catch (Exception e) {
+			return null;
+		}
+	}
+
+	String unlock(String v) {
 		try {
 			String[] p = v.split(":", 2);
 			byte[] iv = Base64.decode(p[0], Base64.NO_WRAP);
@@ -162,9 +192,6 @@ final class Routers {
 			c.init(Cipher.DECRYPT_MODE, key(), new GCMParameterSpec(128, iv));
 			return new String(c.doFinal(ct), StandardCharsets.UTF_8);
 		} catch (Exception e) {
-			// the keystore key is gone (app data restored elsewhere, phone reset):
-			// the saved password can't be used any more
-			sp.edit().remove("pw." + id).apply();
 			return null;
 		}
 	}
@@ -179,15 +206,9 @@ final class Routers {
 			sp.edit().putString("pw." + id, "").apply();
 			return;
 		}
-		try {
-			Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
-			c.init(Cipher.ENCRYPT_MODE, key());
-			byte[] ct = c.doFinal(pw.getBytes(StandardCharsets.UTF_8));
-			sp.edit().putString("pw." + id, Base64.encodeToString(c.getIV(), Base64.NO_WRAP) + ":"
-					+ Base64.encodeToString(ct, Base64.NO_WRAP)).apply();
-		} catch (Exception e) {
-			sp.edit().remove("pw." + id).apply();
-		}
+		String v = lock(pw);
+		if (v != null) sp.edit().putString("pw." + id, v).apply();
+		else sp.edit().remove("pw." + id).apply();
 	}
 
 	private static SecretKey key() throws Exception {

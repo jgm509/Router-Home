@@ -19,9 +19,11 @@
 		<div class="lamp warn"></div>
 		<h1 id="title">Can't reach your router</h1>
 		<p id="text"></p>
-		<p class="hint">Make sure your phone is on the router's WiFi or cable network.</p>
+		<p class="hint" id="why">Looking for the reason…</p>
 		<div class="btn-col">
+			<button class="btn wide" id="go" type="button" hidden></button>
 			<button class="btn wide" id="retry" type="button">Try again</button>
+			<button class="btn wide secondary" id="repair" type="button" hidden>Repair over SSH</button>
 			<button class="btn wide secondary" id="list" type="button">All routers</button>
 		</div>
 	</div>
@@ -32,6 +34,28 @@ const [name, addr] = decodeURIComponent(location.hash.slice(1)).split('\n');
 document.getElementById('title').textContent = "Can't reach " + (name || 'your router');
 document.getElementById('text').textContent = 'No answer from ' + (addr || 'the router') + '.';
 document.getElementById('retry').onclick = () => RouterHomeApp.retry();
+const why = document.getElementById('why'), go = document.getElementById('go');
+const offer = (label, fn) => { go.textContent = label; go.onclick = fn; go.hidden = false; document.getElementById('retry').className = 'btn wide secondary'; };
+function whyResult(r) {
+	// the router is there, only its page isn't: SSH may still work
+	if (window.RouterHomeApp && RouterHomeApp.rescue) document.getElementById('repair').hidden = !['web', 'silent', 'vpn', undefined].includes(r.why);
+	const WIFI = () => offer('Open WiFi settings', () => RouterHomeApp.wifi());
+	switch (r.why) {
+	case 'nowifi': why.textContent = "Your phone isn't on WiFi. Join your router's WiFi, then try again."; WIFI(); break;
+	case 'moved': why.textContent = `Another Router Home answers at ${r.at} on this WiFi. Your router may have a new address.`; offer('Open ' + r.at, () => RouterHomeApp.moved(r.at)); break;
+	case 'othernet':
+		if (r.at) { why.textContent = `This WiFi belongs to a router at ${r.at}, which has Router Home too. Is that this router with a new address? If not, join the other WiFi.`; offer('Open ' + r.at, () => RouterHomeApp.moved(r.at)); }
+		else { why.textContent = `Your phone is on another network${r.gw ? ` (its router is ${r.gw})` : ''}. Join the WiFi of this router.`; WIFI(); }
+		break;
+	case 'vpn': why.textContent = 'This is a Tailscale address. Is Tailscale connected on this phone, and on the router?'; break;
+	case 'far': why.textContent = "This name isn't known on your WiFi. Join the router's own WiFi, or save the router with its address in numbers."; WIFI(); break;
+	case 'web': why.textContent = 'The router is on, but its web page isn\'t ready. It may still be starting: wait a minute. If it stays like this, the page\'s program (uhttpd) has stopped: tap Repair over SSH, or unplug the router and plug it in again.'; break;
+	case 'silent': why.textContent = 'Your phone is on the right network, but nothing answers there. The router may be off or starting. If it was just changed, wait two minutes: Router Home takes a change back by itself when the router can\'t be reached any more.'; break;
+	default: why.textContent = "Make sure your phone is on the router's WiFi or cable network.";
+	}
+}
+if (window.RouterHomeApp && RouterHomeApp.why) RouterHomeApp.why(); else whyResult({});
+document.getElementById('repair').onclick = () => RouterHomeApp.rescue();
 document.getElementById('list').onclick = () => RouterHomeApp.routers();
 </script>
 </body>

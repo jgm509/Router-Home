@@ -170,10 +170,17 @@ App.register('home', {
 			upIface = Data.uplink(ifaces);
 			upDev = upIface ? (upIface.l3_device || upIface.device) : (on && on.device) || null;
 			const viaModem = (on && on.via_modem) || (upIface && Data.isModemProto(upIface.proto));
-			let state, title, text;
+			const ms = on && on.ms ? ` · ${Math.round(on.ms)} ms to the internet` : '';
+			let state, title, text, link = null;
 			if (!upIface && !(on && on.device)) {
-				state = 'offline'; title = 'No internet connection';
-				text = 'Nothing is plugged into the WAN port and the modem isn\'t connected.';
+				state = 'offline'; [title, text] = await noLine(ifaces);
+			} else if (on && on.state === 'nodns') {
+				state = 'warn'; title = 'Website names don\'t work';
+				text = 'The internet answers, but the DNS server doesn\'t, so no website opens.';
+			} else if (on && on.state === 'portal') {
+				state = 'warn'; title = 'Waiting for a sign-in';
+				text = 'This network (hotel, café, provider) wants you to sign in on its page first.';
+				link = /^https?:\/\//.test(on.url || '') ? on.url : null;
 			} else if (on && !on.online) {
 				state = 'warn'; title = 'Connected, but no internet';
 				text = 'The router has a connection, but the internet isn\'t answering.';
@@ -182,12 +189,15 @@ App.register('home', {
 				text = 'The status check isn\'t installed, so this is based on the routing table.';
 			} else if (viaModem) {
 				state = 'modem'; title = 'Online through 5G';
-				text = 'Using the mobile modem' + (on.latency ? ` · ${Math.round(on.latency)} ms to the internet` : '');
+				text = 'Using the mobile modem' + ms;
 			} else {
 				state = 'online'; title = 'You\'re online';
 				const via = !upIface ? 'the internet connection' : upIface.interface === 'wan' ? 'the WAN port' : /sta|wwan/.test((upIface.l3_device || '') + upIface.interface) ? 'WiFi' : `“${upIface.interface}”`;
-				text = `Through ${via}` + (on.latency ? ` · ${Math.round(on.latency)} ms to the internet` : '');
+				text = `Through ${via}` + ms;
 			}
+			fixLink.textContent = link ? 'Open the sign-in page' : 'Find the problem';
+			fixLink.href = link || '#/network/check';
+			if (link) { fixLink.target = '_blank'; fixLink.rel = 'noopener'; } else fixLink.removeAttribute('target');
 			lamp.className = 'lamp ' + state;
 			barDot.className = 'dot ' + (state === 'warn' ? 'warn' : state === 'offline' ? 'off' : 'on');
 			fixLink.hidden = !(state === 'warn' || state === 'offline');
@@ -268,7 +278,7 @@ App.register('home', {
 							h('div', { class: 't' }, t.c.label),
 							h('div', { class: 's' }, `↓ ${fmt.rateText(t.down)} · ↑ ${fmt.rateText(t.up)}`),
 							h('div', { style: { height: '4px', borderRadius: '2px', marginTop: '6px', background: 'var(--accent)', width: Math.max(2, Math.round(t.total / max * 100)) + '%' } })))),
-					talkNlbw && !talkNlbw.hasNlbw && !wifiOnly ? h('div', { class: 's', style: { padding: '8px 4px 0' } }, 'Devices on a cable show here with nlbwmon (System settings → Software).') : null));
+					talkNlbw && !talkNlbw.hasNlbw && !wifiOnly ? h('div', { class: 's', style: { padding: '8px 4px 0' } }, 'Devices on a cable show here with nlbwmon (More → Advanced → Apps).') : null));
 		}
 		every(3000, async () => { talkWifi = await Data.wifiRates(); drawTalkers(); });
 
@@ -373,6 +383,26 @@ function modemLine(mm, errs) {
 	const sig = g['signal-quality'] && +mmVal(g['signal-quality'].value) || 0;
 	const tech = [].concat(g['access-technologies'] || []).map(mmVal).filter(Boolean);
 	return [tech.length ? techName(tech) : null, p.state === 'Connected' ? null : p.state, sig ? `signal ${sig}%` : null].filter(Boolean).join(' · ');
+}
+
+/* no internet connection at all: why, as [title, text]. The cable, the provider's sign-in, the modem or an address
+ * that never came each need something else from you */
+async function noLine(ifaces) {
+	const { uci, call } = App;
+	const fw = await uci.load('firewall').catch(() => ({})), z = uci.sections(fw, 'zone').find(s => s.name === 'wan') || {};
+	const names = Net.list(z.network), ls = ifaces.filter(i => names.includes(i.interface) && !Net.isVpn(i.proto) && i.proto !== 'dhcpv6' && !/_[46]$/.test(i.interface) && i.autostart !== false);
+	if (!ls.length) return ['No internet connection', 'No internet connection is set up, or all of them are turned off (Interfaces).'];
+	for (const i of ls) {
+		const why = ifaceErrorText(i);
+		if (!why) continue;
+		if (i.proto === 'pppoe') return ['Not signed in to your provider', /AUTH/.test((i.errors[0] || {}).code || '') ? 'The provider refused the PPPoE user name or password.' : `PPPoE: ${why}.`];
+		return ['No internet connection', `${Net.friendly(i)}: ${why}.`];
+	}
+	const link = await Promise.all(ls.filter(i => i.device && !Data.isModemProto(i.proto)).map(async i => { const d = await call('network.device', 'status', { name: i.device }); return { i, up: d && d.carrier }; }));
+	const plugged = link.find(x => x.up), modem = ls.some(i => Data.isModemProto(i.proto));
+	if (plugged) return ['No internet connection', plugged.i.proto === 'pppoe' ? 'The cable is fine, but the provider\'s sign-in (PPPoE) doesn\'t answer.' : 'The cable is fine, but the modem or provider gives the router no address.'];
+	if (link.length && link.every(x => x.up === false)) return ['No internet connection', `No cable is plugged into the internet port${modem ? ', and the mobile modem isn\'t connected' : ''}.`];
+	return ['No internet connection', modem ? 'The mobile modem isn\'t connected.' : 'The internet connection isn\'t up.'];
 }
 
 /* netifd's error codes for a connection, in plain words */
