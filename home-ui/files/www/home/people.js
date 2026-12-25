@@ -175,11 +175,11 @@ const People = (() => {
 						for (const mac of macs) {
 							const base = { src: '*', dest: '*', src_mac: [mac], proto: 'all', target: 'REJECT', family: 'any' };
 							if (a < b) {
-								await uci.add('firewall', 'rule', Object.assign({ name: sname, start_time: a + ':00', stop_time: b + ':00', weekdays: dl.join(' ') }, base));
+								await Data.addBedtime(fw, Object.assign({ name: sname, start_time: a + ':00', stop_time: b + ':00', weekdays: dl.join(' ') }, base));
 							} else {
 								const next = dl.map(x => DAYS[(DAYS.indexOf(x) + 1) % 7]);
-								await uci.add('firewall', 'rule', Object.assign({ name: sname, start_time: a + ':00', stop_time: '23:59:59', weekdays: dl.join(' ') }, base));
-								await uci.add('firewall', 'rule', Object.assign({ name: sname, start_time: '00:00:00', stop_time: b + ':00', weekdays: next.join(' ') }, base));
+								await Data.addBedtime(fw, Object.assign({ name: sname, start_time: a + ':00', stop_time: '23:59:59', weekdays: dl.join(' ') }, base));
+								await Data.addBedtime(fw, Object.assign({ name: sname, start_time: '00:00:00', stop_time: b + ':00', weekdays: next.join(' ') }, base));
 							}
 						}
 					}
