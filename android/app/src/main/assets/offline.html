@@ -24,6 +24,7 @@
 			<button class="btn wide" id="go" type="button" hidden></button>
 			<button class="btn wide" id="retry" type="button">Try again</button>
 			<button class="btn wide secondary" id="repair" type="button" hidden>Repair over SSH</button>
+			<button class="btn wide secondary" id="hist" type="button" hidden>Alert history</button>
 			<button class="btn wide secondary" id="list" type="button">All routers</button>
 		</div>
 	</div>
@@ -56,6 +57,7 @@ function whyResult(r) {
 }
 if (window.RouterHomeApp && RouterHomeApp.why) RouterHomeApp.why(); else whyResult({});
 document.getElementById('repair').onclick = () => RouterHomeApp.rescue();
+if (window.RouterHomeApp && RouterHomeApp.history) { const h = document.getElementById('hist'); h.hidden = false; h.onclick = () => RouterHomeApp.history(); }
 document.getElementById('list').onclick = () => RouterHomeApp.routers();
 </script>
 </body>

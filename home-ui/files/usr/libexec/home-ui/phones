@@ -5,7 +5,7 @@
 #   phones add            one line on stdin: <name>|<server>|<channel>|<key: 64 hex digits>; prints the phone's id
 #   phones list           JSON, without channels and keys
 #   phones remove <id|channel>
-#   phones send <title> <text>   to every phone; exit 1 when none is set up
+#   phones send <title> <text> [page]   to every phone; exit 1 when none is set up. page: where a tap leads, like network/vpn
 #   phones beat [now]     a sign of life every 30 minutes: when it stops, the app says so
 #   phones test [id]
 # One line per phone in /etc/home-ui/phones (only root can read it): id|name|server|channel|key
@@ -94,7 +94,9 @@ remove)
 	umask 077; awk -F'|' -v x="$2" '$1 != x && $4 != x' "$P" > "$P.n" && mv "$P.n" "$P"; [ -s "$P" ] || rm -f "$P" ;;
 list)
 	printf '{"phones":['; [ -f "$P" ] && awk -F'|' '{printf "%s{\"id\":\"%s\",\"name\":\"%s\"}", (c++ ? "," : ""), $1, $2}' "$P"; echo ']}' ;;
-send) each 4 "$(printf '{"t":"alert","title":"%s","text":"%s",%s}' "$(jesc "$(cut_to "$2" 120)")" "$(jesc "$(cut_to "$3" 700)")" "$(status)")" ;;
+send)
+	case "$4" in *[!a-z0-9/_-]*) set -- "$1" "$2" "$3" ;; esac
+	each 4 "$(printf '{"t":"alert","title":"%s","text":"%s","page":"%s",%s}' "$(jesc "$(cut_to "$2" 120)")" "$(jesc "$(cut_to "$3" 700)")" "$4" "$(status)")" ;;
 test) each 4 "$(printf '{"t":"test","title":"%s","text":"%s",%s}' "It works" "Alerts from this router arrive on this phone." "$(status)")" "$2" ;;
 beat)
 	[ -s "$P" ] || exit 0

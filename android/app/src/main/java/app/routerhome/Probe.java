@@ -80,6 +80,7 @@ final class Probe {
 	/**
 	 * "on"     this router answers
 	 * "other"  another router has the same address here
+	 * "unsure" something answers, but another saved router has the same address and this one was never opened
 	 * "web"    the router is there, its page isn't
 	 * "off"    no answer
 	 */
@@ -92,11 +93,27 @@ final class Probe {
 			int code = (Integer) a[0];
 			String tag = (String) a[1];
 			if (code > 0) {
-				if (known == null || !isTag(tag) || known.equals(tag)) return "on";
-				found = "other";
+				if (known != null && known.equals(tag)) return "on";
+				if (known != null && isTag(tag)) { found = "other"; continue; }
+				String who = shared(store, id, r.optString("addr"), tag);
+				if (who.equals("on")) return "on";
+				found = who;
 			} else if (code == 0 && found.equals("off")) found = "web";
 		}
 		return found;
+	}
+
+	/** This router has no known name yet: is the one that answers perhaps another saved router with the same address? */
+	private static String shared(Routers store, String id, String addr, String tag) {
+		JSONArray a = store.all();
+		boolean twin = false;
+		for (int i = 0; i < a.length(); i++) {
+			JSONObject o = a.optJSONObject(i);
+			if (o == null || o.optString("id").equals(id)) continue;
+			if (isTag(tag) && tag.equals(store.tag(o.optString("id")))) return "other";
+			twin |= o.optString("addr").equalsIgnoreCase(addr);
+		}
+		return twin ? "unsure" : "on";
 	}
 
 	/** Remembers which router this is, once the app has signed in to it. */
@@ -157,12 +174,16 @@ final class Probe {
 			for (Network n : cm.getAllNetworks()) {
 				NetworkCapabilities k = cm.getNetworkCapabilities(n);
 				if (k == null) continue;
-				if (k.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) o.put("vpn", true);
-				else if (k.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) || k.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) {
+				if (k.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue;
+				if (k.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) || k.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) {
 					w = n;
 					wk = k;
 				} else if (k.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) o.put("mobile", true);
 			}
+			// only a VPN this app's traffic really goes through: Android also lists others, such as one of another user profile
+			Network now = cm.getActiveNetwork();
+			NetworkCapabilities nk = now == null ? null : cm.getNetworkCapabilities(now);
+			if (nk != null && nk.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) o.put("vpn", true);
 			o.put("wifi", w != null);
 			if (w == null) return o;
 			if (wk.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {

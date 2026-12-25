@@ -50,9 +50,14 @@ name_of_mac() {	# the name Router Home or DHCP knows for a MAC
 # ---------------- alerts ----------------
 PHONES="${PHONES:-/etc/home-ui/phones}"
 alerts_on() { [ "$(cfg alerts.enabled)" = 1 ] || [ -s "$PHONES" ]; }
-send() {	# send <title> <text>
+outage_why() {	# the cause of the outage that just ended, when it is known
+	local w; w="$(cut -d'|' -f2 "$RUN/outage.cause" 2>/dev/null)"
+	[ -n "$w" ] || w="$(tail -n 1 /etc/home-ui/outages 2>/dev/null | awk -F'|' -v n="$(date +%s)" 'n - $2 < 300 {print $5}')"
+	[ -n "$w" ] && echo " Cause: $w."
+}
+send() {	# send <title> <text> [page of Router Home it is about]
 	# the Router Home app, when a phone was set up with it
-	[ -s "$PHONES" ] && "${JOBS:-/usr/libexec/home-ui}/phones" send "$1" "$2"
+	[ -s "$PHONES" ] && "${JOBS:-/usr/libexec/home-ui}/phones" send "$1" "$2" "$3"
 	[ "$(cfg alerts.enabled)" = 1 ] || return 0
 	[ -n "$(cfg alerts.ntfy_topic)$(cfg alerts.tg_token)" ] || return 0
 	have curl || return 1
@@ -80,7 +85,8 @@ watch_devices() {
 		# phones with a new private address on every connection would send one each time
 		[ "$(cfg alerts.new_private)" = 0 ] && case "$m" in ?[26ae]:*) continue ;; esac
 		ip="$(awk -v m="$m" 'tolower($2)==m{print $3; exit}' /tmp/dhcp.leases 2>/dev/null)"
-		send "New device on the network" "$(name_of_mac "$m") ($m${ip:+, $ip}) just joined. If you don't know it, pause it in Router Home → Clients."
+		nm="$(name_of_mac "$m")"; [ "$nm" = "$m" ] && { nm="A device without a name"; case "$m" in ?[26ae]:*) nm="A device with a private address" ;; esac; }
+		send "New device on the network" "$nm ($m${ip:+, $ip}) just joined. If you don't know it, pause it in Router Home → Clients." devices
 	done
 	sort -u "$known" "$seen" > "$known.new" && mv "$known.new" "$known"
 }
@@ -91,8 +97,7 @@ watch_internet() {
 		if [ -f "$st" ]; then
 			down_since="$(cat "$st")"; rm -f "$st"
 			mins=$(( ($(date +%s) - down_since) / 60 ))
-			why="$(cut -d'|' -f2 "$RUN/outage.cause" 2>/dev/null)"; [ -n "$why" ] || why="$(tail -n 1 /etc/home-ui/outages 2>/dev/null | awk -F'|' -v n="$(date +%s)" 'n - $2 < 300 {print $5}')"
-			[ $mins -ge 2 ] && send "Internet is back" "It was down for about $mins minutes (since $(date -d "@$down_since" +%H:%M 2>/dev/null || echo "$down_since")).${why:+ Cause: $why.}"
+			[ $mins -ge 2 ] && send "Internet is back" "It was down for about $mins minutes (since $(date -d "@$down_since" +%H:%M 2>/dev/null || echo "$down_since")).$(outage_why)" network/check
 		fi
 	else
 		[ -f "$st" ] || date +%s > "$st"
@@ -233,7 +238,7 @@ hotplug_alert() {	# hotplug ifdown|ifup <interface>
 	sleep 8                                       # let DNS and routes settle before sending
 	rm -f "$RUN/inet.state"                       # the minute check must not send it again
 	local dur; if [ $secs -ge 120 ]; then dur="about $((secs / 60)) minutes"; else dur="$secs seconds"; fi
-	send "Internet is back" "The connection “$ifc” was down for $dur (since $(date -d "@$(( $(date +%s) - secs ))" +%H:%M 2>/dev/null))."
+	send "Internet is back" "The connection “$ifc” was down for $dur (since $(date -d "@$(( $(date +%s) - secs ))" +%H:%M 2>/dev/null)).$(outage_why)" network/check
 }
 
 watch_vpn() {
@@ -245,10 +250,10 @@ watch_vpn() {
 		ifc="$(uci -q get burrow.$i.interface)"; ifc="${ifc:-pv_$i}"
 		hs="$(wg show "$ifc" latest-handshakes 2>/dev/null | awk '{print $2; exit}')"
 		if [ -n "$hs" ] && [ "$hs" != 0 ] && [ $((now - hs)) -lt 300 ]; then
-			[ -f "$f" ] && { rm -f "$f"; send "VPN back" "The VPN tunnel “$i” is connected again."; }
+			[ -f "$f" ] && { rm -f "$f"; send "VPN back" "The VPN tunnel “$i” is connected again." network/vpn; }
 		elif [ ! -f "$f" ]; then
 			: > "$f"
-			send "VPN dropped" "The VPN tunnel “$i” has had no answer from its server for 5 minutes. Devices behind its kill switch are offline."
+			send "VPN dropped" "The VPN tunnel “$i” has had no answer from its server for 5 minutes. Devices behind its kill switch are offline." network/vpn
 		fi
 	done
 }
@@ -261,7 +266,7 @@ watch_firmware() {
 	[ -n "$v" ] || return
 	[ "$(cat "$last" 2>/dev/null)" = "$v" ] && return
 	mkdir -p /etc/home-ui; echo "$v" > "$last"
-	send "Firmware update available" "OpenWrt $v is available for this router. Install it from Router Home → More → This router → Updates."
+	send "Firmware update available" "OpenWrt $v is available for this router. Install it from Router Home → More → This router → Updates." system/updates
 }
 
 # ---------------- screen time ----------------
@@ -316,7 +321,7 @@ watch_screentime() {
 		if [ "$used" -ge "$lim" ]; then
 			st_block "$m" 1
 		fi
-		[ "$used" = $((lim - 5)) ] && [ "$lim" -gt 10 ] && send "5 minutes left" "$(name_of_mac "$m") has 5 minutes of internet left today."
+		[ "$used" = $((lim - 5)) ] && [ "$lim" -gt 10 ] && send "5 minutes left" "$(name_of_mac "$m") has 5 minutes of internet left today." plus/screentime
 	done
 	# devices no longer limited: lift their block
 	for f in "$RUN"/st/*; do
@@ -930,7 +935,7 @@ mesh-create)
 		sleep 30; iw dev "$sta" link 2>/dev/null | grep -q '^Connected' && exit 0
 		cp "$RUN/wireless.before-mesh" /etc/config/wireless; uci set home-ui.mesh.role=''; uci commit home-ui; wifi reload
 		log "mesh $id undone: the WiFi uplink $sta did not reconnect"
-		sleep 30; send "Mesh undone" "The mesh on $r stopped this router's WiFi internet connection, so it was removed again." ) >/dev/null 2>&1 &
+		sleep 30; send "Mesh undone" "The mesh on $r stopped this router's WiFi internet connection, so it was removed again." plus/mesh ) >/dev/null 2>&1 &
 	# the join code is plain text (it carries the mesh password: share it like a WiFi password)
 	json_init; json_add_boolean ok 1; json_add_string code "$(mesh_code "$s")"
 	[ -n "$narrowed" ] && json_add_string note "This radio was at 160 MHz; it now uses 80 MHz, because 160 MHz here overlaps radar channels and the mesh would keep dropping. WiFi speed for very fast devices is a little lower."

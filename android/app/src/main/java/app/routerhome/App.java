@@ -58,7 +58,7 @@ public class App extends Application implements Application.ActivityLifecycleCal
 	static void setLock(Activity a, boolean on, java.util.function.Consumer<Boolean> done) {
 		if (!on) {
 			sp(a).edit().putBoolean("lock", false).apply();
-			a.getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SECURE);
+			hide(a, false);
 			done.accept(true);
 			return;
 		}
@@ -67,10 +67,20 @@ public class App extends Application implements Application.ActivityLifecycleCal
 			if (ok) {
 				unlocked = true;
 				sp(a).edit().putBoolean("lock", true).apply();
-				a.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+				hide(a, true);
 			}
 			done.accept(ok);
 		});
+	}
+
+	/**
+	 * No picture of the router's pages in the list of recent apps. Since Android
+	 * 13 that works without forbidding your own screenshots.
+	 */
+	private static void hide(Activity a, boolean on) {
+		if (Build.VERSION.SDK_INT >= 33) a.setRecentsScreenshotEnabled(!on);
+		else if (on) a.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+		else a.getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SECURE);
 	}
 
 	@SuppressWarnings("deprecation")
@@ -178,8 +188,7 @@ public class App extends Application implements Application.ActivityLifecycleCal
 
 	@Override
 	public void onActivityCreated(Activity a, Bundle b) {
-		// no picture of the router's pages in the list of recent apps
-		if (locks(a)) a.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+		if (locks(a)) hide(a, true);
 	}
 
 	@Override public void onActivityPaused(Activity a) { }

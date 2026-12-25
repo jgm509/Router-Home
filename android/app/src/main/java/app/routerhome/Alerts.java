@@ -43,6 +43,8 @@ import java.util.List;
  * Kept in "alerts" preferences:
  *   ch.<router id>   {server, channel, key (encrypted), since, beat, devices, silent, seen: […]}
  *   asked.<id>       the question was answered
+ *   hist             the last 200 alerts: [{id, at, title, text, page}], newest last
+ *   read             when the history was last looked at
  *   live             right away (a permanent notification) or every 15 minutes
  */
 final class Alerts {
@@ -290,10 +292,11 @@ final class Alerts {
 		});
 		JSONObject r = new Routers(c).get(id);
 		String name = r == null ? "Router" : r.optString("name");
-		if (back[0]) show(c, id, "silent", name + " is back", "It sends signs of life again.", at);
+		if (back[0]) show(c, id, "silent", name, "The router is back", "It sends signs of life again.", "network/check", at);
 		String t = m.optString("t");
 		if ("alert".equals(t) || "test".equals(t))
-			show(c, id, String.valueOf(at) + m.optString("title").hashCode(), name + ": " + m.optString("title"), m.optString("text"), at);
+			show(c, id, String.valueOf(at) + m.optString("title").hashCode(), name, m.optString("title"), m.optString("text"),
+					"test".equals(t) ? "plus/alerts" : page(m.optString("page"), m.optString("title")), at);
 	}
 
 	/** Only after the server answered: then the phone is online, and the silence is the router's. */
@@ -308,8 +311,8 @@ final class Alerts {
 		});
 		if (since[0] == 0) return;
 		JSONObject r = new Routers(c).get(id);
-		show(c, id, "silent", "No sign of life from " + (r == null ? "your router" : r.optString("name")),
-				"Nothing since " + time(since[0]) + ". The internet at home or the router may be down.", now);
+		show(c, id, "silent", r == null ? "Router" : r.optString("name"), "No sign of life",
+				"Nothing since " + time(since[0]) + ". The internet at home or the router may be down.", "network/check", now);
 	}
 
 	static String time(long s) {
@@ -317,12 +320,72 @@ final class Alerts {
 		return (today ? DateFormat.getTimeInstance(DateFormat.SHORT) : DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT)).format(new Date(s * 1000));
 	}
 
-	private static void show(Context c, String id, String tag, String title, String text, long at) {
+	/** The page of Router Home an alert is about. Only plain page names: the text comes from outside. */
+	static String page(String p, String title) {
+		if (p.matches("[a-z0-9_-]+(/[a-z0-9_-]+){0,3}")) return p;
+		// a router with an older Router Home doesn't say it
+		return title.startsWith("New device") ? "devices" : title.startsWith("VPN") ? "network/vpn" : title.startsWith("Internet") ? "network/check"
+				: title.startsWith("Firmware") ? "system/updates" : "";
+	}
+
+	/* ---------------- the history ---------------- */
+
+	/** For the list: [{id, at, day, time, title, text, page, fresh}], newest first. */
+	static JSONArray history(Context c) {
+		JSONArray out = new JSONArray();
+		synchronized (LOCK) {
+			try {
+				JSONArray h = new JSONArray(sp(c).getString("hist", "[]"));
+				long read = sp(c).getLong("read", 0);
+				for (int i = h.length() - 1; i >= 0; i--) {
+					JSONObject o = h.getJSONObject(i);
+					Date d = new Date(o.optLong("at") * 1000);
+					out.put(new JSONObject(o.toString()).put("day", DateFormat.getDateInstance(DateFormat.FULL).format(d))
+							.put("time", DateFormat.getTimeInstance(DateFormat.SHORT).format(d)).put("fresh", o.optLong("got") > read));
+				}
+			} catch (JSONException ignored) { }
+		}
+		return out;
+	}
+
+	static void historyRead(Context c) {
+		sp(c).edit().putLong("read", System.currentTimeMillis()).apply();
+	}
+
+	/** Forgets one router's alerts, or all of them (null). */
+	static void clearHistory(Context c, String id) {
+		synchronized (LOCK) {
+			JSONArray keep = new JSONArray();
+			try {
+				JSONArray h = new JSONArray(sp(c).getString("hist", "[]"));
+				for (int i = 0; id != null && i < h.length(); i++) if (!id.equals(h.getJSONObject(i).optString("id"))) keep.put(h.get(i));
+			} catch (JSONException ignored) { }
+			sp(c).edit().putString("hist", keep.toString()).commit();
+		}
+	}
+
+	private static void remember(Context c, String id, String title, String text, String page, long at) {
+		synchronized (LOCK) {
+			try {
+				JSONArray h = new JSONArray(sp(c).getString("hist", "[]")), next = new JSONArray();
+				for (int i = Math.max(0, h.length() - 199); i < h.length(); i++) next.put(h.get(i));
+				next.put(new JSONObject().put("id", id).put("at", at).put("got", System.currentTimeMillis()).put("title", title).put("text", text).put("page", page));
+				sp(c).edit().putString("hist", next.toString()).commit();
+			} catch (JSONException ignored) { }
+		}
+	}
+
+	private static void show(Context c, String id, String tag, String name, String what, String text, String page, long at) {
+		remember(c, id, what, text, page, at);
+		String title = name + ": " + what;
 		NotificationManager nm = c.getSystemService(NotificationManager.class);
 		if (nm == null) return;
 		if (nm.getNotificationChannel(CHANNEL) == null)
 			nm.createNotificationChannel(new NotificationChannel(CHANNEL, "Alerts from your routers", NotificationManager.IMPORTANCE_HIGH));
-		Intent i = new Intent(c, RoutersActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+		// straight to the page it is about, on the router it came from; Back leads to the list
+		Intent list = new Intent(c, RoutersActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+		Intent open = new Intent(c, RouterActivity.class).putExtra("id", id).putExtra("page", page)
+				.setData(android.net.Uri.parse("routerhome:" + id + "/" + page));
 		nm.notify(id + ":" + tag, 10, new Notification.Builder(c, CHANNEL)
 				.setSmallIcon(R.drawable.ic_stat_ssh)
 				.setContentTitle(title)
@@ -330,7 +393,7 @@ final class Alerts {
 				.setStyle(new Notification.BigTextStyle().bigText(text))
 				.setWhen(at * 1000).setShowWhen(true)
 				.setAutoCancel(true)
-				.setContentIntent(PendingIntent.getActivity(c, 0, i, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT))
+				.setContentIntent(PendingIntent.getActivities(c, 0, new Intent[] { list, open }, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT))
 				.build());
 	}
 }

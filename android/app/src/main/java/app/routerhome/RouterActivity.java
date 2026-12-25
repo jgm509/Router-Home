@@ -115,7 +115,9 @@ public class RouterActivity extends Activity {
 
 	private void load() {
 		clearHistory = true;
-		web.loadUrl(home);
+		// from an alert: the page it is about (once; "Try again" on the offline page still leads there)
+		String p = getIntent().getStringExtra("page");
+		web.loadUrl(p == null || p.isEmpty() ? home : home + "#/" + p);
 	}
 
 	/** One ubus call: its "result" array, or null if the router didn't answer. */
@@ -428,6 +430,15 @@ public class RouterActivity extends Activity {
 		@JavascriptInterface
 		public void alertsSetup() {
 			runOnUiThread(() -> Alerts.offer(RouterActivity.this, store, id, true, RouterActivity.this::phonesChanged));
+		}
+
+		/** The alert history, from the offline page. */
+		@JavascriptInterface
+		public void history() {
+			runOnUiThread(() -> {
+				startActivity(new Intent(RouterActivity.this, RoutersActivity.class).putExtra("history", true).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP));
+				finish();
+			});
 		}
 
 		/** Repair over SSH, from the offline page. */

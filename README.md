@@ -56,6 +56,7 @@ Changes that can't cut you off any more (1–17):
 - Android app, SSH: `clear` also empties the lines above the screen, and there is a Clear key at the end of the key bar. Hold an arrow key, PgUp or PgDn to keep moving.
 - Alerts in the Android app, also away from home: the app asks once, makes a secret channel and key, and hands them to the router through SSH. Messages are encrypted. The app also tells you when a router goes silent.
 - Android app 1.4: saved commands and "copy output" in SSH, pasting several lines as one block, app lock with fingerprint, repair over SSH, a dot for each router, a home screen widget, and a test that tells whether it's the phone, the WiFi or the line.
+- Bedtime also stops connections that are already running, like a video or a game (contributed in pull request #2).
 - Drop-down lists and times open in the app's own sheet instead of the phone's popup, with a search for long lists. They look the same everywhere, and no name is cut off.
 - Buttons no longer touch the box above them, on any page.
 - More is one screen: eight groups by what you want to do (Fix a problem, Family, Internet, Privacy & safety, WiFi & networks, Usage, This router, Advanced), with search on top and the pages you used last. It was 24 entries over almost three screens. System settings and Interfaces are shorter too, and descriptions are a few words. Search also finds pages by words like "kids", "reset" or "port".

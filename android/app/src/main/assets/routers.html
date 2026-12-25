@@ -26,6 +26,14 @@
 .switch:checked { background: var(--accent); } .switch:checked::after { transform: translateX(20px); }
 .set .sub { white-space: normal; }
 .result .row { align-items: flex-start; } .result .label, .result .sub { white-space: normal; }
+.count { flex: none; min-width: 24px; height: 24px; padding: 0 7px; border-radius: 99px; background: var(--accent); color: var(--accent-ink); font-size: 13px; font-weight: 700; display: grid; place-items: center; }
+.day { color: var(--muted); font-size: 13.5px; font-weight: 600; margin: 18px 4px 8px; }
+.hist .row { align-items: flex-start; padding: 12px 14px 12px 16px; } .hist .label { white-space: normal; } .hist .sub { white-space: normal; overflow-wrap: anywhere; }
+.hist .when { flex: none; color: var(--muted); font-size: 12.5px; padding-top: 2px; }
+.hist .new .label::before { content: ""; display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--accent); margin-right: 7px; vertical-align: 2px; }
+.chips { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 4px; } .chips:empty { display: none; }
+.chip { border: 0; min-height: 36px; padding: 0 14px; border-radius: 99px; background: var(--surface); box-shadow: inset 0 0 0 1px var(--line); font-weight: 600; font-size: 14px; }
+.chip[aria-pressed=true] { background: var(--accent); color: var(--accent-ink); box-shadow: none; }
 .verdict { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 14px 16px; margin-bottom: 14px; font-weight: 560; }
 .verdict p { font-weight: 400; color: var(--muted); margin: 6px 0 0; }
 </style>
@@ -38,6 +46,9 @@
 		<div class="group routers" id="list"></div>
 		<div class="group" style="margin-top:12px">
 			<button class="row add-row" id="add" type="button"><span class="ic" data-icon="plus"></span><span class="main"><span class="label">Add a router</span></span></button>
+		</div>
+		<div class="group" id="histGroup" style="margin-top:12px" hidden>
+			<button class="row" id="history" type="button"><span class="ic" data-icon="bell"></span><span class="main"><span class="label">Alert history</span><span class="sub" id="histSub"></span></span><span class="count" id="histNew" hidden></span></button>
 		</div>
 		<h2 class="section-title">This phone</h2>
 		<div class="group set">
@@ -86,6 +97,17 @@
 		</div>
 		<div class="group" id="delGroup" style="margin-top:24px">
 			<button class="row danger" id="del" type="button"><span class="ic" data-icon="trash"></span><span class="main"><span class="label">Delete this router</span></span></button>
+		</div>
+	</section>
+
+	<section id="histView" hidden>
+		<h1 class="page-title">Alerts</h1>
+		<p class="lead">Tap one to open that page on the router it came from.</p>
+		<div class="chips" id="histChips"></div>
+		<div id="histList"></div>
+		<div class="btn-col">
+			<button class="btn wide secondary" id="histClear" type="button">Clear history</button>
+			<button class="btn wide secondary" id="histBack" type="button">Back</button>
 		</div>
 	</section>
 
@@ -151,12 +173,12 @@ function load() {
 }
 
 /* the dot and the second line: [class, text, bad] */
-const DOT = { on: 'on', off: 'off', web: 'warn', other: 'warn' };
 function status(r) {
 	const s = dots[r.id], a = (extras.alerts || {})[r.id];
 	const dev = a && a.last ? `${a.devices} device${a.devices === 1 ? '' : 's'}` : '';
 	if (s === 'on') return ['on', a && a.fresh ? `Answers · ${dev}` : 'Answers'];
 	if (s === 'web') return ['warn', 'The router is on, but its page doesn\'t answer'];
+	if (s === 'unsure') return ['', 'Open it once to recognize it'];
 	if (a && a.silent) return ['off', a.last ? `Silent since ${a.last}` : 'Silent', true];
 	if (a && a.fresh) return ['on', `Online at ${a.last} · ${dev}`];
 	if (s === 'other') return ['warn', 'Another router has this address here'];
@@ -184,13 +206,17 @@ function settings() {
 	$('lock').disabled = !extras.canLock && !extras.lock;
 	$('lockSub').textContent = extras.canLock || extras.lock ? 'Fingerprint, face or the phone\'s PIN' : 'First set a screen lock in Android\'s settings';
 	$('live').checked = !!extras.live;
+	const h = readHistory(), n = h.filter(x => x.fresh).length;
+	$('histGroup').hidden = !h.length && !Object.keys(extras.alerts || {}).length;
+	$('histSub').textContent = h.length ? `Last: ${h[0].title}, ${h[0].time}` : 'Nothing yet';
+	$('histNew').hidden = !n; $('histNew').textContent = n;
 	$('liveRow').hidden = !Object.keys(extras.alerts || {}).length;
 }
 
 function showList() {
 	editing = null;
 	$('formView').hidden = true;
-	$('testView').hidden = true;
+	$('testView').hidden = $('histView').hidden = true;
 	$('listView').hidden = false;
 	settings();
 	$('list').replaceChildren(...routers.map(r => el('div', { class: 'row', id: 'r-' + r.id },
@@ -317,6 +343,35 @@ $('alerts').onchange = e => {
 };
 $('rescue').onclick = () => RH.rescue(editing.id);
 
+/* ---------- alert history ---------- */
+function readHistory() { try { return JSON.parse(RH.history()) || []; } catch (e) { return []; } }
+let only = '';
+function drawHistory(h) {
+	const name = id => (routers.find(r => r.id === id) || {}).name || 'Router', ids = [...new Set(h.map(x => x.id))];
+	if (!ids.includes(only)) only = '';
+	$('histChips').replaceChildren(...(ids.length > 1 ? ['', ...ids].map(i => el('button', { class: 'chip', type: 'button', 'aria-pressed': String(i === only), onclick: () => { only = i; drawHistory(h); } }, i ? name(i) : 'All')) : []));
+	const l = h.filter(x => !only || x.id === only), out = [];
+	let day = null, box = null;
+	const icons = { devices: 'phone', 'network/vpn': 'lock', 'network/check': 'globe', 'system/updates': 'router' };
+	for (const x of l) {
+		if (x.day !== day) { day = x.day; out.push(el('div', { class: 'day' }, day), box = el('div', { class: 'group hist' })); }
+		box.append(el('button', { class: 'row' + (x.fresh ? ' new' : ''), type: 'button', onclick: () => RH.openPage(x.id, x.page || '') }, el('span', { class: 'ic' }, icon(icons[x.page] || 'bell')),
+			el('span', { class: 'main' }, el('span', { class: 'label' }, x.title), el('span', { class: 'sub' }, (ids.length > 1 && !only ? name(x.id) + ' · ' : '') + x.text)), el('span', { class: 'when' }, x.time)));
+	}
+	$('histList').replaceChildren(...(out.length ? out : [el('div', { class: 'verdict' }, 'No alerts yet', el('p', {}, 'They stay here after you swipe the notification away.'))]));
+	$('histClear').hidden = !h.length;
+}
+window.showHistory = () => {
+	editing = null;
+	$('listView').hidden = $('formView').hidden = $('testView').hidden = true; $('histView').hidden = false;
+	drawHistory(readHistory());
+	RH.historyRead();
+	window.scrollTo(0, 0);
+};
+$('history').onclick = showHistory;
+$('histBack').onclick = () => showList();
+$('histClear').onclick = async () => { if (await ask('Clear the alert history?', 'The list starts empty again. Nothing changes on the routers.', 'Clear')) { RH.clearHistory(); drawHistory([]); } };
+
 /* ---------- is it the phone, the WiFi or the line? ---------- */
 let testing = null;
 async function startTest() {
@@ -372,11 +427,12 @@ window.refresh = () => {
 	load();
 	look();
 	if (!$('testView').hidden) return;
+	if (!$('histView').hidden) { drawHistory(readHistory()); return; }
 	if (!editing) routers.length ? showList() : showForm(null);
 };
 window.back = () => {
 	if (closeSheet) { closeSheet(); return true; }
-	if (!$('testView').hidden || (editing && routers.length)) { showList(); return true; }
+	if (!$('testView').hidden || !$('histView').hidden || (editing && routers.length)) { showList(); return true; }
 	return false;
 };
 

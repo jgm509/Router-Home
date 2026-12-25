@@ -39,10 +39,18 @@ public class RoutersActivity extends Activity {
 			@Override
 			public void onPageFinished(WebView v, String url) {
 				loaded = true;
+				if (getIntent().getBooleanExtra("history", false)) web.evaluateJavascript("showHistory()", null);
 			}
 		});
 		web.loadUrl("file:///android_asset/routers.html");
 		Alerts.schedule(this);
+	}
+
+	@Override
+	protected void onNewIntent(Intent i) {
+		super.onNewIntent(i);
+		setIntent(i);
+		if (loaded && i.getBooleanExtra("history", false)) web.evaluateJavascript("showHistory()", null);
 	}
 
 	@Override
@@ -93,6 +101,7 @@ public class RoutersActivity extends Activity {
 		@JavascriptInterface
 		public void remove(String id) {
 			store.remove(id);
+			Alerts.clearHistory(RoutersActivity.this, id);
 			runOnUiThread(() -> Alerts.off(RoutersActivity.this, store, id, false));
 		}
 
@@ -145,6 +154,28 @@ public class RoutersActivity extends Activity {
 				if (on) Alerts.offer(RoutersActivity.this, store, id, true, () -> web.evaluateJavascript("refreshExtras()", null));
 				else Alerts.off(RoutersActivity.this, store, id, true);
 			});
+		}
+
+		@JavascriptInterface
+		public String history() {
+			return Alerts.history(RoutersActivity.this).toString();
+		}
+
+		@JavascriptInterface
+		public void historyRead() {
+			Alerts.historyRead(RoutersActivity.this);
+		}
+
+		@JavascriptInterface
+		public void clearHistory() {
+			Alerts.clearHistory(RoutersActivity.this, null);
+		}
+
+		/** A router at one of its pages, from the alert history. */
+		@JavascriptInterface
+		public void openPage(String id, String page) {
+			if (store.get(id) == null) return;
+			runOnUiThread(() -> startActivity(new Intent(RoutersActivity.this, RouterActivity.class).putExtra("id", id).putExtra("page", Alerts.page(page, ""))));
 		}
 
 		/** Fetches waiting alerts now, then shows them in the list. */
