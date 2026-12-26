@@ -42,6 +42,28 @@ board() {
 	REV="$(echo "$B" | jsonfilter -e '@.release.revision')"
 }
 
+# is there a firmware of <version> for this router? 0 yes, 1 no, 2 can't tell. A new version can be out for a long time
+# before it knows a model, or never know it. $MODELS holds the list of models afterwards.
+DL="${DL:-https://downloads.openwrt.org}"
+MODELS="$RUN/asu-models.json"
+has_build() {
+	local p; case "$1" in *SNAPSHOT*) p=snapshots ;; *) p="releases/$1" ;; esac
+	[ -n "$TARGET" ] && [ -n "$PROFILE" ] || return 2
+	case "$SERVER" in *sysupgrade.openwrt.org*) ;; *) return 2 ;; esac	# someone's own update server builds what it wants
+	if get "$DL/$p/targets/$TARGET/profiles.json" "$MODELS"; then
+		grep -q '"profiles"' "$MODELS" || return 2
+		grep -qE "\"($BOARD|$PROFILE)\"" "$MODELS"; return
+	fi
+	[ "$CODE" = 404 ] && return 1
+	return 2
+}
+# of the versions on stdin (newest first), the first one for this router: "<version> <0 sure|2 not sure>"
+first_for_me() {
+	local v n=0
+	while read -r v && [ $n -lt 5 ]; do n=$((n + 1)); has_build "$v"; case $? in 0) echo "$v 0"; return ;; 2) echo "$v 2"; return ;; esac; done
+}
+newer_than() { while read -r v; do [ "$(vnum "$v")" -gt "$1" ] && echo "$v"; done; }
+
 # the version as numbers: 24.10.4 -> 24 10 4; rc and SNAPSHOT handled by the caller
 vnum() { echo "$1" | sed 's/-rc.*//; s/[^0-9.]//g' | awk -F. '{ printf "%d", $1 * 1000000 + $2 * 1000 + $3 }'; }
 
@@ -102,7 +124,15 @@ check)
 		json_add_string latest_same_branch "$CUR"
 		# 3.4.1: the stable release too (going from a snapshot to a release)
 		stable="$(grep -v -- '-rc' "$RUN/asu-versions" | head -n1)"
-		[ -n "$stable" ] && { json_add_string latest "$stable"; json_add_string newer_branch "$stable"; }
+		json_add_string latest "$stable"
+		# a model that is new in OpenWrt is only in the snapshots: older releases don't know it either
+		x="$(echo "$stable" | first_for_me)"
+		[ -n "$x" ] && json_add_string newer_branch "${x% *}" || json_add_string not_yet "$stable"
+		[ "${x#* }" = 0 ] && json_add_boolean sure 1
+		has_build SNAPSHOT; case $? in
+			0) json_add_boolean snapshot_ok 1; json_add_string snapshot_revision "$(jsonfilter -i "$MODELS" -e '@.version_code' 2>/dev/null)" ;;
+			1) json_add_boolean snapshot_ok 0 ;;
+		esac
 		;;
 	*)
 		json_add_boolean snapshot 0
@@ -110,8 +140,13 @@ check)
 		next="$(grep -v -- '-rc' "$RUN/asu-versions" | head -n1)"
 		json_add_string latest_same_branch "$same"
 		json_add_string latest "$next"
-		[ -n "$same" ] && [ "$(vnum "$same")" -gt "$(vnum "$CUR")" ] && newer="$same"
-		[ -n "$next" ] && [ "$(vnum "$next")" -gt "$(vnum "$CUR")" ] && [ "$next" != "$same" ] && json_add_string newer_branch "$next"
+		now="$(vnum "$CUR")"; sure=1
+		x="$(grep "^$branch_cur\." "$RUN/asu-versions" | grep -v -- '-rc' | newer_than "$now" | first_for_me)"
+		[ -n "$x" ] && { newer="${x% *}"; [ "${x#* }" = 0 ] || sure=0; }
+		x="$(grep -v "^$branch_cur\." "$RUN/asu-versions" | grep -v -- '-rc' | newer_than "$now" | first_for_me)"
+		[ -n "$x" ] && { json_add_string newer_branch "${x% *}"; [ "${x#* }" = 0 ] || sure=0; }
+		[ -z "$newer$x" ] && [ -n "$next" ] && [ "$(vnum "$next")" -gt "$now" ] && json_add_string not_yet "$next"
+		[ $sure = 1 ] && json_add_boolean sure 1
 		;;
 	esac
 	json_add_string newer "$newer"
@@ -167,6 +202,7 @@ build)
 				HASH="$(jsonfilter -i "$RUN/asu-build.json" -e '@.request_hash' 2>/dev/null)"
 				n=0; continue
 			fi
+			case "$DETAIL" in *[Uu]nsupported\ target*|*[Uu]nsupported\ profile*|*[Uu]nsupported\ version*) fail "OpenWrt's server has no $WANT for this router model yet. Nothing was changed. You can still install a file you built yourself." ;; esac
 			fail "the update server refused the build (HTTP $CODE): $DETAIL" ;;
 		esac
 		[ -n "$HASH" ] || fail "the update server gave no build number"

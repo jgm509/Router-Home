@@ -1,0 +1,72 @@
+#!/bin/sh
+# Router Home: "Get me online now". Turns off every optional app that can stand between your devices and the
+# internet, gets the plain connection going, then turns them on again one by one. The one that breaks it stays off.
+# Progress: $RUN/online.progress, result (JSON): $RUN/online.json
+. /usr/share/home-ui/lib.sh
+JOBS=${JOBS:-/usr/libexec/home-ui}
+RUN="${RUN:?}"; CF="${CFG_DIR:-/etc/config}"
+log() { logger -t home-ui "get online: $*"; }
+step() { printf '{"state":"running","step":"%s","done":%s,"of":%s}\n' "$(jesc "$1")" "${2:-0}" "${3:-0}" > "$RUN/online.n"; mv "$RUN/online.n" "$RUN/online.progress"; }
+state() { local s r; read -r s r < "$RUN/net.state" 2>/dev/null; echo "$s"; }
+good() { local n=0; while :; do "$JOBS/nettest" >/dev/null 2>&1; [ "$(state)" = online ] && "$JOBS/homeside" ok >/dev/null 2>&1 && return 0; [ $n -ge "${1:-12}" ] && return 1; sleep 3; n=$((n + 3)); done; }
+names() { local i o=""; for i in "$@"; do o="$o, $(app_name "$i")"; done; echo "${o#, }"; }
+finish() {
+	printf '{"ok":%s,"message":"%s","off":"%s","back":"%s"}\n' "$1" "$(jesc "$2")" "$(jesc "$(names $BADAPP)")" "$(jesc "$(names $BACK)")" > "$RUN/online.n"
+	mv "$RUN/online.n" "$RUN/online.json"; rm -f "$RUN/online.progress"; log "$2"; exit 0
+}
+BADAPP=""; BACK=""; ON=""
+mkdir -p "$RUN"
+step "Testing the connection…"
+good 6 && finish true "The internet works already."
+"$JOBS/goodconf" undo-point "before Get me online" >/dev/null 2>&1
+
+LISTA="$(net_apps | cut -d'|' -f1 | tr '\n' ' ')"
+job_on forcedns rhforce && LISTA="$LISTA rhforce"
+for i in wireguard amneziawg burrow tailscale; do job_on tunnel $i && LISTA="$LISTA $i"; done
+set -- $(echo $LISTA | tr ' ' '\n' | awk '!x[$0]++'); of=$#; n=0
+for i in "$@"; do
+	n=$((n + 1)); step "Turning off $(app_name $i)…" $n $of
+	UNDO=""; cp "$CF/firewall" "$RUN/online.fw.$i" 2>/dev/null
+	turn_off $i && { ON="$ON $i"; echo "$UNDO" > "$RUN/online.app.$i"; }
+done
+[ -n "$ON" ] && { svc firewall restart; sleep 2; }
+step "Getting the plain connection going…"
+if ! good 9; then
+	for f in dns_default fw_uplink dns_redirect; do
+		[ $f = dns_default ] && dns_ask 127.0.0.1 && continue
+		step "Repairing…"; "$JOBS/diag-fix" $f >/dev/null 2>&1; good 6 && break
+	done
+	if ! good 3; then
+		i="$(uplinks | head -n1 | cut -d'|' -f2)"; [ -n "$i" ] || i="$(wan_ifaces | head -n1)"
+		[ -n "$i" ] && { step "Connecting “$i” again…"; ifdown "$i" >/dev/null 2>&1; sleep 2; ifup "$i" >/dev/null 2>&1; }
+	fi
+fi
+if ! good 20; then
+	# not the apps: everything as it was
+	step "Putting everything back…"
+	"$JOBS/goodconf" undo >/dev/null 2>&1
+	for i in $ON; do eval "$(cat "$RUN/online.app.$i")" >/dev/null 2>&1; done
+	x="$("$JOBS/diagnose" cause 2>/dev/null)"
+	finish false "The apps on this router aren't the reason, so everything is back as it was. ${x:+Most likely: ${x#*|}. }Restart the modem, or run the Connection check."
+fi
+# one by one
+set -- $ON; of=$#; n=0
+for i in "$@"; do
+	n=$((n + 1)); step "It works. Turning on $(app_name $i) again…" $n $of
+	case $i in
+	adguardhome) "$JOBS/diag-fix" dns_front:adguardhome 2>/dev/null | grep -q '"ok":true' ;;
+	unbound|smartdns|stubby) "$JOBS/diag-fix" dns_behind:$i 2>/dev/null | grep -q '"ok":true' ;;
+	rhforce) cat "$RUN/online.fw.$i" > "$CF/firewall"; svc firewall reload ;;
+	*) eval "$(cat "$RUN/online.app.$i")" >/dev/null 2>&1; : ;;
+	esac
+	r=$?; sleep 3
+	if [ $r = 0 ] && good 15; then BACK="$BACK $i"
+	else
+		step "$(app_name $i) breaks it: off again…" $n $of
+		UNDO=""; turn_off $i; BADAPP="$BADAPP $i"; svc firewall restart
+		good 9 || "$JOBS/diag-fix" dns_default >/dev/null 2>&1
+	fi
+done
+if [ -n "$BADAPP" ]; then finish true "You're online. This breaks the internet and stays off: $(names $BADAPP)."
+elif [ -n "$BACK" ]; then finish true "You're online, and every app is on again. Starting them again was enough."
+else finish true "You're online again."; fi

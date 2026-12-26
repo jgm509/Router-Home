@@ -193,6 +193,75 @@ svc_running() {	# svc_running <service> [program]
 	ubus call service list "{\"name\":\"$1\"}" 2>/dev/null | jsonfilter -e "@['$1'].instances[*].running" 2>/dev/null | grep -q true && return 0
 	[ -n "$2" ] && pidof $2 >/dev/null 2>&1
 }
+uc() { [ "$(uci -q get "$1")" = 1 ]; }
+# app_on <id>: is this app really doing something? A service can be on while its own switch is off
+app_on() {
+	local l s i
+	case "$1" in
+	wireguard|amneziawg) for i in $(uci -q show network | sed -n "s/^network\.\([^.=]*\)\.proto='$1'$/\1/p"); do uc "network.$i.disabled" || [ "$(uci -q get "network.$i.auto")" = 0 ] || return 0; done; return 1 ;;
+	burrow) for i in $(uci -q show burrow | sed -n "s/^burrow\.\([^.=]*\)=instance$/\1/p"); do uc "burrow.$i.enabled" && return 0; done; return 1 ;;
+	qmi|mbim|ncm) for i in $(uci -q show network | sed -n "s/^network\.\([^.=]*\)\.proto='$1'$/\1/p"); do uc "network.$i.disabled" || return 0; done; return 1 ;;
+	rhsched) uc home-ui.wifisched.enabled; return ;;
+	rhforce) uci -q show firewall | grep -q "home_ui_force_dns='1'"; return ;;
+	familydns) [ -x /usr/sbin/family-dns-update ] || [ -x /usr/bin/family-dns-update ]; return ;;
+	esac
+	l="$(app_by 1 "$1")"
+	i=1; for s in $(echo "$l" | cut -d'|' -f4); do [ -x "$INITD/$s" ] && { "$INITD/$s" enabled 2>/dev/null || svc_running "$s" "$(echo "$l" | cut -d'|' -f5)"; } && i=0; done; [ $i = 0 ] || return 1
+	case "$1" in
+	sqm) uci -q show sqm | grep -q "\.enabled='1'" ;;
+	banip) uc banip.global.ban_enabled ;; adblock) uc adblock.global.adb_enabled ;; adblockfast) uc adblock-fast.config.enabled ;;
+	pbr) uc pbr.config.enabled ;; travelmate) uc travelmate.global.trm_enabled ;; chrony|openssh|nginx) : ;;
+	mwan3) uci -q show mwan3 | grep -q "\.enabled='1'" ;;
+	sysntpd) [ "$(uci -q get system.ntp.enabled)" != 0 ] ;;
+	esac
+}
+# job_on <job> <id>: on, and doing this job
+job_on() {
+	app_on "$2" || return 1
+	case "$1:$2" in
+	tunnel:wireguard|tunnel:amneziawg) local i; for i in $(uci -q show network | sed -n "s/^network\.\([^.=]*\)\.proto='$2'$/\1/p"); do ! uc "network.$i.disabled" && [ "$(uci -q get "network.$i.auto")" != 0 ] && wg_all "$i" && return 0; done; return 1 ;;
+	tunnel:tailscale) t 5 tailscale debug prefs 2>/dev/null | grep -qE '"ExitNode(ID|IP)": *"[^"]' ;;
+	tunnel:singbox|tunnel:xray|tunnel:v2raya|tunnel:hev) return 0 ;;
+	tunnel:burrow) local i; for i in $(uci -q show burrow | sed -n "s/^burrow\.\([^.=]*\)=instance$/\1/p"); do uc "burrow.$i.enabled" && uc "burrow.$i.auto_routing" && return 0; done; return 1 ;;
+	tunnel:*) local d; for d in $(ip route show 2>/dev/null | sed -n 's/^\(default\|0\.0\.0\.0\/1\) .*dev \([^ ]*\).*/\2/p'); do case "$(dev_owner "$d")" in "$2|"*) return 0 ;; esac; done; return 1 ;;
+	forcedns:doh) [ "$(uci -q get https-dns-proxy.config.force_dns)" != 0 ] ;;
+	forcedns:adblock) uc adblock.global.adb_nftforce ;;
+	forcedns:adblockfast) [ "$(uci -q get adblock-fast.config.force_dns)" != 0 ] ;;
+	dhcp:dnsmasq) [ "$(uci -q get dhcp.odhcpd.maindhcp)" != 1 ] && [ "$(uci -q get dhcp.lan.ignore)" != 1 ] ;;
+	dhcp:odhcpd) uc dhcp.odhcpd.maindhcp ;;
+	esac
+}
+# the kill switch of a VPN set up in Router Home: open the way past it again (the page's Net.killSwitch closes it)
+ks_open() {	# <interface>: 0 when there was one
+	local s z cf="${CFG_DIR:-/etc/config}/firewall" all
+	all="$(uci -q show firewall)"; echo "$all" | grep -q "\.home_ui_ks='$1'" || return 1
+	cp "$cf" "$RUN/ks.$1.fw"; UNDO="$UNDO cat $RUN/ks.$1.fw > $cf; svc firewall reload;"
+	z="$(echo "$all" | sed -n "s/^firewall\.\([^.=]*\)\.name='wan'$/\1/p" | head -n1)"
+	for s in $(echo "$all" | sed -n "s/^firewall\.\([^=]*\)\.home_ui_ks_off='$1'$/\1/p"); do uci -q delete "firewall.$s.enabled"; uci -q delete "firewall.$s.home_ui_ks_off"; done
+	[ -n "$z" ] && { uci -q del_list "firewall.$z.network=$1"; uci add_list "firewall.$z.network=$1"; }
+	while s="$(uci -q show firewall | sed -n "s/^firewall\.\([^=]*\)\.home_ui_ks='$1'$/\1/p" | tail -n1)"; [ -n "$s" ]; do uci delete "firewall.$s" || break; done
+	uci commit firewall; svc firewall reload
+}
+# turn one app off (UNDO knows how to turn it on again)
+turn_off() {
+	local id="$1" s i y=""
+	case "$id" in
+	wireguard|amneziawg) for i in $(uci -q show network | sed -n "s/^network\.\([^.=]*\)\.proto='$id'$/\1/p"); do wg_all "$i" && [ "$(uci -q get "network.$i.auto")" != 0 ] || continue
+			ks_open "$i"
+			uci set "network.$i.auto=0"; uci commit network; ifdown "$i" >/dev/null 2>&1; UNDO="$UNDO ifup $i;"; y=1; done ;;
+	burrow) for i in $(uci -q show burrow | sed -n "s/^burrow\.\([^.=]*\)=instance$/\1/p"); do uc "burrow.$i.enabled" || continue
+			ubus -t 60 call burrow disconnect "{\"instance\":\"$i\"}" >/dev/null 2>&1 || { uci set "burrow.$i.enabled=0"; uci commit burrow; }; UNDO="$UNDO ubus -t 60 call burrow connect '{\"instance\":\"$i\"}';"; y=1; done ;;
+	tailscale) i="$(t 5 tailscale debug prefs 2>/dev/null | jsonfilter -e '@.ExitNodeID' -e '@.ExitNodeIP' 2>/dev/null | grep . | head -n1)"
+		[ -n "$i" ] && t 10 tailscale set --exit-node= >/dev/null 2>&1 && { UNDO="$UNDO t 10 tailscale set --exit-node=$i;"; y=1; } ;;
+	rhsched) uci set home-ui.wifisched.enabled=0; uci commit home-ui; "${JOBS:-/usr/libexec/home-ui}/plus" apply >/dev/null 2>&1; y=1 ;;
+	rhforce) for s in $(uci -q show firewall | sed -n "s/^firewall\.\([^.=]*\)\.home_ui_force_dns='1'$/\1/p"); do uci -q delete "firewall.$s"; done; uci commit firewall; y=1 ;;
+	*) for s in $(app_by 1 "$id" | cut -d'|' -f4); do
+			[ -x "$INITD/$s" ] || continue
+			"$INITD/$s" enabled 2>/dev/null && UNDO="$UNDO svc $s enable;"; UNDO="$UNDO svc $s start;"; svc "$s" stop; svc "$s" disable; y=1
+		done ;;
+	esac
+	[ -n "$y" ]
+}
 # optional apps that can stand between home devices and the internet, and are on now: id|name|service
 # (Tailscale isn't one of them: it may be the way you reach the router. Only its exit node is turned off.)
 net_apps() {

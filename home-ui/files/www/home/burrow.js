@@ -218,7 +218,7 @@ const Burrow = (() => {
 		const { h, field, input, btn, busy, sheet, hint, note } = App;
 		sheet('Add a WireGuard file', close => {
 			const name = input({ placeholder: 'home', maxlength: 24 });
-			const country = input({ placeholder: 'de', maxlength: 2, style: { textTransform: 'lowercase' } });
+			const country = App.countryBtn('Where is this server?');
 			const city = input({ placeholder: 'Berlin (optional)', maxlength: 64 });
 			const text = h('textarea', { rows: 6, placeholder: '[Interface]\nPrivateKey = …', spellcheck: 'false', style: { fontFamily: 'monospace', fontSize: '12px' } });
 			const file = App.filePick({ accept: '.conf,text/plain', onchange: async () => {
@@ -228,12 +228,12 @@ const Burrow = (() => {
 			} });
 			const go = btn('Add', () => busy(go, async () => {
 				const r = await braw('provider_rpc_write', { account: acc.id, method: 'import',
-					args: { name: name.value.trim().toLowerCase(), country: country.value.trim(), city: city.value.trim(), text: text.value } });
+					args: { name: name.value.trim().toLowerCase(), country: country.value.toLowerCase(), city: city.value.trim(), text: text.value } });
 				if (!r || r.ok !== true) {
 					const msg = errText(r);
 					if (/replace the identity/.test(msg) && await App.confirm('Use the new file\'s key?', msg + '\n\nTunnels using the old key get the new one within a day, or now if you reconnect them.', 'Replace', true)) {
 						const r2 = await braw('provider_rpc_write', { account: acc.id, method: 'import',
-							args: { name: name.value.trim().toLowerCase(), country: country.value.trim(), city: city.value.trim(), text: text.value, replace_identity: true } });
+							args: { name: name.value.trim().toLowerCase(), country: country.value.toLowerCase(), city: city.value.trim(), text: text.value, replace_identity: true } });
 						if (!r2 || r2.ok !== true) throw new Error(errText(r2));
 					} else throw new Error(msg);
 				}
@@ -243,7 +243,7 @@ const Burrow = (() => {
 				App.toast('Added. Choose it as the location of a tunnel.'); close(); onDone && onDone(true);
 			}));
 			return h('div',
-				h('div', { class: 'group' }, field('Name', name), field('Country of the server (2 letters)', country), field('City', city)),
+				h('div', { class: 'group' }, field('Name', name), field('Country of the server', country), field('City', city)),
 				h('div', { class: 'group' }, field('Configuration', text), field('Or pick the file', file)),
 				note('The file holds a private key. It is stored only on the router, readable by root.', 'info'),
 				hint('Every file added to one WireGuard account must use the same key and addresses (one [Interface]); add a second WireGuard account for another one.'),

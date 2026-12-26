@@ -19,7 +19,8 @@
 =dhcp|Give devices an address|one|The second one can't start, or devices get different settings each time.
 =portal|Show a sign-in page to guests|one|Guests accepted by one are still blocked by the other.
 =watchdog|Act when the internet fails|one|They restart or undo each other's work.
-=wifi|Switch or steer WiFi|one|One turns WiFi off after the other turned it on, or devices jump between access points.
+=wifi|Turn WiFi on and off|one|One turns WiFi off after the other turned it on.
+=steer|Move devices between access points|one|Devices are pushed back and forth.
 =web|Web pages on ports 80 and 443|one|The second one can't start. If that is uhttpd, Router Home is gone.
 =modem|Talk to the modem|one|Both open the same modem port, and the connection drops.
 =clock|Set the clock|one|Two programs pull the clock in different directions.
@@ -29,9 +30,9 @@
 #
 dnsmasq|dnsmasq|dnsmasq dnsmasq-dhcpv6 dnsmasq-full|dnsmasq|dnsmasq|dns dhcp|53 67|
 adguardhome|AdGuard Home|adguardhome luci-app-adguardhome|adguardhome AdGuardHome|AdGuardHome|dns ads|53 3000|off
-unbound|Unbound|unbound-daemon|unbound|unbound|dns|53|off
+unbound|Unbound|unbound-daemon luci-app-unbound|unbound|unbound|dns|53|off
 bind|BIND|bind-server|named|named|dns|53|off
-smartdns|SmartDNS|smartdns|smartdns|smartdns|dns|53|off
+smartdns|SmartDNS|smartdns luci-app-smartdns|smartdns|smartdns|dns|53|off
 antiblock|AntiBlock|antiblock|antiblock|antiblock|dns|53|off
 kresd|Knot Resolver|knot-resolver|kresd|kresd|dns|53|off
 pdnsrec|PowerDNS Recursor|pdns-recursor|pdns-recursor|pdns_recursor|dns|53|off
@@ -68,7 +69,7 @@ tinc|tinc|tinc|tinc|tincd|tunnel|655|off
 mwan3|mwan3|mwan3 luci-app-mwan3|mwan3|mwan3track|line watchdog||off
 pbr|pbr|pbr pbr-* luci-app-pbr|pbr||line||off
 shunt|shunt|shunt|shunt||line||off
-travelmate|travelmate|travelmate luci-app-travelmate|travelmate||line watchdog wifi||off
+travelmate|travelmate|travelmate luci-app-travelmate|travelmate||watchdog wifi||off
 keepalived|keepalived|keepalived keepalived-sync|keepalived|keepalived|line||off
 firewall|OpenWrt's firewall|firewall4 firewall|firewall||filter||
 banip|banIP|banip luci-app-banip|banip||filter||off
@@ -97,9 +98,11 @@ apinger|apinger|apinger|apinger|apinger|watchdog||off
 foolsm|foolsm|foolsm|foolsm|foolsm|watchdog||off
 pingcheck|pingcheck|pingcheck|pingcheck|pingcheck|watchdog||off
 wifischedule|wifischedule|wifischedule luci-app-wifischedule|wifi_schedule||wifi||off
-usteer|usteer|usteer luci-app-usteer|usteer|usteerd|wifi||off
-dawn|DAWN|dawn luci-app-dawn|dawn|dawn|wifi||off
-prplmesh|prplMesh|prplmesh|prplmesh||wifi||off
+rhsched|Router Home's WiFi schedule||||wifi||off
+rhforce|“Every device uses AdGuard Home”||||forcedns||off
+usteer|usteer|usteer luci-app-usteer|usteer|usteerd|steer||off
+dawn|DAWN|dawn luci-app-dawn|dawn|dawn|steer||off
+prplmesh|prplMesh|prplmesh|prplmesh||steer||off
 uhttpd|uhttpd (this page)|uhttpd|uhttpd|uhttpd|web|80 443|
 nginx|nginx|nginx-ssl nginx-full nginx|nginx|nginx|web|80 443|off
 lighttpd|lighttpd|lighttpd|lighttpd|lighttpd|web|80|off

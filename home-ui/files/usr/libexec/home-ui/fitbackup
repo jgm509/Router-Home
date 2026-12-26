@@ -1,0 +1,68 @@
+#!/bin/sh
+# Router Home: does a backup fit this router? A backup of another model names WiFi chips and ports that aren't here.
+#   fitbackup check [file]   JSON: {"same":true} or what doesn't fit
+#   fitbackup fit [file]     change the backup so it fits: ports, WiFi chips and lights stay this router's own
+. /usr/share/home-ui/lib.sh
+B="${2:-/tmp/backup.tar.gz}"; W="${RUN:?}/fit"; NOW="${CFG_DIR:-/etc/config}"; SYS="${SYSD:-/sys}"
+board() { cat /tmp/sysinfo/board_name 2>/dev/null; }
+clean() { rm -rf "${RUN:?}/fit"; }
+clean; mkdir -p "$W/x" "$W/d"; umask 077
+fail() { clean; printf '{"error":"%s"}\n' "$(jesc "$1")"; exit 0; }
+tar -tzf "$B" > "$W/list" 2>/dev/null || fail "This isn't a backup file"
+grep -qE '^(\./)?etc/config/network$' "$W/list" || fail "There are no settings in this file"
+C="$W/x/etc/config"; tar -xzf "$B" -C "$W/x" 2>/dev/null || fail "The backup can't be read"
+U() { uci -q -c "$C" -t "$W/d" "$@"; }	# never touches what is staged for the real settings
+o() { U get "$1"; }
+secs() { uci -q -c "$1" show "$2" | sed -n "s/^$2\.\([^.=]*\)=$3$/\1/p"; }
+from="$(cat "$W/x/etc/home-ui/restore/board" "$W/x/etc/home-ui/board" 2>/dev/null | head -n1)"
+wbad=""; for s in $(secs "$C" wireless wifi-device); do p="$(o "wireless.$s.path")"; [ -n "$p" ] && [ ! -e "$SYS/devices/$p" ] && ! uci -q show wireless | grep -qF ".path='$p'" && wbad="$wbad $s"; done
+pbad=""; for d in $(for s in $(secs "$C" network device); do o "network.$s.ports"; done; for s in $(secs "$C" network interface); do o "network.$s.device"; done); do
+	case "$d" in *.*|@*|br-*|lo|phy*|wlan*) continue ;; esac; [ -e "$SYS/class/net/$d" ] || pbad="$pbad $d"; done
+pbad="$(echo $pbad | tr ' ' '\n' | awk '!x[$0]++' | tr '\n' ' ' | sed 's/ $//')"
+if [ "$1" = check ]; then
+	s=true; [ -z "$wbad$pbad" ] && { [ -z "$from" ] || [ "$from" = "$(board)" ]; } || s=false
+	printf '{"same":%s,"from":"%s","here":"%s","wifi":"%s","ports":"%s"}\n' $s "$(jesc "$from")" "$(jesc "$(board)")" "${wbad# }" "$pbad"; clean; exit 0
+fi
+[ "$1" = fit ] || { sed -n '2,5p' "$0"; clean; exit 1; }
+
+# ---------- make it fit ----------
+del() { while U delete "$1.@$2[0]" 2>/dev/null; do :; done; }
+copy() {	# copy <config> <type>: this router's own sections of that type
+	awk -v T="$2" '/^config[ \t]/ { t = $2; gsub(/["\047]/, "", t); on = (t == T) } on' "$NOW/$1"; }
+note=""
+# WiFi: this router's radios, with the networks of the backup on the same band
+if [ -f "$C/wireless" ] && [ -f "$NOW/wireless" ]; then
+	: > "$W/map"
+	for s in $(secs "$C" wireless wifi-device); do
+		b="$(o "wireless.$s.band")"; [ -n "$b" ] || case "$(o "wireless.$s.hwmode")" in *a) b=5g ;; *) b=2g ;; esac
+		t=-; for r in $(secs "$NOW" wireless wifi-device); do [ "$(uci -q get "wireless.$r.band")" = "$b" ] && { t=$r; break; }; done
+		echo "$s $t $(o "wireless.$s.country")" >> "$W/map"; done
+	for i in $(secs "$C" wireless wifi-iface); do
+		t="$(awk -v d="$(o "wireless.$i.device")" '$1 == d {print $2; exit}' "$W/map")"
+		if [ -n "$t" ] && [ "$t" != - ]; then U set "wireless.$i.device=$t"
+		else note="$note, $(o "wireless.$i.ssid")"; U set "wireless.$i.device=none"; fi; done
+	cc="$(awk '$3 != "" {print $3; exit}' "$W/map")"
+	i=0; while U get "wireless.@wifi-iface[$i]" >/dev/null; do if [ "$(o "wireless.@wifi-iface[$i].device")" = none ]; then U delete "wireless.@wifi-iface[$i]"; else i=$((i + 1)); fi; done
+	del wireless wifi-device; U commit wireless
+	{ copy wireless wifi-device; echo; cat "$C/wireless"; } > "$W/w" && cat "$W/w" > "$C/wireless"
+	[ -n "$cc" ] && { for r in $(secs "$C" wireless wifi-device); do U set "wireless.$r.country=$cc"; done; U commit wireless; }
+fi
+# ports: this router's own devices and bridge; its LAN and WAN socket
+lost=""
+for s in $(secs "$C" network interface); do
+	d="$(o "network.$s.device")"; case "$d" in ''|lo|@*) continue ;; esac
+	h="$(uci -q get "network.$s.device")"
+	if [ -n "$h" ]; then U set "network.$s.device=$h"
+	elif [ ! -e "$SYS/class/net/$d" ]; then U set "network.$s.disabled=1"; lost="$lost, $s"; fi
+	U delete "network.$s.macaddr"
+done
+for x in device bridge-vlan switch switch_vlan; do del network $x; done; U commit network
+{ cat "$C/network"; for x in device bridge-vlan switch switch_vlan; do echo; copy network $x; done; } > "$W/n" && cat "$W/n" > "$C/network"
+# lights and board things
+if [ -f "$C/system" ]; then del system led; U commit system; { cat "$C/system"; echo; copy system led; } > "$W/s" && cat "$W/s" > "$C/system"; fi
+for x in cbe-led sbe-rgb-led sbe-led sax-led status-led fan fstab ubootenv; do
+	rm -f "${C:?}/${x:?}"; [ -f "$NOW/$x" ] && cp -p "$NOW/$x" "$C/$x"; done
+U show network >/dev/null && U show wireless >/dev/null || fail "The backup could not be changed to fit"
+tar -czf "$B.fit" -C "$W/x" . && mv "$B.fit" "$B" || fail "Not enough memory"
+clean
+printf '{"ok":true,"off":"%s","wifi":"%s"}\n' "$(jesc "${lost#, }")" "$(jesc "${note#, }")"

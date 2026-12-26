@@ -260,13 +260,16 @@ watch_vpn() {
 
 watch_firmware() {
 	local r v last=/etc/home-ui/firmware-told
-	r="$(/usr/libexec/home-ui/asu check 2>/dev/null)"
+	r="$("${JOBS:-/usr/libexec/home-ui}/asu" check 2>/dev/null)"
+	# only what OpenWrt's server really has for this model
+	[ "$(echo "$r" | jsonfilter -e '@.sure' 2>/dev/null)" = true ] || return
 	v="$(echo "$r" | jsonfilter -e '@.newer' 2>/dev/null)"
 	[ -n "$v" ] || v="$(echo "$r" | jsonfilter -e '@.newer_branch' 2>/dev/null)"
 	[ -n "$v" ] || return
 	[ "$(cat "$last" 2>/dev/null)" = "$v" ] && return
 	mkdir -p /etc/home-ui; echo "$v" > "$last"
-	send "Firmware update available" "OpenWrt $v is available for this router. Install it from Router Home → More → This router → Updates." system/updates
+	case "$(echo "$r" | jsonfilter -e '@.snapshot' 2>/dev/null)" in true) x="The stable OpenWrt $v now supports this router." ;; *) x="OpenWrt $v is available for this router." ;; esac
+	send "Firmware update available" "$x Install it from Router Home → More → This router → Updates." system/updates
 }
 
 # ---------------- screen time ----------------
@@ -348,6 +351,32 @@ watch_bwhist() {
 	done
 }
 
+# ---------------- line quality ----------------
+# three places at once: whichever is the first with loss is where the trouble starts
+line_tick() {
+	local gw hop d a n
+	gw="$(uplinks | head -n1 | cut -d'|' -f5)"
+	# the first machine of the provider: looked up again every 6 hours, or when the way out changes
+	if [ -z "$(find "$RUN/line.hop" -mmin -360 2>/dev/null)" ] || [ "$(sed -n 2p "$RUN/line.hop")" != "$gw" ]; then
+		hop="$(traceroute -n -m 6 -q 1 -w 1 1.1.1.1 2>/dev/null | awk -v g="$gw" '$1 ~ /^[0-9]+$/ && $2 ~ /^[0-9.]+$/ && $2 != g && $2 != "1.1.1.1" && $2 !~ /^192\.168\./ {print $2; exit}')"
+		printf '%s\n%s\n' "$hop" "$gw" > "$RUN/line.hop"
+	fi
+	hop="$(sed -n 1p "$RUN/line.hop")"; d="$RUN/line.t"; mkdir -p "$d"
+	for a in "gw $gw" "hop $hop" "net 1.1.1.1"; do
+		( set -- $a; [ -n "$2" ] || { echo "- -" > "$d/$1"; exit; }
+			ping -c 5 -W 2 "$2" 2>/dev/null | awk '/packet loss/ {for (i = 1; i <= NF; i++) if ($i ~ /%/) {l = $i; sub(/%.*/, "", l)}} /min\/avg/ {split($0, x, "="); split(x[2], y, "/"); m = y[2]} END {print (m == "" ? "-" : sprintf("%.1f", m)), (l == "" ? 100 : l)}' > "$d/$1" ) &
+	done; wait
+	echo "$(date +%s) $(cat "$d/gw") $(cat "$d/hop") $(cat "$d/net")" >> "$RUN/line.log"
+	n="$(wc -l < "$RUN/line.log")"; [ "$n" -gt 1500 ] && { tail -n 1440 "$RUN/line.log" > "$RUN/line.n"; mv "$RUN/line.n" "$RUN/line.log"; }
+}
+# on the first of the month: the whole Connection check, and one message about it
+monthly() {
+	local j b w x; j="$("${JOBS:-/usr/libexec/home-ui}/diagnose" 2>/dev/null)"; [ -n "$j" ] || return
+	b="$(echo "$j" | jsonfilter -e '@.checks[@.level="bad"].title' 2>/dev/null)"; w="$(echo "$j" | jsonfilter -e '@.checks[@.level="warn"].title' 2>/dev/null)"
+	x="$(printf '%s\n%s\n' "$b" "$w" | grep . | head -n 4 | awk '{printf "%s%s", (NR > 1 ? ". " : ""), $0}')"
+	if [ -n "$x" ]; then send "Monthly check: something to look at" "$x." network/check; else send "Monthly check: all is well" "The internet, website names, VPNs, updates and storage are fine." network/check; fi
+}
+
 # ---------------- cron ----------------
 apply_cron() {
 	mkdir -p "${CRON%/*}"; touch "$CRON"
@@ -423,9 +452,17 @@ watch)
 		[ "$(cfg alerts.vpn)" != 0 ] && watch_vpn
 		[ "$(cfg alerts.firmware)" != 0 ] && [ "$(date +%H%M)" = 1007 ] && watch_firmware
 	fi
+	[ "$(cfg main.linequality)" = 1 ] && ( line_tick & ) >/dev/null 2>&1 </dev/null
+	[ "$(cfg alerts.monthly)" = 1 ] && [ "$(date +%d%H%M)" = 011017 ] && ( monthly & ) >/dev/null 2>&1 </dev/null
 	[ -n "$(uci -q get home-ui.screentime.limit)" ] && watch_screentime
 	[ "$(date +%M)" = 00 ] && watch_bwhist
 	exit 0 ;;
+
+tell) alerts_on && send "$2" "$3" "$4"; ok ;;
+line)	# the last 24 hours, one line a minute: time | ms and loss of the modem side, the provider, the internet
+	json_init; json_add_boolean enabled "$([ "$(cfg main.linequality)" = 1 ] && echo 1 || echo 0)"
+	json_add_string gw "$(uplinks | head -n1 | cut -d'|' -f5)"; json_add_string hop "$(sed -n 1p "$RUN/line.hop" 2>/dev/null)"
+	json_add_string data "$(cat "$RUN/line.log" 2>/dev/null)"; json_dump ;;
 
 phones-on)	# the first phone was set up: the minute job has to run
 	grep -q "$SELF watch" "$CRON" 2>/dev/null || apply_cron ;;

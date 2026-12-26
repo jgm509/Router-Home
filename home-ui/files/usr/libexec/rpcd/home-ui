@@ -190,6 +190,10 @@ list)
 		"pkg_status": {},
 		"diagnose": { "action": "str" },
 		"diag_fix": { "id": "str" },
+		"clash": { "action": "str", "text": "str" },
+		"get_online": { "action": "str" },
+		"try": { "kind": "str", "text": "str" },
+		"backup_fit": { "action": "str" },
 		"guard_info": {},
 		"outages": {},
 		"guard_set": { "enabled": true, "auto_recover": true, "wait": 10 },
@@ -222,6 +226,11 @@ call)
 		json_add_boolean wireguard "$(have wg && echo 1 || echo 0)"
 		json_add_boolean burrow "$([ -f /usr/share/rpcd/ucode/burrow.uc ] && echo 1 || echo 0)"
 		json_add_boolean modemmanager "$([ -x /etc/init.d/modemmanager ] && echo 1 || echo 0)"
+		json_add_boolean amneziawg "$([ -f /lib/netifd/proto/amneziawg.sh ] && echo 1 || echo 0)"
+		json_add_boolean small "$(is_small && echo 1 || echo 0)"
+		# an access point: the way to the internet goes through the home network itself
+		json_add_boolean ap "$([ "$(ip route show default 2>/dev/null | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -n1)" = "$(lan_dev)" ] && echo 1 || echo 0)"
+		json_add_string ap_main "$(ip route show default 2>/dev/null | sed -n 's/.* via \([^ ]*\).*/\1/p' | head -n1)"
 		json_add_boolean doh "$([ -x /etc/init.d/https-dns-proxy ] && echo 1 || echo 0)"
 		json_add_boolean adguard "$( { [ -x /etc/init.d/adguardhome ] || [ -x /etc/init.d/AdGuardHome ] || pidof AdGuardHome >/dev/null; } && echo 1 || echo 0)"
 		case "$(board)" in askey,sbe1v1k|askey,ebe1v1k|askey,cbe1v1k) json_add_boolean iot 1 ;; *) json_add_boolean iot 0 ;; esac
@@ -540,6 +549,19 @@ call)
 			else json_add_boolean ok 1; json_add_string login_url "$url"; fi
 			json_dump
 			;;
+		use_exit)	# send everything through another device on Tailscale; nothing: use the own line again
+			json_get_var ip routes
+			case "$ip" in *[!0-9a-fA-F.:]*) echo '{"error":"invalid"}'; exit 0 ;; esac
+			uci -q get home-ui.main >/dev/null || { touch /etc/config/home-ui; uci set home-ui.main=home-ui; }
+			if [ -z "$ip" ]; then
+				out="$(t 20 tailscale set --exit-node= 2>&1)" || { printf '{"error":"Tailscale says: %s"}\n' "$(jesc "$(echo "$out" | tail -n 1)")"; exit 0; }
+				uci -q delete home-ui.main.ts_exit; uci commit home-ui; rm -f "$RUN/ts.off"; echo '{"ok":true}'; exit 0
+			fi
+			out="$(t 20 tailscale set --exit-node="$ip" --exit-node-allow-lan-access=true 2>&1)" || { printf '{"error":"Tailscale says: %s"}\n' "$(jesc "$(echo "$out" | tail -n 1)")"; exit 0; }
+			n=0; while [ $n -lt 15 ]; do sleep 3; n=$((n + 3)); "$JOBS/nettest" >/dev/null 2>&1; read -r s x < "$RUN/net.state"; [ "$s" = online ] && break; done
+			if [ "$s" = online ]; then uci set home-ui.main.ts_exit="$ip"; uci commit home-ui; echo '{"ok":true}'
+			else t 20 tailscale set --exit-node= >/dev/null 2>&1; echo '{"error":"The internet does not work through that device, so your own line is used again. Is it approved as an exit node, and online?"}'; fi
+			;;
 		set)
 			out="$(t 20 tailscale set --advertise-routes="$routes" --advertise-exit-node="$([ "$exit_node" = 1 ] && echo true || echo false)" 2>&1)" \
 				&& echo '{"ok":true}' || printf '{"error":"Tailscale says: %s"}\n' "$(jesc "$(echo "$out" | tail -n 1)")"
@@ -561,7 +583,7 @@ call)
 
 	wg_status)
 		have wg || { echo '{"dump":""}'; exit 0; }
-		json_init; json_add_string dump "$(wg show all dump 2>/dev/null)"; json_dump
+		json_init; json_add_string dump "$({ wg show all dump; have awg && awg show all dump; } 2>/dev/null)"; json_dump
 		;;
 
 	flush_device)
@@ -724,9 +746,12 @@ $(brctl showmacs "${br##*/}" 2>/dev/null | awk -v ports="$ports" 'NR>1 && $3=="n
 		json_add_int upload "$(uci -q get sqm.$sec.upload 2>/dev/null || echo 0)"
 		json_add_string script "$(uci -q get sqm.$sec.script 2>/dev/null)"
 		json_add_string qdisc "$(uci -q get sqm.$sec.qdisc 2>/dev/null)"
-		# the queue is really shaping when the interface carries a cake/fq_codel qdisc
+		# really shaping: SQM keeps a note while it runs. (OpenWrt puts fq_codel on every port by itself: that says nothing)
 		run=0
-		[ -n "$iface" ] && have tc && tc qdisc show dev "$iface" 2>/dev/null | grep -qE 'cake|fq_codel' && run=1
+		if [ -n "$iface" ]; then
+			if [ -f "${SQM_STATE:-/var/run/sqm}/$iface.state" ]; then run=1
+			elif have tc; then tc qdisc show dev "$iface" 2>/dev/null | grep -qE '^qdisc (cake|htb|hfsc|tbf) ' && run=1; fi
+		fi
 		json_add_boolean running "$run"
 		json_add_array boosts
 		for s in $(uci -q show home-ui 2>/dev/null | sed -n "s/^home-ui\.\([^.]*\)=boost$/\1/p"); do
@@ -833,7 +858,10 @@ $(brctl showmacs "${br##*/}" 2>/dev/null | awk -v ports="$ports" 'NR>1 && $3=="n
 	ddns_status)
 		json_init
 		json_add_boolean installed "$([ -x /etc/init.d/ddns ] && echo 1 || echo 0)"
-		wan_ip="$(ubus call network.interface.wan status 2>/dev/null | jsonfilter -e '@["ipv4-address"][0].address' 2>/dev/null)"
+		wan_ip="$(uplinks | head -n1 | cut -d'|' -f6 | cut -d/ -f1)"
+		have_pkgs=""; [ -f /usr/lib/ddns/update_cloudflare_com_v4.sh ] && have_pkgs=cloudflare; [ -f /usr/lib/ddns/update_no-ip_com.sh ] && have_pkgs="$have_pkgs noip"
+		json_add_string extra "$have_pkgs"
+		dd="$(uci -q get ddns.global.ddns_rundir)"; dd="${dd:-/var/run/ddns}"; dl="$(uci -q get ddns.global.ddns_logdir)"; dl="${dl:-/var/log/ddns}"; up="$(cut -d. -f1 /proc/uptime)"
 		json_add_string wan_ip "$wan_ip"
 		json_add_array services
 		for s in $(uci -q show ddns 2>/dev/null | sed -n "s/^ddns\.\([^.]*\)=service$/\1/p"); do
@@ -842,16 +870,13 @@ $(brctl showmacs "${br##*/}" 2>/dev/null | awk -v ports="$ports" 'NR>1 && $3=="n
 			json_add_string service "$(uci -q get ddns.$s.service_name 2>/dev/null)"
 			json_add_string domain "$(uci -q get ddns.$s.domain 2>/dev/null)"
 			json_add_boolean enabled "$([ "$(uci -q get ddns.$s.enabled 2>/dev/null)" = 1 ] && echo 1 || echo 0)"
-			# ddns-scripts writes one status file per section; the keys vary
-			# by version, so read what is there and fall back to the log
-			st=""
-			for f in /var/run/ddns/$s.json /tmp/run/ddns/$s.json; do [ -f "$f" ] && st="$f" && break; done
-			if [ -n "$st" ]; then
-				json_add_string last_update "$(jsonfilter -i "$st" -e '@.last_update' 2>/dev/null)"
-				json_add_string update_status "$(jsonfilter -i "$st" -e '@.update_status' 2>/dev/null)"
-				json_add_string ip "$(jsonfilter -i "$st" -e '@.ip' 2>/dev/null)"
-			fi
-			json_add_string log "$(logread 2>/dev/null | grep -i "ddns.*$s" | tail -n 3 | tr '\n' '|')"
+			# <section>.update: the router's uptime at the last update; .ip: the address the name has now; .pid: it runs
+			x="$(cat "$dd/$s.update" 2>/dev/null)"; case "$x" in ''|0|*[!0-9]*) ;; *) json_add_int ago $((up - x)) ;; esac
+			json_add_string ip "$(head -n1 "$dd/$s.ip" 2>/dev/null)"
+			x="$(cat "$dd/$s.pid" 2>/dev/null)"; json_add_boolean running "$([ -n "$x" ] && kill -0 "$x" 2>/dev/null && echo 1 || echo 0)"
+			# the last thing that went wrong, when nothing went right after it
+			json_add_string error "$(tail -n 40 "$dl/$s.log" 2>/dev/null | awk '/ (EMERG|ALERT|CRIT|ERROR|WARN) : / {e = $0} /[Uu]pdate successful/ {e = ""} END {sub(/^[^:]* : /, "", e); print e}' | cut -c1-200)"
+			json_add_string log "$(tail -n 6 "$dl/$s.log" 2>/dev/null | cut -c1-200)"
 			json_close_object
 		done
 		json_close_array
@@ -1048,7 +1073,7 @@ $(brctl showmacs "${br##*/}" 2>/dev/null | awk -v ports="$ports" 'NR>1 && $3=="n
 		json_get_var name name
 		case "$name" in
 			upnp) set -- miniupnpd-nftables luci-app-upnp ;;
-			gpiod-tools|nlbwmon|luci-app-nlbwmon|vnstat2|luci-app-upnp|miniupnpd-nftables|curl|adguardhome|sqm-scripts|ddns-scripts|mwan3|banip|conntrack) set -- "$name" ;;
+			gpiod-tools|nlbwmon|luci-app-nlbwmon|vnstat2|luci-app-upnp|miniupnpd-nftables|curl|adguardhome|sqm-scripts|ddns-scripts|ddns-scripts-cloudflare|ddns-scripts-noip|mwan3|banip|conntrack) set -- "$name" ;;
 			usb) set -- kmod-usb-storage kmod-usb-storage-uas block-mount kmod-fs-ext4 kmod-fs-exfat kmod-fs-ntfs3 ksmbd-server ksmbd-utils ;;
 			*) echo '{"error":"not allowed"}'; exit 0 ;;
 		esac
@@ -1074,6 +1099,43 @@ $(brctl showmacs "${br##*/}" 2>/dev/null | awk -v ports="$ports" 'NR>1 && $3=="n
 		# as a job: testing afterwards can take longer than rpcd waits, and the fix may restart the network
 		if [ "$id" = status ]; then job_state fix
 		else job_start fix sh -c "$JOBS/diag-fix '$id' > $RUN/fix.tmp 2>/dev/null; mv $RUN/fix.tmp $RUN/fix.json"; fi
+		;;
+
+	get_online)
+		json_get_var action action
+		if [ "$action" = start ]; then job_start online "$JOBS/getonline"; else job_state online; fi
+		;;
+
+	try)	# does it work, before it is saved?
+		json_get_var kind kind; json_get_var text text
+		case "$text" in *[!a-zA-Z0-9_.:#\ -]*) echo '{"error":"invalid"}'; exit 0 ;; esac
+		case "$kind" in
+		dns)	# every server at once: which ones answer?
+			set -- $text; [ $# -le 8 ] || { echo '{"error":"Too many"}'; exit 0; }
+			d="$RUN/try.$$"; mkdir -p "$d"; n=0
+			for x in "$@"; do n=$((n + 1)); p=""; case "$x" in *#*) p="${x##*#}"; x="${x%%#*}" ;; esac; ( dns_ask "$x" "$p" && : > "$d/$n" ) & done; wait
+			n=0; ok=""; bad=""; for x in "$@"; do n=$((n + 1)); if [ -f "$d/$n" ]; then ok="$ok $x"; else bad="$bad $x"; fi; done; rm -rf "${RUN:?}/try.$$"
+			printf '{"ok":"%s","bad":"%s"}\n' "${ok# }" "${bad# }" ;;
+		wg)	# has this VPN's server answered since it was started? (up to 20 s)
+			n=0; while [ $n -lt 20 ]; do x="$({ wg show "$text" latest-handshakes; have awg && awg show "$text" latest-handshakes; } 2>/dev/null | awk '$2 > m {m = $2} END {print m + 0}')"; [ "${x:-0}" -gt 0 ] && break; sleep 2; n=$((n + 2)); done
+			printf '{"answers":%s}\n' "$([ "${x:-0}" -gt 0 ] && echo true || echo false)" ;;
+		*) echo '{"error":"unknown"}' ;;
+		esac
+		;;
+
+	backup_fit)
+		json_get_var action action
+		case "$action" in check|fit) "$JOBS/fitbackup" "$action" ;; *) echo '{"error":"unknown"}' ;; esac
+		;;
+
+	clash)
+		json_get_var action action; json_get_var text text
+		case "$text" in *[!a-zA-Z0-9_.+@\ -]*) echo '{"error":"invalid"}'; exit 0 ;; esac
+		case "$action" in
+		list) "$JOBS/clash" list ;;
+		new|turn) "$JOBS/clash" "$action" $text ;;
+		*) echo '{"error":"unknown action"}' ;;
+		esac
 		;;
 
 	outages)
@@ -1142,6 +1204,8 @@ $(brctl showmacs "${br##*/}" 2>/dev/null | awk -v ports="$ports" 'NR>1 && $3=="n
 		case "$action" in
 		info) "$JOBS/agh" info ;;
 		login) json_get_var u user; json_get_var p pass; "$JOBS/agh" login "$u" "$p" ;;
+		setup) json_get_var u user; json_get_var p pass; job_start agh "$JOBS/agh" setup "$u" "$p" ;;
+		setup_status) job_state agh ;;
 		logout) "$JOBS/agh" logout ;;
 		call)
 			json_get_var m method; json_get_var path path; json_get_var body body
@@ -1230,7 +1294,7 @@ $(brctl showmacs "${br##*/}" 2>/dev/null | awk -v ports="$ports" 'NR>1 && $3=="n
 		json_get_var action action
 		json_get_var a a; json_get_var b b; json_get_var c c; json_get_var d d; json_get_var e e
 		case "$action" in
-		apply|alert-test|phones|screentime|conns|bwhist|speed-prep|speed-clean|aps|mwan-status|mwan-off|geo-status|geo-off|usb-status|mesh-status|mesh-leave)
+		apply|alert-test|phones|line|screentime|conns|bwhist|speed-prep|speed-clean|aps|mwan-status|mwan-off|geo-status|geo-off|usb-status|mesh-status|mesh-leave)
 			"$JOBS/plus" "$action" ;;
 		mwan-apply) "$JOBS/plus" mwan-apply "$a" "$b" "$c" "$d" "$e" ;;
 		forget|phone-remove|phone-test) "$JOBS/plus" "$action" "$a" ;;
@@ -1287,6 +1351,7 @@ $(brctl showmacs "${br##*/}" 2>/dev/null | awk -v ports="$ports" 'NR>1 && $3=="n
 			modemmanager|network|firewall|dnsmasq|tailscale|https-dns-proxy|cbe-led|sbe-led|status-led|miniupnpd|dropbear|uhttpd|adguardhome|sqm|ddns) ;;
 			*) echo '{"error":"not allowed"}'; exit 0 ;;
 		esac
+		[ "$name" = adguardhome ] && [ ! -x /etc/init.d/adguardhome ] && name=AdGuardHome
 		[ -x "/etc/init.d/$name" ] || { echo '{"error":"not installed"}'; exit 0; }
 		( /etc/init.d/$name restart >/dev/null 2>&1 & ) </dev/null
 		echo '{"ok":true}'

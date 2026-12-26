@@ -1,0 +1,163 @@
+#!/bin/sh
+# Router Home: apps that do the same job, and what removed apps left behind.
+#   clash list                every job with its apps, who has it, and leftovers (JSON)
+#   clash new <package …>     what an install would clash with (JSON)
+#   clash turn <app|service>  what turning this on would clash with (JSON)
+#   clash late <net state>   called by the guard: things that started before the internet or the clock was ready
+#   clash after               one line per clash that has to be settled now (nothing: all fine)
+# Turning apps off is done by "diag-fix keep:<job>:<app>", which tests the internet and takes it back if that breaks.
+. /usr/share/home-ui/lib.sh
+LAN="$(lan_dev)"
+ports() { netstat -lnup 2>/dev/null; netstat -lntp 2>/dev/null | sed 1,2d; }
+PORTS="$(ports)"
+listens() { echo "$PORTS" | awk -v p=":$1" -v n="$2" '$4 ~ p"$" { k = split($NF, a, "/"); sub(/:$/, "", a[2]); if (k > 1 && (n == "" || a[2] == n)) { print a[2]; exit } }'; }	# who has the port; with a name: that one?
+field() { echo "$1" | cut -d'|' -f"$2"; }
+job_line() { sed -n "s/^=$1|/$1|/p" "$APPS"; }
+in_job() { apps | awk -F'|' -v j="$1" '{ n = split($6, a, " "); for (i = 1; i <= n; i++) if (a[i] == j) { print; next } }'; }
+runs() {	# is the program of this app there? Apps without a program of their own count as running
+	local p; p="$(field "$1" 5)"; [ -n "$p" ] || return 0; pidof $p >/dev/null 2>&1
+}
+job_port() { case "$1" in dns) echo 53 ;; web) echo 80 ;; ssh) echo 22 ;; files) echo 445 ;; mdns) echo 5353 ;; dhcp) echo 67 ;; esac; }
+
+winner() {	# <job> <ids>: the one that has the job now
+	local d o i
+	case "$1" in
+	tunnel) d="$(ip route get 1.1.1.1 from "$(lan_ip | sed 's/\.[0-9]*$/.250/')" iif "$LAN" 2>/dev/null | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -n1)"
+		[ -n "$d" ] && [ "$d" != "$LAN" ] || d="$(out_dev)"; o="$(dev_owner "$d")"; echo "${o%%|*}" ;;
+	line) case " $2 " in *" mwan3 "*) echo mwan3 ;; esac ;;
+	dnsup) for o in $(uci -q show dhcp | sed -n "s/^dhcp\.[^.]*\.server=//p" | tr -d "'"); do case "$o" in 127.0.0.1#505[34]) echo doh; return ;; esac; done ;;
+	*) i="$(job_port "$1")"; [ -n "$i" ] && { o="$(listens "$i")"; [ -n "$o" ] && field "$(app_by 5 "$o")" 1; } ;;
+	esac
+}
+judge() {	# <job> <mode> <ids>: is that a clash?
+	local id l n=0 dead=0 p
+	set -- "$1" "$2" $3; p="$1"; [ "$2" = all ] && return 1; shift 2; [ $# -ge 2 ] || return 1
+	case "$p" in
+	dns|web|ssh|files|mdns)	# side by side on other ports is fine; one that couldn't start isn't
+		for id in "$@"; do runs "$(app_by 1 "$id")" || return 0; done; return 1 ;;
+	esac
+	return 0
+}
+settle() {	# <job> <id>: the fix that makes these live together, when there is one
+	[ "$1" = dns ] || return
+	case "$2" in adguardhome) [ -n "$("$JOBS/agh" info 2>/dev/null | jsonfilter -e '@.config' 2>/dev/null)" ] && echo "dns_front:adguardhome|AdGuard Home first, dnsmasq behind it" ;;
+	unbound|smartdns|stubby) echo "dns_behind:$2|dnsmasq first, $(app_name "$2") behind it" ;; esac
+}
+JOBS=${JOBS:-/usr/libexec/home-ui}
+
+list() {
+	local jl j what mode why ids l id c="" k w fx n
+	printf '{"jobs":['
+	for j in $(sed -n 's/^=\([a-z]*\)|.*/\1/p' "$APPS"); do
+		jl="$(job_line "$j")"; what="$(field "$jl" 2)"; mode="$(field "$jl" 3)"; why="$(field "$jl" 4)"
+		ids="$(in_job "$j" | while IFS= read -r l; do id="${l%%|*}"; job_on "$j" "$id" && echo "$id"; done | tr '\n' ' ')"
+		set -- $ids; [ $# -gt 0 ] || continue
+		n=0; for id in "$@"; do [ "$(field "$(app_by 1 "$id")" 8)" = off ] && n=1; done
+		[ $n = 1 ] || [ $# -ge 2 ] || continue
+		[ "$j" = dhcp ] && [ $# -lt 2 ] && continue
+		judge "$j" "$mode" "$ids" && l=clash || { l=fine; [ "$mode" = all ] && l=all; }
+		w="$(winner "$j" "$ids")"
+		printf '%s{"id":"%s","what":"%s","state":"%s","why":"%s","win":"%s","apps":[' "$c" "$j" "$(jesc "$what")" "$l" "$(jesc "$why")" "$w"; c=,
+		k=""
+		for id in "$@"; do
+			l="$(app_by 1 "$id")"; runs "$l" && n=true || n=false; fx="$(settle "$j" "$id")"
+			w=""; [ "$j" = dns ] && [ -n "$(field "$l" 5)" ] && w="$(echo "$PORTS" | awk -v n="$(field "$l" 5)" '{ k = split($NF, a, "/"); sub(/:$/, "", a[2]); if (a[2] == n && /^udp/) { m = split($4, b, ":"); if (b[m] < 32768 && b[m] != 67 && b[m] != 547 && !s[b[m]]++) printf "%s%s", (c++ ? " " : ""), b[m] } }')"
+			printf '%s{"id":"%s","name":"%s","runs":%s,"off":%s,"ports":"%s","fix":"%s","label":"%s"}' "$k" "$id" "$(jesc "$(field "$l" 2)")" $n "$([ "$(field "$l" 8)" = off ] && echo true || echo false)" "$w" "${fx%%|*}" "$(jesc "${fx#*|}")"; k=,
+		done
+		printf ']}'
+	done
+	printf '],"notes":['; notes; printf '],"left":['; leftovers; printf ']}\n'
+}
+NC=""
+note() { printf '%s{"id":"%s","title":"%s","text":"%s","fix":"%s","label":"%s"}' "$NC" "$1" "$(jesc "$2")" "$(jesc "$3")" "$4" "$(jesc "$5")"; NC=,; }
+notes() {
+	NC=""
+	if app_on sqm && [ "$(uci -q get firewall.@defaults[0].flow_offloading)" = 1 ]; then
+		note offload "Fast path and speed shaping are both on" "“Flow offloading” sends connections around SQM, so games and calls can still stutter when the line is full." offload_off "Turn the fast path off"; fi
+	if app_on pbr && have tailscale && [ "$(uci -q get pbr.config.fw_mask || echo 00ff0000)" = 00ff0000 ]; then
+		note pbr_mark "pbr and Tailscale use the same marks" "Both put notes on packets in the same place. pbr can then read Tailscale's note as its own, and send that traffic the wrong way." pbr_mark "Give pbr its own"; fi
+	if [ "$(uci -q show watchcat 2>/dev/null | grep -c "mode='ping_reboot'")" -gt 0 ] && app_on watchcat; then
+		note watchcat "watchcat restarts the router when a ping fails" "One test address that is silent for some hours is enough, even when the internet works. The Connection check and “go back by itself” do this without a restart." app_off:watchcat "Turn off watchcat"; fi
+	if [ -n "$(uci -q get uhttpd.main)" ] && web_other && ! uci -q get uhttpd.main.listen_http | grep -q ':8088'; then
+		note web_door "Another web server is installed" "If it takes port 80 after a restart, this page is gone. A second address (port 8088, only at home) keeps a way in." web_door "Add the second way in"; fi
+}
+web_other() { local i; for i in nginx lighttpd apache haproxy; do app_on "$i" && return 0; done; return 1; }
+
+# ---------- what removed apps left behind ----------
+leftovers() {
+	local s p t x n dm
+	NC=""
+	dm="$(uci -q show dhcp | sed -n "s/^dhcp\.\([^.=]*\)=dnsmasq$/\1/p" | head -n1)"
+	n=""; for s in $(uci -q get "dhcp.$dm.server"); do case "$s" in 127.0.0.1#*|::1#*) p="${s##*#}"; [ -n "$(listens "$p")" ] || n="$n $p" ;; esac; done
+	[ -n "$n" ] && note dead_dns "DNS points to a program that isn't there" "dnsmasq asks port$n on this router, where nothing answers." clean:dns "Remove it"
+	for s in $(uci -q show firewall | sed -n "s/^firewall\.\([^.=]*\)=redirect$/\1/p"); do
+		[ "$(uci -q get "firewall.$s.enabled")" != 0 ] && case " $(uci -q get "firewall.$s.src_dport") " in *" 53 "*) ;; *) false ;; esac || continue
+		p="$(uci -q get "firewall.$s.dest_port")"; x="$(uci -q get "firewall.$s.dest_ip")"
+		[ -n "$p" ] && [ "$p" != 53 ] && { [ -z "$x" ] || [ "$x" = "$(lan_ip)" ]; } && [ -z "$(listens "$p")" ] && { note dead_redirect "Name lookups are sent to a dead end" "The firewall rule “$(uci -q get "firewall.$s.name")” sends them to port $p, where nothing answers." clean:redirect "Remove that rule"; break; }
+	done
+	n=""; for s in $(uci -q show firewall | sed -n "s/^firewall\.\([^.=]*\)=include$/\1/p"); do x="$(uci -q get "firewall.$s.path")"; [ -n "$x" ] && [ ! -e "$x" ] && [ "$(uci -q get "firewall.$s.enabled")" != 0 ] && n="$n $x"; done
+	[ -n "$n" ] && note dead_include "The firewall loads files that are gone" "$(echo $n | cut -c1-140). The app they belong to was removed." clean:include "Remove these entries"
+	n=""; for s in $(uci -q show network | sed -n "s/^network\.\([^.=]*\)=interface$/\1/p"); do
+		x="$(uci -q get "network.$s.proto")"; case "$x" in ''|static|dhcp|none|dhcpv6) continue ;; esac
+		[ -d "${PROTOD:-/lib/netifd/proto}" ] && [ ! -e "${PROTOD:-/lib/netifd/proto}/$x.sh" ] && ! grep -qs "$x" "${PROTOD:-/lib/netifd/proto}"/*.uc && n="$n “$s” ($x)"; done
+	[ -n "$n" ] && note dead_proto "Connections without their app" "${n# }: the app that makes them work isn't installed, so they can never connect. Install it again, or delete them under Connections."
+	n=""; [ -f "${CRON:-/etc/crontabs/root}" ] && while read -r a b c d e x; do case "$a" in ''|'#'*) continue ;; esac; p="${x%% *}"; case "$p" in /*) [ -e "$p" ] || n="$n $p" ;; esac; done < "${CRON:-/etc/crontabs/root}" 2>/dev/null
+	[ -n "$n" ] && note dead_cron "Timed jobs for programs that are gone" "$(echo $n | cut -c1-140)" clean:cron "Remove them"
+	if [ ! -x "$INITD/mwan3" ] && ip rule 2>/dev/null | grep -qE '^(1|2|3)0[0-9][0-9]:.*fwmark 0x[0-9a-f]*00/0x3f00'; then note dead_rules "Old routing rules of mwan3" "mwan3 is gone, but its rules still choose the line." clean:rules "Remove them"; fi
+}
+
+# ---------- before an app is installed or turned on ----------
+ask() {	# <app line>…: {"ask":[…]}
+	local l id j jl others o p who c=""
+	printf '{"ask":['
+	# big programs on a small router
+	x="$(df -kP /overlay 2>/dev/null | awk 'NR == 2 {print int($4 / 1024)}')"; p="$(awk '/^MemTotal:/ {print int($2 / 1024)}' /proc/meminfo 2>/dev/null)"
+	for o in $BIG; do case " $PKGL " in *" ${o%%:*} "*)
+		o="${o#*:}"; if [ "${x:-999}" -lt "${o%%:*}" ] || [ "${p:-9999}" -lt "${o#*:}" ]; then
+			printf '{"job":"size","what":"%s MB of free storage, %s MB of memory","others":"This router has","why":"It needs about %s MB of storage and works well from %s MB of memory. A full storage can stop the router from saving settings."}' "${x:-?}" "${p:-?}" "${o%%:*}" "${o#*:}"; c=,; fi ;; esac; done
+	while IFS= read -r l; do
+		[ -n "$l" ] || continue; id="${l%%|*}"
+		for j in $(field "$l" 6); do
+			jl="$(job_line "$j")"; [ "$(field "$jl" 3)" = all ] && continue
+			others="$(in_job "$j" | while IFS= read -r o; do o="${o%%|*}"; [ "$o" != "$id" ] && job_on "$j" "$o" && echo "$o"; done)"
+			[ "$j" = dhcp ] && others="$(echo "$others" | grep -v '^odhcpd$')"
+			[ -n "$others" ] || continue
+			p="$(for o in $others; do app_name "$o"; done | awk '{printf "%s%s", (NR > 1 ? ", " : ""), $0}')"
+			printf '%s{"job":"%s","what":"%s","others":"%s","why":"%s"}' "$c" "$j" "$(jesc "$(field "$jl" 2)")" "$(jesc "$p")" "$(jesc "$(field "$jl" 4)")"; c=,
+		done
+		for p in $(field "$l" 7); do
+			who="$(listens "$p")"; [ -n "$who" ] && [ "$who" != "$(field "$l" 5)" ] || continue
+			case " $(field "$l" 6) " in *" dns "*|*" web "*|*" dhcp "*) case "$p" in 53|80|443|67) continue ;; esac ;; esac	# said above
+			o="$(field "$(app_by 5 "$who")" 2)"
+			printf '%s{"job":"port","what":"Port %s","others":"%s","why":"Only one program can use port %s. The new one can’t start until one of them moves."}' "$c" "$p" "$(jesc "${o:-$who}")" "$p"; c=,
+		done
+	done
+	printf '],"name":"%s"}\n' "$(jesc "$1")"
+}
+
+# package:storage in MB:memory in MB it needs to be comfortable
+BIG="adguardhome:35:200 tailscale:30:200 netbird:40:200 zerotier:5:128 dockerd:120:500 docker:120:500 crowdsec:60:400 snort3:30:500 sing-box:40:200 xray-core:30:200 v2raya:40:200 samba4-server:20:200 nextdns:12:100 dnscrypt-proxy2:12:100 openvpn-openssl:3:64 collectd:3:100 node:40:300 python3:40:200"
+PKGL=""
+case "$1" in
+list) list ;;
+new) shift; PKGL="$*"; L="$(for p in "$@"; do app_by 3 "$p"; done | sort -u)"; echo "$L" | ask "$(field "$(echo "$L" | head -n1)" 2)" ;;
+turn) L="$(app_by 1 "$2")"; [ -n "$L" ] || L="$(app_by 4 "$2")"; echo "$L" | ask "$(field "$L" 2)" ;;
+late)	# WireGuard looks its server's name up once. No internet at that moment: the VPN stays dead for good
+	if [ "$2" = online ] && have wg; then
+		wg show all endpoints 2>/dev/null | awk '$3 == "(none)" {print $1}' | sort -u | while read -r i; do
+			uci -q show network | grep -qE "^network\.[^.]*=(amnezia)?(wireguard|wg)_$i$" || continue
+			for s in $(uci -q show network | sed -n "s/^network\.\([^.=]*\)=[a-z]*w[a-z]*g[a-z]*_$i$/\1/p"); do [ -n "$(uci -q get "network.$s.endpoint_host")" ] && [ "$(uci -q get "network.$s.disabled")" != 1 ] && { x=1; break; }; x=""; done
+			[ -n "$x" ] || continue
+			[ -n "$(find "$RUN/late.$i" -mmin -10 2>/dev/null)" ] && continue
+			: > "$RUN/late.$i"; logger -t home-ui "“$i” had no server address: connecting it again"; ifdown "$i" >/dev/null 2>&1; ifup "$i" >/dev/null 2>&1
+		done
+	fi
+	# encrypted DNS refuses certificates while the clock is wrong, and some apps don't try again
+	if [ "$2" = nodns ]; then
+		[ -f "$RUN/late.dns" ] && exit 0
+		for i in doh stubby dnscrypt; do app_on $i || continue; : > "$RUN/late.dns"
+			for s in $(field "$(app_by 1 $i)" 4); do [ -x "$INITD/$s" ] && { svc "$s" restart; logger -t home-ui "no names although the line works: $s started again"; }; done; done
+	else rm -f "$RUN/late.dns"; fi ;;
+after) list | jsonfilter -e '@.jobs[@.state="clash"].what' 2>/dev/null ;;
+*) sed -n '2,8p' "$0"; exit 1 ;;
+esac

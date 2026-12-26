@@ -278,6 +278,7 @@ input[type="range"] { width: 100%; accent-color: var(--accent); }
 .search { width: 100%; border: 0; border-radius: 12px; padding: 11px 14px; background: var(--surface); box-shadow: var(--shadow); font-size: 16px; margin-bottom: 14px; outline: none; }
 
 .note { padding: 12px 14px; border-radius: var(--radius); background: color-mix(in srgb, var(--accent) 9%, var(--surface)); font-size: 14px; margin: 12px 0; }
+.note.ok { background: color-mix(in srgb, var(--good) 13%, var(--surface)); }
 .note.warn { background: color-mix(in srgb, var(--warn) 14%, var(--surface)); }
 .note.bad { background: color-mix(in srgb, var(--offline) 12%, var(--surface)); }
 
@@ -373,8 +374,8 @@ body { font-size: 15.5px; }
 	background: var(--surface); box-shadow: var(--bar-shadow); border-bottom: 1px solid var(--line);
 }
 .page > .back-link {
-	position: fixed; z-index: 16; top: calc(10px + env(safe-area-inset-top)); left: max(6px, calc(50% - 374px));
-	width: 42px; height: 42px; margin: 0 !important; justify-content: center; border-radius: 50%;
+	position: fixed; z-index: 16; top: calc(7px + env(safe-area-inset-top)); left: max(6px, calc(50% - 374px));
+	display: flex; align-items: center; text-decoration: none; width: 42px; height: 42px; margin: 0 !important; justify-content: center; border-radius: 50%;
 	font-size: 0 !important; color: var(--ink) !important;
 }
 .page > .back-link svg { width: 24px; height: 24px; }
@@ -681,3 +682,16 @@ div:not(.group):not(.row):has(> .group:last-child) + .group { margin-top: 12px; 
 pre.out.wrap { white-space: pre-wrap; overflow-wrap: anywhere; }
 /* logs: long lines go on in the next line instead of off the screen. "cols" are tables, they scroll sideways */
 pre.log:not(.cols), pre.out:not(.cols) { white-space: pre-wrap; overflow-wrap: anywhere; }
+.choices { display: flex; flex-direction: column; gap: 10px; margin-top: 14px; }
+.choices .btn { width: 100%; }
+
+/* My setup: boxes and the lines between them */
+.setup { margin-bottom: 18px; }
+.setup-box { display: flex; align-items: center; gap: 12px; padding: 12px 14px; border-radius: 16px; background: var(--surface); border: 1px solid var(--line); color: var(--ink); text-decoration: none; min-width: 0; }
+.setup-box .bub { flex: none; width: 36px; height: 36px; border-radius: 50%; display: grid; place-items: center; background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent); } .setup-box .bub svg { width: 20px; height: 20px; } .setup-box .main { flex: 1; min-width: 0; display: flex; flex-direction: column; } .setup-box .main b, .setup-box .sub { overflow-wrap: anywhere; } .setup-box .sub { color: var(--muted); font-size: 13px; }
+.setup-box.bad { border-color: var(--offline); } .setup-box.warn { border-color: var(--warn); }
+.setup-wire { height: 26px; margin-left: 30px; border-left: 3px solid var(--online); display: flex; align-items: center; } .setup-wire.bad { border-left-style: dashed; border-color: var(--offline); }
+.setup-wire span { font-size: 12px; color: var(--muted); padding-left: 12px; }
+.setup-side { margin: 8px 0 0 22px; display: grid; gap: 8px; } .setup-nets { display: grid; gap: 8px; }
+@media (min-width: 700px) { .setup-side, .setup-nets { grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); } }
+.picked { color: var(--good); display: grid; place-items: center; }

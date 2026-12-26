@@ -123,7 +123,7 @@ final class Routers {
 			JSONObject o = a.optJSONObject(i);
 			if (o != null && !o.optString("id").equals(id)) next.put(o);
 		}
-		sp.edit().putString("list", next.toString()).remove("pw." + id).remove("hk." + id).remove("tag." + id).apply();
+		sp.edit().putString("list", next.toString()).remove("pw." + id).remove("hk." + id).remove("tag." + id).remove("cert." + id).apply();
 	}
 
 	synchronized String tag(String id) {
@@ -132,6 +132,15 @@ final class Routers {
 
 	synchronized void setTag(String id, String tag) {
 		sp.edit().putString("tag." + id, tag).apply();
+	}
+
+	/** The router's HTTPS certificate (SHA-256), null: not known, the page is opened over plain http. */
+	synchronized String cert(String id) {
+		return sp.getString("cert." + id, null);
+	}
+
+	synchronized void setCert(String id, String fp) {
+		sp.edit().putString("cert." + id, fp).apply();
 	}
 
 	/* ---------------- addresses ---------------- */

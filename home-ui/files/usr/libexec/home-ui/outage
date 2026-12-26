@@ -34,6 +34,9 @@ tick)
 		{ tail -n 9 "$B" 2>/dev/null; echo "$((now - $(cut -d. -f1 /proc/uptime)))|$kind"; } > "$RUN/boots.n" && cat "$RUN/boots.n" > "$B"
 	fi
 	if [ "$2" = online ]; then
+		# which line the internet comes in through: when it fails later, an empty socket next to it isn't the cause
+		r="$(ip route show default 2>/dev/null | head -n1)"
+		[ "$(sed -n 2p "$RUN/uplink.last" 2>/dev/null)" = "$r" ] || { x="$(uplinks | head -n1 | cut -d'|' -f2)"; [ -n "$x" ] && printf '%s\n%s\n' "$x" "$r" > "$RUN/uplink.last"; }
 		[ -f "$O" ] || exit 0
 		s="$(sed -n 1p "$O")"; mv "$O" "$O.done"; IFS='|' read -r id title < "$RUN/outage.cause" 2>/dev/null
 		up="$(cut -d. -f1 /proc/uptime)"

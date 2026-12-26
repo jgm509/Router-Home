@@ -367,13 +367,16 @@ function openAsu() {
 				row({ icon: 'system', label: 'Installed', value: c.current }),
 				row({ icon: 'box', label: 'Router model', value: c.profile }))];
 			const choices = [];
-			if (c.snapshot) choices.push([c.current, 'Rebuild the latest development snapshot']);
+			if (c.snapshot && c.snapshot_ok !== false) choices.push([c.current, 'Get the newest snapshot']);
 			if (c.newer) choices.push([c.newer, `Update in the same series (${c.newer})`]);
 			if (c.newer_branch) choices.push([c.newer_branch, c.snapshot ? `Move to the stable release ${c.newer_branch}` : `Move to the new release ${c.newer_branch}`]);
 			/* 3.4.1: a firmware built on your own computer ("r38259+1-…": extra commits) is replaced by the official one */
 			if (/\+\d+/.test(c.revision || '')) kids.push(note(`This firmware was built on your own computer (${c.revision}). The update server builds the official OpenWrt instead: changes you made in your build tree are not in it. To keep them, build the new version yourself and use Update firmware from a file.`, 'warn'));
+			if (c.snapshot && c.snapshot_revision) kids.push(group(row({ icon: 'refresh', label: 'Newest snapshot', value: c.snapshot_revision.split('-')[0], sub: `You have ${(c.revision || '').split('-')[0]}` })));
+			if (c.snapshot && c.snapshot_ok === false) kids.push(note('OpenWrt\'s server doesn\'t build snapshots for this router model. Use Update firmware from a file with a firmware you built or downloaded.'));
+			if (c.not_yet) kids.push(note(`The stable release ${c.not_yet} doesn't support this router model yet.${c.snapshot ? ' That\'s why you run a snapshot.' : ''} You get an alert when a release does.`));
 			if (c.snapshot && c.newer_branch) kids.push(hint(`A stable release is older than the snapshot you run. Going back can need settings to be reset: turn off Keep settings if the router misbehaves afterwards.`));
-			if (!choices.length) kids.push(note(`OpenWrt ${c.current} is the newest version for this router.`, 'ok'));
+			if (!choices.length && !c.snapshot && !c.not_yet) kids.push(note(`OpenWrt ${c.current} is the newest version for this router.`, 'ok'));
 			for (const [v, label] of choices) {
 				const b = btn(label, () => busy(b, () => build(v)));
 				kids.push(h('div', { class: 'btn-row' }, b));
@@ -538,6 +541,20 @@ function openRestore() {
 			if (!f) throw new Error('Pick a backup file first');
 			if (!await confirm('Restore this backup?', 'Your current settings are replaced and the router restarts. With a full backup it then reinstalls your apps by itself and restarts once more.', 'Restore', true)) return;
 			await upload(f, '/tmp/backup.tar.gz');
+			/* from another model? Then its ports and WiFi chips aren't here, and the router could be out of reach */
+			const c = await App.call('home-ui', 'backup_fit', { action: 'check' });
+			if (c && c.error) throw new Error(c.error);
+			if (c && c.same === false) {
+				const how = await App.choose('This backup is from another router', h('div',
+					hint(`${c.from && c.from !== c.here ? `It was made on ${c.from}, and this is ${c.here}. ` : ''}${c.wifi ? 'Its WiFi chips aren\'t in this router. ' : ''}${c.ports ? `It uses ports this router doesn't have: ${c.ports}. ` : ''}Restored as it is, WiFi or the network sockets may not work.`),
+					hint('“Make it fit” brings over your WiFi names and passwords, devices, rules and apps, and keeps this router\'s own ports, radios and lights.')), [['fit', 'Make it fit'], ['as', 'Restore as it is', 'secondary']]);
+				if (!how) return;
+				if (how === 'fit') {
+					const x = await rpc('home-ui', 'backup_fit', { action: 'fit' });
+					if (!x || !x.ok) throw new Error((x && x.error) || 'The backup could not be changed');
+					if ((x.off || x.wifi) && !await confirm('Ready to restore', `${x.off ? `These connections are turned off, because their socket isn't here: ${x.off}. ` : ''}${x.wifi ? `No radio here for: ${x.wifi}.` : ''}`, 'Restore')) return;
+				}
+			}
 			const r = await rpc('file', 'exec', { command: '/sbin/sysupgrade', params: ['--restore-backup', '/tmp/backup.tar.gz'] });
 			if (r.code !== 0) throw new Error('The backup could not be restored: ' + (r.stderr || r.stdout || r.code));
 			rpc('system', 'reboot', {}, { allowFail: true }).catch(() => {});

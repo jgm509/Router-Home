@@ -64,9 +64,9 @@ const Agh = (() => {
 		page.append(backLink(), h('h1', { class: 'page-title' }, 'AdGuard Home'), body);
 		const info = await call('home-ui', 'agh', { action: 'info' });
 		if (!info || !info.installed) {
-			const b = btn('Install AdGuard Home', () => busy(b, () => install('adguardhome', () => App.route())), 'small');
+			const b = btn('Install AdGuard Home', () => busy(b, () => (async () => { if (await App.clashAsk('new', 'adguardhome', 'Install')) await install('adguardhome', () => App.route()); })()), 'small');
 			body.replaceChildren(note('AdGuard Home blocks ads, trackers and unwanted sites for every device at home.'), h('div', { class: 'btn-row' }, b),
-				hint('After installing, open its setup page (port 3000 on the router) once to create its user name and password, then come back here.'));
+				hint('After installing, you choose a user name and password here. Router Home then sets it up and tests every step.'));
 			return;
 		}
 		if (!info.curl) {
@@ -74,6 +74,7 @@ const Agh = (() => {
 			body.replaceChildren(note('Router Home needs the small “curl” tool to talk to AdGuard Home.'), h('div', { class: 'btn-row' }, b));
 			return;
 		}
+		if (!info.config) return setup(body);
 		if (!info.running) {
 			const b = btn('Start AdGuard Home', () => busy(b, async () => { await rpc('home-ui', 'restart_service', { name: 'adguardhome' }); await App.sleep(4000); App.route(); }), 'small');
 			body.replaceChildren(note('AdGuard Home is installed but not running. While it is stopped, name lookups may not work if dnsmasq was moved away from port 53.', 'warn'), h('div', { class: 'btn-row' }, b));
@@ -107,6 +108,31 @@ const Agh = (() => {
 		throw new Error('Still installing. Check again in a minute.');
 	}
 
+	/* the first setup: AdGuard Home starts on a port of its own, and only takes over when it finds website names */
+	function setup(body) {
+		const { h, field, input, password, btn, busy, note, hint, rpc, group, toast } = App;
+		const user = input({ autocomplete: 'username', value: 'admin' });
+		const [pw, peek] = password('', { autocomplete: 'new-password', minlength: 8 });
+		const go = btn('Set it up', () => busy(go, async () => {
+			if (!/^[A-Za-z0-9_.@-]{1,40}$/.test(user.value.trim())) throw new Error('Use letters and digits for the user name');
+			if (pw.value.length < 8) throw new Error('The password needs at least 8 characters');
+			toast('Setting up AdGuard Home…', { sticky: true });
+			let r = await rpc('home-ui', 'agh', { action: 'setup', user: user.value.trim(), pass: pw.value });
+			if (r && r.error) throw new Error(r.error);
+			for (let i = 0; i < 40; i++) { await App.sleep(2000); r = await App.call('home-ui', 'agh', { action: 'setup_status' }); if (r && (r.ok || r.error)) break; }
+			if (!r || !r.ok) throw new Error((r && r.error) || 'AdGuard Home didn\'t answer. Try again.');
+			toast('It runs. Now it takes over from dnsmasq…', { sticky: true });
+			const f = await Diag.runFix('dns_front:adguardhome');
+			if (f.ok === false) { toast(f.message, { bad: true, sticky: true }); return App.route(); }
+			/* names of devices at home still come from dnsmasq */
+			try { const i = await get('/control/dns_info'), ups = (i.upstream_dns || []).filter(u => !LOCAL_UP.includes(u)); await post('/control/dns_config', { upstream_dns: ups.concat(LOCAL_UP), local_ptr_upstreams: ['127.0.0.1:54'], use_private_ptr_resolvers: true }); } catch (e) { }
+			toast('AdGuard Home is on'); App.route();
+		}));
+		body.replaceChildren(note('AdGuard Home is installed. Choose a user name and password for it.'),
+			group(field('User name', user), field('Password', [pw, peek])), h('div', { class: 'actions' }, go),
+			hint('Nothing changes for your devices until AdGuard Home finds website names by itself. If a step fails, everything goes back.'));
+	}
+
 	function signIn(body, info, msg) {
 		const { h, field, input, password, btn, busy, note, hint, rpc, group } = App;
 		const user = input({ autocomplete: 'username', placeholder: 'admin' });
@@ -127,7 +153,7 @@ const Agh = (() => {
 	/* ---------- Overview ---------- */
 	async function overview(box, info) {
 		const { h, row, group, toggle, btn, busy, explain, hint, note, toast, uci, sectionTitle } = App;
-		const [st, stats, fw] = await Promise.all([get('/control/status'), get('/control/stats').catch(() => null), uci.load('firewall')]);
+		const [st, stats, fw, net] = await Promise.all([get('/control/status'), get('/control/stats').catch(() => null), uci.load('firewall'), uci.load('network')]);
 		const on = st.protection_enabled;
 		const prot = toggle(on, async e => {
 			const v = e.target.checked;
@@ -142,6 +168,7 @@ const Agh = (() => {
 		const pct = q ? Math.round(b * 1000 / q) / 10 : 0;
 		const top = (stats && stats.top_blocked_domains || []).slice(0, 8).map(o => { const [d, n] = Object.entries(o)[0] || []; return { d, n }; }).filter(x => x.d);
 		const forced = fw && Object.values(fw).some(s => s.home_ui_force_dns === '1' && s['.type'] === 'redirect' && s.enabled !== '0');
+		const zones = forceZones(fw || {}, net || {}), missing = forced ? zones.filter(z => !Object.values(fw).some(s => s.home_ui_force_dns === '1' && s['.type'] === 'redirect' && s.src === z)) : [];
 		const force = toggle(forced, async e => {
 			const v = e.target.checked;
 			try { await setForce(v); } catch (err) { e.target.checked = !v; toast(err.message, { bad: true }); }
@@ -149,7 +176,7 @@ const Agh = (() => {
 		box.replaceChildren(
 			group(
 				row({ icon: 'shield', label: 'Blocking', sub: on ? `On · AdGuard Home ${st.version || ''}` : (st.protection_disabled_until ? `Paused until ${new Date(st.protection_disabled_until).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}` : 'Off: nothing is blocked'), right: prot }),
-				row({ icon: 'lock', label: 'Every device uses AdGuard Home', sub: 'Catches devices with their own DNS settings', right: force })),
+				row({ icon: 'lock', label: 'Every device uses AdGuard Home', sub: missing.length ? `Not yet on: ${missing.join(', ')}. Turn it off and on again.` : `Catches devices with their own DNS settings${zones.length > 1 ? ', on ' + zones.join(', ') : ''}`, right: force })),
 			h('div', { class: 'btn-row' }, on ? pause : null),
 			h('h2', { class: 'section-title' }, h('span', 'Why a blocked site may still load', explain('Devices that go around AdGuard Home',
 				'Phones, browsers and some apps can use their own DNS: Android “Private DNS”, Chrome or Firefox “secure DNS”, iCloud Private Relay, VPN apps. Then they ask AdGuard Home first, get “blocked”, and ask their own DNS next: the site loads, just slower.',
@@ -167,13 +194,16 @@ const Agh = (() => {
 			h('div', { class: 'btn-row' }, btn('Sign out of AdGuard Home', async () => { await App.rpc('home-ui', 'agh', { action: 'logout' }); App.route(); }, 'small secondary')));
 	}
 
+	/* every network at home, guests and smart home too; not the internet side and not VPNs */
+	const forceZones = (fw, net) => App.uci.sections(fw, 'zone').filter(z => z.name && z.name !== 'wan' && z.masq !== '1' &&
+		[].concat(z.network || []).flatMap(n => String(n).split(/\s+/)).some(n => net[n] && net[n].proto === 'static')).map(z => z.name);
 	async function setForce(on) {
 		const { uci } = App;
 		const fw = await uci.load('firewall');
 		for (const s of Object.values(fw)) if (s.home_ui_force_dns === '1') await uci.remove('firewall', s['.name']);
-		if (on) {
-			await uci.add('firewall', 'redirect', { name: 'Every device uses AdGuard Home', src: 'lan', src_dport: '53', proto: ['tcp', 'udp'], target: 'DNAT', home_ui_force_dns: '1' });
-			await uci.add('firewall', 'rule', { name: 'Block encrypted DNS (DoT) going around AdGuard Home', src: 'lan', dest: 'wan', dest_port: '853', proto: ['tcp', 'udp'], target: 'REJECT', home_ui_force_dns: '1' });
+		if (on) for (const z of forceZones(fw, await uci.load('network'))) {
+			await uci.add('firewall', 'redirect', { name: 'Every device uses AdGuard Home', src: z, src_dport: '53', proto: ['tcp', 'udp'], target: 'DNAT', home_ui_force_dns: '1' });
+			await uci.add('firewall', 'rule', { name: 'Block encrypted DNS (DoT) going around AdGuard Home', src: z, dest: 'wan', dest_port: '853', proto: ['tcp', 'udp'], target: 'REJECT', home_ui_force_dns: '1' });
 		}
 		if (!await uci.apply(on ? 'Sending all DNS to AdGuard Home…' : 'Turning off…')) throw new Error('Not saved');
 	}

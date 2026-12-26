@@ -175,7 +175,7 @@ build() {	# destination restore dir
 		else basename "$s" >> "$WORK/r/services_off.txt"; fi
 	done
 
-	echo "$PM" > "$WORK/r/pm"
+	echo "$PM" > "$WORK/r/pm"; cat /tmp/sysinfo/board_name > "$WORK/r/board" 2>/dev/null
 	{ date; cat /proc/sys/kernel/hostname; [ -f /etc/openwrt_release ] && . /etc/openwrt_release; echo "$DISTRIB_DESCRIPTION"; } > "$WORK/r/created"
 	cp /usr/libexec/home-ui/restore-finish "$WORK/r/finish.sh"
 	chmod 755 "$WORK/r/finish.sh"

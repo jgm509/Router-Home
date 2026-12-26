@@ -3,6 +3,7 @@
 #   agh info                      JSON: installed, running, port, signed in, curl
 #   agh login <user> <password>   check and remember the AdGuard Home sign-in
 #   agh logout
+#   agh setup <user> <password>   the first setup, without its own setup page (answers on port 5335 until it is put in front)
 #   agh call <GET|POST|PUT> <path> [body file]
 #                                 prints {"status":<http code>,"data":<answer>}
 # The sign-in is kept in /etc/home-ui/agh.auth (readable by root only).
@@ -82,6 +83,21 @@ login)
 		000) echo '{"error":"AdGuard Home does not answer. Is it running?"}' ;;
 		*) printf '{"error":"AdGuard Home answered %s"}\n' "$code" ;;
 	esac
+	;;
+setup)
+	. /usr/share/home-ui/lib.sh
+	out() { printf '%s\n' "$1" > "$RUN/agh.json"; rm -f "$RUN/agh.body"; exit 0; }
+	have curl || out '{"error":"curl is needed"}'
+	[ "${#3}" -ge 8 ] || out '{"error":"The password needs at least 8 characters"}'
+	[ -n "$(yaml)" ] && out '{"error":"AdGuard Home is set up already. Sign in instead."}'
+	for s in adguardhome AdGuardHome; do svc $s enable; [ -n "$(agh_pid)" ] || svc $s start; done
+	n=0; until [ "$(curl -s -m 3 -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/control/install/get_addresses)" = 200 ]; do n=$((n + 2)); [ $n -lt 40 ] || out '{"error":"AdGuard Home does not answer on port 3000. Is another program there?"}'; sleep 2; done
+	printf '{"web":{"ip":"0.0.0.0","port":3000},"dns":{"ip":"0.0.0.0","port":5335},"username":"%s","password":"%s"}' "$(esc "$2")" "$(esc "$3")" > "$RUN/agh.body"
+	c="$(curl -s -m 25 -o "$RUN/agh.out" -w '%{http_code}' -H 'Content-Type: application/json' --data-binary "@$RUN/agh.body" http://127.0.0.1:3000/control/install/configure)"
+	rm -f "$RUN/agh.body"
+	[ "$c" = 200 ] || out "{\"error\":\"AdGuard Home said: $(esc "$(head -c 200 "$RUN/agh.out" 2>/dev/null)") ($c)\"}"
+	sleep 3; printf '%s\n%s\n' "$2" "$3" > "$AUTH"; chmod 600 "$AUTH"
+	out '{"ok":true}'
 	;;
 logout) rm -f "$AUTH"; echo '{"ok":true}' ;;
 call)

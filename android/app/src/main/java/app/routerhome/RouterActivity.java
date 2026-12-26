@@ -6,14 +6,17 @@ import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Intent;
 import android.net.Uri;
+import android.net.http.SslError;
 import android.os.Bundle;
 import android.provider.MediaStore;
 import android.util.Base64;
 import android.webkit.JavascriptInterface;
+import android.webkit.SslErrorHandler;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
+import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.Toast;
@@ -33,7 +36,8 @@ import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 
 /**
- * One router's Router Home (http://<router>/home/). With a saved password the
+ * One router's Router Home (https://<router>/home/, or http when the router has no
+ * certificate). With a saved password the
  * app signs in first and hands the session to the page, so the sign-in screen
  * is skipped.
  */
@@ -43,7 +47,11 @@ public class RouterActivity extends Activity {
 
 	private WebView web;
 	private Routers store;
+	private boolean asked;
 	private String id, name, addr, user, home;
+	/** The router's certificate; null: plain http. */
+	private volatile String cert;
+	private int turn;
 	private ValueCallback<Uri[]> upload;
 	private ScriptHandler pageScript;
 	private boolean clearHistory;
@@ -59,7 +67,6 @@ public class RouterActivity extends Activity {
 		name = r.optString("name");
 		addr = r.optString("addr");
 		user = r.optString("user", "root");
-		home = "http://" + addr + "/home/";
 		setTitle(name);
 		net = new HomeNet(this, addr);	// stay on the router's WiFi, also when it has no internet
 
@@ -89,7 +96,54 @@ public class RouterActivity extends Activity {
 	private final String key = java.util.UUID.randomUUID().toString();
 	private volatile boolean warned;
 
+	private String base() {
+		return (cert == null ? "http://" : "https://") + addr;
+	}
+
+	/** Finds out how this router is reached first: with its certificate, or without one. */
 	private void signInAndLoad() {
+		final int t = ++turn;
+		new Thread(() -> {
+			String saved = store.cert(id), host = Routers.host(addr);
+			boolean port = !addr.equalsIgnoreCase(host) && !addr.endsWith("]");	// an address with a port of its own: as typed
+			String seen = port ? null : Secure.look(host.replace("[", "").replace("]", ""), 2500);
+			String plain = seen != null && seen.equals(saved) ? "" : Probe.idAt("http://" + addr);
+			// port 443 may belong to something else: it has to be the same Router Home
+			boolean same = seen != null && saved == null && isHome("https://" + addr, plain);
+			runOnUiThread(() -> {
+				if (isDestroyed() || t != turn) return;
+				if (seen != null && seen.equals(saved)) open(saved);
+				else if (saved == null) {
+					if (same) store.setCert(id, seen);
+					open(same ? seen : null);
+				} else if (seen != null) changed(seen, "This router shows another certificate than before",
+						"That is normal after a new firmware or a factory reset. If you did neither, someone else may be answering in its place: then don't go on.", "Trust it");
+				else if (plain != null) changed(null, "The safe connection is gone",
+						name + " answers, but no longer over HTTPS. That is normal after a factory reset, or when HTTPS was turned off. Without it, your password travels readable over this WiFi.", "Open without");
+				else open(saved);	// it doesn't answer at all: the offline page says why
+			});
+		}).start();
+	}
+
+	/** Is Router Home there too? "plain" is what the same address says over http. */
+	private static boolean isHome(String base, String plain) {
+		String s = Probe.idAt(base);
+		return s != null && !s.isEmpty() && (plain == null || plain.isEmpty() || plain.equals(s));
+	}
+
+	private void changed(String fp, String title, String text, String yes) {
+		new Sheet(this, title, text).show(yes, true, "Go back", ok -> {
+			if (!ok) { finish(); return; }
+			store.setCert(id, fp);
+			open(fp);
+		});
+	}
+
+	private void open(String fp) {
+		cert = fp;
+		home = base() + "/home/";
+		// links to things at home that only speak http still open
+		web.getSettings().setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
 		pageScripts();
 		load();
 	}
@@ -105,7 +159,6 @@ public class RouterActivity extends Activity {
 			store.save(r);
 			name = r.optString("name");
 			addr = a;
-			home = "http://" + addr + "/home/";
 			setTitle(name);
 			net.close();
 			net = new HomeNet(this, addr);
@@ -129,7 +182,8 @@ public class RouterActivity extends Activity {
 			body.put("id", 1);
 			body.put("method", "call");
 			body.put("params", new JSONArray().put(sid).put(object).put(method).put(args));
-			c = (HttpURLConnection) new URL("http://" + addr + "/ubus").openConnection();
+			c = (HttpURLConnection) new URL(base() + "/ubus").openConnection();
+			Secure.pin(c, cert);
 			c.setConnectTimeout(4000);
 			c.setReadTimeout(8000);
 			c.setDoOutput(true);
@@ -195,6 +249,9 @@ public class RouterActivity extends Activity {
 		String k = Web.js(key);
 		String js = "(function(){var K=" + k + ",p=location.pathname;if(!window.RouterHomeApp)return;"
 				+ "if(p.indexOf('/home')===0){" + SIGNOUT_HOOK
+				// http and https pages don't share their storage: the colors come along
+				+ "try{if(localStorage.getItem('home-theme')===null)localStorage.setItem('home-theme'," + Web.js(Theme.mode(this)) + ");"
+				+ "if(localStorage.getItem('home-accent')===null)localStorage.setItem('home-accent'," + Web.js(Theme.accent(this)) + ")}catch(e){}"
 				+ "try{var s=RouterHomeApp.session(K,sessionStorage.getItem('home-sid')||'');if(s)sessionStorage.setItem('home-sid',s)}catch(e){}"
 				+ "}else if(p.indexOf('/cgi-bin/luci')===0){"
 				+ "try{if(/\\/logout/.test(p)){sessionStorage.setItem('app-luci-out','1');return}}catch(e){}"
@@ -207,7 +264,7 @@ public class RouterActivity extends Activity {
 				+ "f.value=c.pw;(f.form||document.forms[0]).submit()}catch(e){}})}"
 				+ "})();";
 		try {
-			pageScript = WebViewCompat.addDocumentStartJavaScript(web, js, Collections.singleton("http://" + addr));
+			pageScript = WebViewCompat.addDocumentStartJavaScript(web, js, Collections.singleton(base()));
 		} catch (IllegalArgumentException e) {
 			pageScript = null;	// an address the origin rules don't accept: sign in by hand
 		}
@@ -232,6 +289,21 @@ public class RouterActivity extends Activity {
 		web.evaluateJavascript(Theme.READ, v -> {
 			if (Theme.save(this, v)) Web.retheme(this, web);
 		});
+	}
+
+	/** Two saved routers share this address, and this one is known as the other. Asked once each time the screen opens. */
+	private void whichOne(String other, String tag) {
+		JSONObject a = store.get(id), b = store.get(other);
+		if (asked || a == null || b == null) return;
+		asked = true;
+		String me = a.optString("name"), it = b.optString("name");
+		new Sheet(this, "Which router is this?", "You opened " + me + ", but the app knows the router that answers here as " + it + ". Both have the same address.")
+				.show("It's " + me, false, "It's " + it, yes -> {
+					if (!yes) return;
+					store.setTag(other, null);
+					store.setTag(id, tag);
+					Alerts.offer(this, store, id, false, this::phonesChanged);
+				});
 	}
 
 	private void phonesChanged() {
@@ -259,6 +331,14 @@ public class RouterActivity extends Activity {
 		public void onReceivedError(WebView v, WebResourceRequest req, WebResourceError err) {
 			if (!req.isForMainFrame() || "file".equals(req.getUrl().getScheme())) return;
 			v.loadUrl(OFFLINE + "#" + Uri.encode(name + "\n" + addr));
+		}
+
+		/** Only this router's own certificate, never "go on anyway". */
+		@Override
+		public void onReceivedSslError(WebView v, SslErrorHandler h, SslError e) {
+			String fp = cert;
+			if (fp != null && fp.equals(Secure.fingerprint(e.getCertificate()))) h.proceed();
+			else h.cancel();
 		}
 
 		@Override
@@ -422,8 +502,14 @@ public class RouterActivity extends Activity {
 		/** Router Home is open and signed in: ask once whether this phone should get alerts. */
 		@JavascriptInterface
 		public void offerAlerts() {
-			new Thread(() -> Probe.learn(RouterActivity.this, store, id)).start();
-			runOnUiThread(() -> Alerts.offer(RouterActivity.this, store, id, false, RouterActivity.this::phonesChanged));
+			new Thread(() -> {
+				String[] other = Probe.learn(RouterActivity.this, store, id);
+				runOnUiThread(() -> {
+					if (isDestroyed()) return;
+					if (other != null) whichOne(other[0], other[1]);
+					else Alerts.offer(RouterActivity.this, store, id, false, RouterActivity.this::phonesChanged);
+				});
+			}).start();
 		}
 
 		/** The button on Router Home's Alerts page. */

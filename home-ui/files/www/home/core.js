@@ -370,6 +370,8 @@ const App = (() => {
 		svg.setAttribute('stroke-linecap', 'round');
 		svg.setAttribute('stroke-linejoin', 'round');
 		svg.setAttribute('aria-hidden', 'true');
+		/* a size of its own, so an icon can never fill the page; app.css may choose another one */
+		svg.setAttribute('width', '20'); svg.setAttribute('height', '20');
 		if (cls) svg.setAttribute('class', cls);
 		const p = document.createElementNS('http://www.w3.org/2000/svg', 'path');
 		p.setAttribute('d', ICONS[name] || ICONS.box);
@@ -551,6 +553,13 @@ const App = (() => {
 	}
 
 	/* one line of text to type, instead of the browser's own box. Resolves to the text, or null. */
+	/* a few big choices, one under the other: options are [value, label, button class]; resolves to a value or null */
+	function choose(title, content, options) {
+		return new Promise(resolve => {
+			let out = null;
+			sheet(title, close => h('div', content, h('div', { class: 'choices' }, ...options.map(o => btn(o[1], () => { out = o[0]; close(); }, o[2] || '')))), { onClose: () => resolve(out) });
+		});
+	}
 	function ask(title, label, okLabel, o) {
 		return new Promise(resolve => {
 			let out = null;
@@ -933,7 +942,10 @@ const App = (() => {
 	];
 	const PAGES = [
 		['Connection check', 'Why the internet is down', 'network/check', 'refresh', 'fix', 'diagnose offline fix broken outage go back working settings undo'],
+		['Clashing apps', 'Two apps, one job', 'network/clashes', 'services', 'fix expert', 'conflict clash port 53 dns adblock vpn leftovers duplicate'],
 		['Speed to the router', 'Find weak WiFi spots', 'plus/lanspeed', 'gauge', 'fix nets', 'speed test lan slow wifi'],
+		['Line quality', 'Where the trouble starts', 'plus/line', 'chart', 'fix internet', 'latency loss ping graph packet lag gaming provider modem'],
+		['My setup', 'One picture of it all', 'plus/setup', 'interfaces', 'fix', 'map diagram drawing overview topology health monthly'],
 		['Network tools', 'Ping, speed test, lookups', 'more/tools', 'tools', 'fix', 'traceroute dns arp routes speedtest'],
 		['System log', 'Messages from the router', 'system/log', 'log', 'fix expert', 'logs errors messages'],
 		['People', 'Pause a whole person', 'network/people', 'user', 'family', 'kids family parental bedtime pause'],
@@ -975,7 +987,9 @@ const App = (() => {
 		['Clients', 'Every device', 'devices', 'devices', '', 'devices pause rename wake phone'],
 		['Dashboard', 'Everything at a glance', 'home', 'dashboard', '', 'home overview status']
 	];
-	const pages = () => PAGES.filter(p => !p[6] || p[6]());
+	/* on an access point another router does these */
+	const NOT_ON_AP = ['network/firewall', 'network/qos', 'network/ddns', 'plus/wan2', 'plus/geo', 'plus/screentime', 'network/people', 'network/lans', 'plus/line'];
+	const pages = () => PAGES.filter(p => (!p[6] || p[6]()) && !(info.ap && NOT_ON_AP.includes(p[2])));
 	const pagesIn = g => pages().filter(p => p[4].split(' ').includes(g));
 	const pageRow = (p, then) => row({ icon: p[3], label: p[0], sub: p[1] || null, onClick: () => { then && then(); go(p[2]); } });
 	/* every word has to be somewhere; pages with the word in their name come first */
@@ -985,6 +999,50 @@ const App = (() => {
 		return pages().map(p => { const name = p[0].toLowerCase(), all = `${name} ${p[1]} ${p[5]}`.toLowerCase();
 			return [p, w.every(x => all.includes(x)) ? (name.startsWith(w[0]) ? 3 : w.some(x => name.includes(x)) ? 2 : 1) : 0]; })
 			.filter(x => x[1]).sort((a, b) => b[1] - a[1]).map(x => x[0]).slice(0, 8);
+	}
+	/* ---------- countries: every one OpenWrt knows, by name, with a search field ---------- */
+	const CC = 'ADAEAFAGAIALAMANAOAQARASATAUAWAXAZBABBBDBEBFBGBHBIBJBLBMBNBOBRBSBTBVBWBYBZCACCCDCFCGCHCICKCLCMCNCOCRCUCVCXCYCZDEDJDKDMDODZECEEEGEHERESETFIFJFKFMFOFRGAGBGDGEGFGGGHGIGLGMGNGPGQGRGSGTGUGWGYHKHMHNHRHTHUIDIEILIMINIOIQIRISITJEJMJOJPKEKGKHKIKMKNKPKRKWKYKZLALBLCLILKLRLSLTLULVLYMAMCMDMEMFMGMHMKMLMMMNMOMPMQMRMSMTMUMVMWMXMYMZNANCNENFNGNINLNONPNRNUNZOMPAPEPFPGPHPKPLPMPNPRPSPTPWPYQARERORSRURWSASBSCSDSESGSHSISJSKSLSMSNSOSRSTSVSYSZTCTDTFTGTHTJTKTLTMTNTOTRTTTVTWTZUAUGUMUSUYUZVAVCVEVGVIVNVUWFWSYEYTZAZMZW'.match(/../g);
+	const regionNames = (() => { try { return new Intl.DisplayNames(['en'], { type: 'region' }); } catch (e) { return null; } })();
+	const countryName = c => { try { return (regionNames && regionNames.of(c)) || c; } catch (e) { return c; } };
+	const flagOf = c => /^[A-Z]{2}$/.test(c) ? String.fromCodePoint(...[...c].map(x => 0x1F1A5 + x.charCodeAt(0))) + ' ' : '';
+	/* resolves to the two letters, or null when closed */
+	function pickCountry(title, current, o) {
+		return new Promise(resolve => {
+			let got = null;
+			const all = CC.map(c => [c, countryName(c)]).sort((a, b) => a[1].localeCompare(b[1]));
+			const plain = s => s.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+			sheet(title, close => {
+				const one = c => row({ label: flagOf(c) + countryName(c), right: c === current ? h('span', { class: 'picked' }, icon('check')) : h('span', { class: 'value' }, c), onClick: () => { got = c; close(); } });
+				const q = h('input', { class: 'search', type: 'search', placeholder: 'Search country', 'aria-label': 'Search country' });
+				const list = h('div');
+				const draw = () => {
+					const t = plain(q.value.trim()), hits = t ? all.filter(x => plain(x[1]).includes(t) || x[0].toLowerCase() === t) : all;
+					list.replaceChildren(...[current && !t ? [sectionTitle('Chosen now'), group(one(current)), sectionTitle('All countries')] : null, hits.length ? group(...hits.map(x => one(x[0]))) : noHit()].flat().filter(Boolean));
+				};
+				q.oninput = draw; draw();
+				return h('div', o && o.hint ? hint(o.hint) : null, q, list);
+			}, { onClose: () => resolve(got) });
+		});
+	}
+	/* before an app is installed ('new') or turned on ('turn'): does another one do that job already? true = go on */
+	async function clashAsk(action, name, verb) {
+		const r = await call('home-ui', 'clash', { action, text: name }).catch(() => null), l = (r && r.ask) || [];
+		if (!l.length) return true;
+		return new Promise(resolve => {
+			let ok = false;
+			const own = l.some(x => x.job === 'dns' && x.others === 'dnsmasq');
+			sheet(`${r.name || name} gets in the way`, close => h('div',
+				h('div', { class: 'group' }, ...l.map(x => h('div', { class: 'row' }, h('span', { class: 'main' }, h('div', { class: 'label' }, `${x.others}: ${x.what.charAt(0).toLowerCase() + x.what.slice(1)}`), h('div', { class: 'sub' }, x.why))))),
+				hint(own ? 'They can work together, one behind the other. “Clashing apps” sets that up with one tap afterwards.' : 'You can choose which one to keep under “Clashing apps”.'),
+				h('div', { class: 'actions' }, btn('Cancel', close, 'secondary'), btn(verb || 'Go on', () => { ok = true; close(); }))), { onClose: () => resolve(ok) });
+		});
+	}
+	/* a form field that holds a country: .value is the two letters */
+	function countryBtn(title, value, o) {
+		const b = h('button', { type: 'button', class: 'btn small outline', onclick: async () => { const c = await pickCountry(title, b.value, o); if (c) { b.value = c; draw(); } } });
+		const draw = () => { b.textContent = b.value ? flagOf(b.value) + countryName(b.value) : 'Choose'; };
+		b.value = (value || '').toUpperCase(); draw();
+		return b;
 	}
 	const noHit = () => h('div', { class: 'group' }, h('div', { class: 'empty' }, 'Nothing found. Try one word, like “password” or “guest”.'));
 	/* the pages someone really uses, newest first (kept in this browser only) */
@@ -1112,7 +1170,7 @@ const App = (() => {
 
 	return {
 		start, rpc, call, uci, h, $, icon, row, group, sectionTitle, explain, hint, note, field, filePick, input, password, select, toggle, seg, btn, busy,
-		toast, sheet, confirm: confirmBox, ask, qrSvg, fmt, register, every, go, route, info, sleep, logout, RpcError, pwa, setBadge, backTo, GROUPS, pagesIn, pageRow, findPages, noHit, recent, openQuick, openSearch, restartWait, reachable, follow, seek,
+		toast, sheet, confirm: confirmBox, ask, choose, qrSvg, fmt, register, every, go, route, info, sleep, logout, RpcError, pwa, setBadge, backTo, GROUPS, pagesIn, pageRow, findPages, noHit, countryName, flagOf, pickCountry, countryBtn, clashAsk, recent, openQuick, openSearch, restartWait, reachable, follow, seek,
 		get sid() { return sid; }
 	};
 })();

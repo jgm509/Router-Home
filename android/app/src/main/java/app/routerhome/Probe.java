@@ -56,6 +56,17 @@ final class Probe {
 			h.setUseCaches(false);
 			h.setInstanceFollowRedirects(false);
 			int code = h.getResponseCode();
+			String to = h.getHeaderField("Location");
+			if (code >= 301 && code <= 308 && to != null && to.startsWith("https://") && url.endsWith("/id.txt")) {
+				// a router that only speaks HTTPS: its name file isn't a secret
+				h.disconnect();
+				h = (HttpURLConnection) n.openConnection(new URL("https" + url.substring(4)));
+				Secure.any(h);
+				h.setConnectTimeout(2500);
+				h.setReadTimeout(2500);
+				h.setUseCaches(false);
+				code = h.getResponseCode();
+			}
 			byte[] b = new byte[64];
 			int len = 0;
 			if (code == 200) try (InputStream in = h.getInputStream()) {
@@ -68,6 +79,31 @@ final class Probe {
 			return new Object[] { m.contains("ECONNREFUSED") || m.contains("refused") ? 0 : -1, "" };
 		} catch (IOException e) {
 			return new Object[] { -1, "" };
+		} finally {
+			if (h != null) h.disconnect();
+		}
+	}
+
+	/** Router Home's name file at this address over the network in use: the name, "" when it's another page, null: no answer. */
+	static String idAt(String base) {
+		HttpURLConnection h = null;
+		try {
+			h = (HttpURLConnection) new URL(base + "/home/id.txt").openConnection();
+			Secure.any(h);
+			h.setConnectTimeout(2500);
+			h.setReadTimeout(2500);
+			h.setUseCaches(false);
+			h.setInstanceFollowRedirects(false);
+			if (h.getResponseCode() != 200) return "";
+			byte[] b = new byte[64];
+			int len = 0, k;
+			try (InputStream in = h.getInputStream()) {
+				while (len < b.length && (k = in.read(b, len, b.length - len)) > 0) len += k;
+			}
+			String s = new String(b, 0, len, StandardCharsets.UTF_8).trim();
+			return isTag(s) ? s : "";
+		} catch (IOException | RuntimeException e) {
+			return null;
 		} finally {
 			if (h != null) h.disconnect();
 		}
@@ -93,7 +129,18 @@ final class Probe {
 			int code = (Integer) a[0];
 			String tag = (String) a[1];
 			if (code > 0) {
-				if (known != null && known.equals(tag)) return "on";
+				if (known != null && known.equals(tag)) {
+					// two entries at one address with the same name: one was opened while the other router was on
+					String t = twin(store, id, r.optString("addr"), tag);
+					if (t == null) return "on";
+					boolean mine = Alerts.on(c, id), theirs = Alerts.on(c, t);
+					if (mine == theirs) { store.setTag(id, null); store.setTag(t, null); found = "unsure"; continue; }
+					// the alerts were set up on the real one
+					if (mine) { store.setTag(t, null); return "on"; }
+					store.setTag(id, null);
+					found = "other";
+					continue;
+				}
 				if (known != null && isTag(tag)) { found = "other"; continue; }
 				String who = shared(store, id, r.optString("addr"), tag);
 				if (who.equals("on")) return "on";
@@ -110,21 +157,43 @@ final class Probe {
 		for (int i = 0; i < a.length(); i++) {
 			JSONObject o = a.optJSONObject(i);
 			if (o == null || o.optString("id").equals(id)) continue;
+			// the same router saved twice with different addresses, at home and over a VPN, is fine
+			if (!o.optString("addr").equalsIgnoreCase(addr)) continue;
 			if (isTag(tag) && tag.equals(store.tag(o.optString("id")))) return "other";
-			twin |= o.optString("addr").equalsIgnoreCase(addr);
+			twin = true;
 		}
 		return twin ? "unsure" : "on";
 	}
 
-	/** Remembers which router this is, once the app has signed in to it. */
-	static void learn(Context c, Routers store, String id) {
+	/** Another saved router with this address that is known by this name; null when there is none. */
+	private static String twin(Routers store, String id, String addr, String tag) {
+		JSONArray a = store.all();
+		for (int i = 0; i < a.length(); i++) {
+			JSONObject o = a.optJSONObject(i);
+			if (o != null && !o.optString("id").equals(id) && o.optString("addr").equalsIgnoreCase(addr) && tag.equals(store.tag(o.optString("id"))))
+				return o.optString("id");
+		}
+		return null;
+	}
+
+	/**
+	 * Remembers which router this is, once the app has signed in to it. When it is
+	 * already known as another saved one: {that one's id, the name}, to ask about.
+	 */
+	static String[] learn(Context c, Routers store, String id) {
 		JSONObject r = store.get(id);
-		if (r == null) return;
+		if (r == null) return null;
 		for (Network n : networks(c)) {
 			Object[] a = get(n, "http://" + r.optString("addr") + "/home/id.txt");
-			if ((Integer) a[0] == 200 && isTag((String) a[1])) { store.setTag(id, (String) a[1]); return; }
-			if ((Integer) a[0] > 0) return;
+			if ((Integer) a[0] == 200 && isTag((String) a[1])) {
+				String tag = (String) a[1], t = twin(store, id, r.optString("addr"), tag);
+				if (t != null) return new String[] { t, tag };
+				store.setTag(id, tag);
+				return null;
+			}
+			if ((Integer) a[0] > 0) return null;
 		}
+		return null;
 	}
 
 	/* ---------------- phone, WiFi or line? ---------------- */

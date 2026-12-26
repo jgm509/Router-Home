@@ -1,0 +1,61 @@
+#!/bin/sh
+# Router Home: switches that act by themselves. Called by the guard every 30 s with the state of the internet.
+#   autoswitch tick <online|nodns|portal|offline>
+#   backup DNS      home-ui.main.dns_backup=1: the chosen servers stopped answering while the line works? Public ones
+#                   help out until the chosen ones answer again. Only in memory: the settings stay as they are.
+#   exit node       home-ui.main.ts_exit=<address>: the exit node went offline? Go on without it, and use it again later.
+. /usr/share/home-ui/lib.sh
+JOBS=${JOBS:-/usr/libexec/home-ui}
+B="${RUN:?}/dns.backup"
+say() { logger -t home-ui "$1: $2"; [ "$(uci -q get home-ui.alerts.internet)" != 0 ] && "$JOBS/plus" tell "$1" "$2" "$3" >/dev/null 2>&1; }
+confdir() { local f d; for f in ${DMCONF:-/var/etc/dnsmasq.conf.*}; do [ -f "$f" ] || continue; d="$(sed -n 's/^conf-dir=\([^,]*\).*/\1/p' "$f" | head -n1)"; [ -n "$d" ] && { echo "$d"; return; }; done; }
+own_servers() {	# what dnsmasq normally asks
+	local dm s; dm="$(uci -q show dhcp | sed -n "s/^dhcp\.\([^.=]*\)=dnsmasq$/\1/p" | head -n1)"
+	for s in $(uci -q get "dhcp.$dm.server"); do case "$s" in /*|*:*) ;; *) echo "$s" ;; esac; done
+	[ "$(uci -q get "dhcp.$dm.noresolv")" = 1 ] || sed -n 's/^nameserver \([0-9.]*\)$/\1/p' "${RESAUTO:-/tmp/resolv.conf.d/resolv.conf.auto}" 2>/dev/null
+}
+any_own() { local s; for s in $(own_servers | head -n 6); do case "$s" in *#*) dns_ask "${s%%#*}" "${s##*#}" ;; *) dns_ask "$s" ;; esac && return 0; done; return 1; }
+
+dns_tick() {
+	local d s g=""
+	if [ -f "$B" ]; then
+		if [ "$(uci -q get home-ui.main.dns_backup)" = 1 ]; then
+			[ -n "$(find "$B" -mmin -2 2>/dev/null)" ] && return
+			any_own || { touch "$B"; return; }
+		fi
+		d="$(sed -n 1p "$B")"; [ -n "$d" ] && rm -f "$d/home-ui-backup.conf"
+		rm -f "$B"; svc dnsmasq restart; say "Your DNS works again" "Website names go through your own DNS servers again." network/dns; return
+	fi
+	[ "$1" = nodns ] && [ "$(uci -q get home-ui.main.dns_backup)" = 1 ] || { rm -f "$RUN/dns.miss"; return; }
+	# twice in a row, and dnsmasq itself is fine: then it's the servers
+	[ -f "$RUN/dns.miss" ] || { : > "$RUN/dns.miss"; return; }
+	[ "$(port_owner 53 udp)" = dnsmasq ] || return
+	any_own && return
+	for s in 1.1.1.1 9.9.9.9 8.8.8.8; do dns_ask $s && g="$g $s"; done
+	d="$(confdir)"; [ -n "$g" ] && [ -n "$d" ] && mkdir -p "$d" || return
+	for s in $g; do echo "server=$s"; done > "$d/home-ui-backup.conf"
+	echo "$d" > "$B"; echo "${g# }" >> "$B"; rm -f "$RUN/dns.miss"
+	svc dnsmasq restart; sleep 2
+	if dns_ask 127.0.0.1; then say "Your DNS servers stopped answering" "The router asks${g} for now, so websites keep working. It switches back by itself." network/dns
+	else rm -f "$d/home-ui-backup.conf" "$B"; svc dnsmasq restart; fi
+}
+
+ts_tick() {
+	local want now on f="$RUN/ts.lost"
+	want="$(uci -q get home-ui.main.ts_exit)"; [ -n "$want" ] && have tailscale || return
+	[ $(( $(cut -d. -f1 /proc/uptime) / 30 % 2 )) = 0 ] || return	# every other time is enough
+	t 5 tailscale status --json > "$RUN/ts.tick" 2>/dev/null; [ "$(jsonfilter -i "$RUN/ts.tick" -e '@.BackendState' 2>/dev/null)" = Running ] || return
+	now="$(jsonfilter -i "$RUN/ts.tick" -e '@.ExitNodeStatus.ID' 2>/dev/null)"
+	on="$(jsonfilter -i "$RUN/ts.tick" -e '@.Peer[@.ExitNodeOption=true].TailscaleIPs[0]' -e '@.Peer[@.ExitNodeOption=true].Online' 2>/dev/null | awk -v w="$want" '/\./ {a[++n] = $0; next} {b[++m] = $0} END {for (i = 1; i <= n; i++) if (a[i] == w) print b[i]}')"
+	if [ -n "$now" ]; then
+		if [ "$on" = true ] || [ -z "$on" ]; then rm -f "$f"; return; fi
+		echo x >> "$f"; [ "$(wc -l < "$f")" -ge 2 ] || return
+		t 10 tailscale set --exit-node= >/dev/null 2>&1 && { : > "$RUN/ts.off"; rm -f "$f"; say "The exit node is offline" "Your devices use your own internet line now. When the exit node is back, it is used again." network/vpn; }
+	elif [ "$on" = true ] && [ -f "$RUN/ts.off" ]; then
+		t 10 tailscale set --exit-node="$want" --exit-node-allow-lan-access=true >/dev/null 2>&1 && { rm -f "$RUN/ts.off"; say "The exit node is back" "Your internet traffic goes through it again." network/vpn; }
+	fi
+}
+case "$1" in
+tick) dns_tick "$2"; ts_tick ;;
+*) sed -n '2,7p' "$0"; exit 1 ;;
+esac

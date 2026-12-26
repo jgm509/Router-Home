@@ -38,6 +38,28 @@ const Net = (() => {
 			if (nets.includes(network)) await uci.set('firewall', z['.name'], { network: nets.filter(n => n !== network) });
 		}
 	}
+	/* Kill switch: the VPN gets a firewall zone of its own, and your networks may go there instead of to the internet
+	 * line. Nothing leaks when the VPN is down, because the way past it is closed (IPv4 and IPv6). */
+	async function killSwitch(n, on) {
+		const [fw, net] = await Promise.all([uci.load('firewall'), uci.load('network')]);
+		const fwds = uci.sections(fw, 'forwarding'), wan = uci.sections(fw, 'zone').find(z => z.name === 'wan');
+		if (!wan) throw new Error('This router has no “wan” zone in its firewall');
+		if (on) {
+			const zone = ('ks' + n).replace(/[^A-Za-z0-9_]/g, '').slice(0, 11), srcs = [...new Set(fwds.filter(f => f.dest === 'wan' && f.enabled !== '0' && f.src !== zone).map(f => f.src))];
+			const nets = [].concat(wan.network || []).join(' ').split(/\s+/).filter(x => x && x !== n);
+			await uci.set('firewall', wan['.name'], { network: nets });
+			const z = { name: zone, network: [n], input: 'REJECT', output: 'ACCEPT', forward: 'REJECT', masq: '1', mtu_fix: '1', home_ui_ks: n };
+			if ([].concat((net[n] || {}).addresses || []).join(' ').includes(':')) z.masq6 = '1';
+			await uci.add('firewall', 'zone', z);
+			for (const s of srcs) await uci.add('firewall', 'forwarding', { src: s, dest: zone, home_ui_ks: n });
+			for (const f of fwds) if (f.dest === 'wan' && f.enabled !== '0') await uci.set('firewall', f['.name'], { enabled: '0', home_ui_ks_off: n });
+		} else {
+			for (const f of fwds) { if (f.home_ui_ks === n) await uci.remove('firewall', f['.name']); else if (f.home_ui_ks_off === n) await uci.unset('firewall', f['.name'], ['enabled', 'home_ui_ks_off']); }
+			for (const z of uci.sections(fw, 'zone')) if (z.home_ui_ks === n) await uci.remove('firewall', z['.name']);
+			const nets = [].concat(wan.network || []).join(' ').split(/\s+/).filter(Boolean);
+			if (!nets.includes(n)) await uci.set('firewall', wan['.name'], { network: nets.concat(n) });
+		}
+	}
 	function freeName(netcfg, base) {
 		if (!netcfg[base]) return base;
 		for (let i = 2; ; i++) if (!netcfg[base + i]) return base + i;
@@ -133,7 +155,7 @@ const Net = (() => {
 		for (let i = 0; i < ups.length; i++) await uci.set('network', ups[i], { metric: String((i + 1) * 10) });
 	}
 
-	return { friendly, ipv4, addToZone, removeFromZones, freeName, lanSubnet, list, validIp, ip2n, n2ip, maskBits, bitsMask, range, cidr, overlap, addrsOf, isVpn,
+	return { friendly, ipv4, addToZone, removeFromZones, freeName, killSwitch, lanSubnet, list, validIp, ip2n, n2ip, maskBits, bitsMask, range, cidr, overlap, addrsOf, isVpn,
 		ranges, freeNet, lines, VPN_METRIC, vpnClash, roomForVpn };
 })();
 
@@ -146,6 +168,7 @@ App.register('network', {
 		if (sub === 'usage') return renderUsage(page);
 		if (sub === 'lans') return Lans.render(page);
 		if (sub === 'check') return Diag.render(page);
+		if (sub === 'clashes') return Diag.clashes(page);
 		if (sub === 'adguard') return Agh.render(page, args);
 		if (sub === 'firewall') return Firewall.render(page);
 		if (sub === 'security') return Firewall.renderSecurity(page);
@@ -158,7 +181,7 @@ App.register('network', {
 
 function backLink(label) {
 	const [bh, bl] = App.backTo('#/network', label || 'Interfaces');
-	return App.h('a', { href: bh, class: 'hint back-link', style: { display: 'inline-flex', alignItems: 'center', gap: '4px', margin: '0 0 4px', textDecoration: 'none', color: 'var(--accent)', fontWeight: 600 } }, App.icon('back'), bl);
+	return App.h('a', { href: bh, class: 'hint back-link' }, App.icon('back'), bl);
 }
 
 /* ======================= overview ======================= */
@@ -171,6 +194,7 @@ async function renderOverview(page) {
 		.concat(App.GROUPS.filter(g => ['internet', 'privacy', 'nets'].includes(g[0])).map(g => row({ icon: g[3], label: g[1], sub: g[2], href: '#/more/' + g[0] })));
 	page.append(
 		h('h1', { class: 'page-title' }, 'Interfaces'),
+		App.info.ap ? App.note(h('span', `This router works as an access point: the main router${App.info.ap_main ? ' (' : ''}`, App.info.ap_main ? h('a', { href: 'http://' + App.info.ap_main, target: '_blank', rel: 'noopener' }, App.info.ap_main) : '', `${App.info.ap_main ? ')' : ''} gives out addresses and does the firewall. Pages that only make sense there are hidden here.`)) : null,
 		sectionTitle(['Connections', App.explain('Connections', 'The connection marked “In use” carries your traffic. Another one takes over when that connection drops (cable out, modem off).', 'To also switch when your provider fails while the cable is fine, turn on More → Internet → Two internet lines.')], h('a', { class: 'link', href: '#', onclick: e => { e.preventDefault(); openAddConnection(load); } }, 'Add connection')),
 		conns,
 		sectionTitle('Settings'),
@@ -1019,7 +1043,7 @@ const DNS_PRESETS = [
 async function renderDns(page) {
 	const { h, row, group, sectionTitle, hint, note, btn, busy, uci, input, field, info } = App;
 	const dhcp = await uci.load('dhcp');
-	const dm = uci.sections(dhcp, 'dnsmasq')[0];
+	let dm = uci.sections(dhcp, 'dnsmasq')[0];
 	if (!dm) { page.append(backLink(), h('h1', { class: 'page-title' }, 'DNS'), note('The DNS service (dnsmasq) isn\'t set up on this router.', 'warn')); return; }
 	const servers = [].concat(dm.server || []).filter(s => !s.startsWith('/'));
 	const current = dm.noresolv === '1' && servers.length
@@ -1039,6 +1063,20 @@ async function renderDns(page) {
 			list = custom.value.trim().split(/[\s,]+/).filter(Boolean);
 			if (!list.length || !list.every(x => /^[0-9a-fA-F.:#]+$/.test(x))) throw new Error('Enter one or more server addresses separated by spaces');
 		} else if (choice !== 'isp') list = DNS_PRESETS.find(p => p[0] === choice)[3];
+		/* ask them something first */
+		const four = list.filter(x => !x.includes(':'));
+		if (list.length) {
+			const r = await App.call('home-ui', 'try', { kind: 'dns', text: (four.length ? four : list).slice(0, 8).join(' ') }).catch(() => null);
+			if (r && r.ok === '') { if (!await App.confirm('These servers don\'t answer', 'With them, your devices would find no websites. Nothing is saved yet.', 'Save anyway', true)) return; }
+			else if (r && r.bad && choice === 'custom' && !await App.confirm('One of them doesn\'t answer', `No answer from ${r.bad.split(' ').join(', ')}. The others work.`, 'Save anyway')) return;
+		}
+		/* an encrypted DNS app writes its own servers here, and puts the old ones back when it stops: stop it first */
+		for (const a of up.filter(x => x.off)) {
+			if (!await App.confirm(`Turn off ${a.name}?`, 'It chooses the DNS servers itself and would overwrite your choice.', 'Turn off')) return;
+			const r = await Diag.runFix('app_off:' + a.id);
+			if (r && r.ok === false) throw new Error(r.message);
+			dm = uci.sections(await uci.load('dhcp'), 'dnsmasq')[0];
+		}
 		const keep = [].concat(dm.server || []).filter(s => s.startsWith('/'));
 		if (list.length) await uci.set('dhcp', dm['.name'], { server: keep.concat(list), noresolv: '1' });
 		else {
@@ -1050,6 +1088,18 @@ async function renderDns(page) {
 		}
 		await uci.apply();
 	}));
+	const hu = (await uci.load('home-ui').catch(() => ({}))) || {};
+	const backup = App.toggle((hu.main || {}).dns_backup === '1', async e => {
+		if (!hu.main) await uci.add('home-ui', 'home-ui', {}, 'main'), hu.main = {};
+		await uci.set('home-ui', 'main', { dns_backup: e.target.checked ? '1' : '0' });
+		await App.rpc('uci', 'commit', { config: 'home-ui' }); App.toast('Saved');
+	}, 'Backup DNS');
+	const upBox = h('div');
+	let up = [];
+	App.call('home-ui', 'clash', { action: 'list' }).then(r => {
+		const j = (r && r.jobs || []).find(x => x.id === 'dnsup'); up = j ? j.apps : [];
+		if (up.length) upBox.replaceChildren(note(`${up.map(a => a.name).join(' and ')} chooses the DNS servers now. If you save another choice here, it is turned off first.`));
+	}).catch(() => { });
 	page.append(backLink(), h('h1', { class: 'page-title' }, 'DNS'),
 		hint('DNS turns website names into addresses. The router answers for every device at home, so a change here applies to all of them.'),
 		sectionTitle(['Who answers', App.explain('DNS servers',
@@ -1058,8 +1108,9 @@ async function renderDns(page) {
 				{ rec: 'Cloudflare (1.1.1.1) or Quad9 (9.9.9.9, also blocks known dangerous sites). With AdGuard Home, leave this alone.' })]),
 		h('div', { class: 'group' }, radios, customField),
 		info.adguard ? note(h('span', 'AdGuard Home answers name lookups on this router. Set its servers in ', h('a', { href: '#/network/adguard/settings' }, 'AdGuard Home → Settings'), '.')) : null,
-		info.doh ? note('Encrypted DNS (https-dns-proxy) is installed. It is managed in the advanced settings and may override this choice.') : null,
+		upBox,
 		h('div', { class: 'btn-row' }, save),
+		info.adguard ? null : group(row({ icon: 'refresh', label: 'Backup when they stop answering', sub: 'Public servers (1.1.1.1, 9.9.9.9) help out until yours work again', right: backup })),
 		sectionTitle('Device names'),
 		hint('Devices you name on the Devices page can be reached by name, for example printer.lan.'));
 }
@@ -1142,7 +1193,7 @@ async function renderVpn(page) {
 		const dump = parseWg(st && st.dump);
 		/* tunnels managed by burrow are shown in the VPN services section */
 		const managed = new Set(info.burrow ? Burrow.managedInterfaces(pvcfg) : []);
-		const wgs = uci.sections(netcfg, 'interface').filter(s => s.proto === 'wireguard' && !managed.has(s['.name']) && s.vpn_type !== 'burrow' && !Object.keys(s).some(k => k.startsWith('burrow_')));
+		const wgs = uci.sections(netcfg, 'interface').filter(s => /^(wireguard|amneziawg)$/.test(s.proto) && !managed.has(s['.name']) && s.vpn_type !== 'burrow' && !Object.keys(s).some(k => k.startsWith('burrow_')));
 		if (!wgs.length) {
 			wgBox.replaceChildren(h('div', { class: 'group' }, h('div', { class: 'empty' }, 'No WireGuard VPN yet.')),
 				h('div', { class: 'btn-row' }, btn('Add VPN', () => openAddVpn(loadWg), 'small')));
@@ -1150,7 +1201,7 @@ async function renderVpn(page) {
 		}
 		const clash = [];
 		for (const s of wgs) {
-			const ps = uci.sections(netcfg, 'wireguard_' + s['.name']);
+			const ps = uci.sections(netcfg, s.proto + '_' + s['.name']);
 			if (ps.some(p => p.route_allowed_ips === '1' && Net.list(p.allowed_ips).some(a => /^(0\.0\.0\.0\/[01]|128\.0\.0\.0\/1)$/.test(a))) && await Net.vpnClash(netcfg, s)) clash.push(s);
 		}
 		const fixClash = e => { e.preventDefault(); busy(null, async () => {
@@ -1161,7 +1212,7 @@ async function renderVpn(page) {
 		wgBox.replaceChildren(clash.length ? note(h('span', `“${clash.map(s => s['.name']).join('”, “')}” and your internet line have the same priority. When the VPN stops, no way to the internet is left. `,
 			h('a', { href: '#', onclick: fixClash }, 'Fix it')), 'warn') : '', group(...wgs.map(s => {
 			const n = s['.name'], d = dump[n] || { peers: [] };
-			const peers = uci.sections(netcfg, 'wireguard_' + n);
+			const peers = uci.sections(netcfg, s.proto + '_' + n);
 			const server = !!s.listen_port && peers.every(p => !p.endpoint_host);
 			const live = d.peers.filter(p => p.handshake && Date.now() / 1000 - p.handshake < 180).length;
 			const st = ifs.find(i => i.interface === n);
@@ -1193,6 +1244,17 @@ async function renderVpn(page) {
 		if (state === 'Running') {
 			const shareLan = App.toggle(routes.includes(lan), null, 'Share home network');
 			const exitT = App.toggle(exitNode, null, 'Exit node');
+			/* other devices on Tailscale that offer their internet */
+			const exits = Object.values(s.Peer || {}).filter(x => x.ExitNodeOption && (x.TailscaleIPs || [])[0]);
+			const nowExit = exits.find(x => x.ID === prefs.ExitNodeID || x.ExitNode);
+			const exitSel = App.select([['', 'Off'], ...exits.map(x => [x.TailscaleIPs[0], `${x.HostName}${x.Online ? '' : ' (offline)'}`])], nowExit ? nowExit.TailscaleIPs[0] : '', { 'aria-label': 'Send my traffic through', style: { maxWidth: '150px' }, onchange: () => busy(null, async () => {
+				const was = nowExit ? nowExit.TailscaleIPs[0] : '', v = exitSel.value;
+				if (v && !await App.clashAsk('turn', 'tailscale', 'Use it anyway')) { exitSel.value = was; return; }
+				App.toast(v ? 'Testing the internet through that device…' : 'Back to your own line…', { sticky: true });
+				const r = await App.rpc('home-ui', 'tailscale', { action: 'use_exit', routes: v }, { limit: 60, allowFail: true });
+				if (r && r.error) { exitSel.value = was; throw new Error(r.error); }
+				App.toast(v ? 'Your traffic goes through that device now' : 'Off'); loadTs();
+			}) });
 			let extra = routes.filter(r => r !== lan);   // advertised routes beyond the home network
 			const clients = await Data.clients().catch(() => []);
 			const apply = async (msg) => {
@@ -1208,6 +1270,7 @@ async function renderVpn(page) {
 				row({ icon: 'vpn', iconColor: 'var(--online)', label: 'Connected', sub: `${self.HostName || ''} · ${(self.TailscaleIPs || [])[0] || ''}` }),
 				row({ icon: 'home', label: 'Share home network', sub: `Tailscale devices can reach ${lan}`, right: shareLan }),
 				row({ icon: 'globe', label: 'Use as exit node', sub: 'Other devices can send all their internet through home', right: exitT })),
+				exits.length || prefs.ExitNodeID ? group(row({ icon: 'globe', label: 'Send my traffic through', sub: 'Every device at home then uses the internet of that device. If it goes offline, your own line takes over by itself.', right: exitSel })) : null,
 				hint('After turning these on, approve them in the Tailscale admin console (Machines → this router → Edit route settings).'),
 				!hasZone ? note(h('span', 'Tailscale devices can\'t reach your home network until the firewall allows it. ', h('a', { href: '#', onclick: e => { e.preventDefault(); setupTsFirewall(); } }, 'Set up the firewall'))) : null);
 			const blockedNow = hasZone ? tsBlockedRoutes(routes, fw, ifs) : [];
@@ -1315,7 +1378,7 @@ function wgClientConfig(peer, server) {
 async function openWg(s, peers, d, server, reload) {
 	const { h, row, group, field, input, btn, busy, uci, rpc, call, sheet, confirm, sectionTitle, hint, note, fmt, qrSvg } = App;
 	const n = s['.name'];
-	const ui = await uci.load('home-ui');
+	const [ui, fwCfg] = await Promise.all([uci.load('home-ui'), uci.load('firewall')]);
 	const meta = ui[n] || {};
 	const keys = s.private_key ? await call('home-ui', 'wg_keys', { private: s.private_key }) : null;
 	const live = pub => (d.peers.find(p => p.pub === pub) || {});
@@ -1326,6 +1389,7 @@ async function openWg(s, peers, d, server, reload) {
 		const del = btn('Delete VPN', async () => {
 			if (!await confirm(`Delete ${n}?`, server ? 'Every device using it loses access.' : 'The router stops using this VPN.', 'Delete', true)) return;
 			await busy(del, async () => {
+				if (uci.sections(fwCfg, 'zone').some(z => z.home_ui_ks === n)) await Net.killSwitch(n, false);
 				for (const p of peers) await uci.remove('network', p['.name']);
 				await Net.removeFromZones(n);
 				await uci.remove('network', n);
@@ -1395,6 +1459,14 @@ async function openWg(s, peers, d, server, reload) {
 				h('dt', 'Traffic'), h('dd', `↓ ${fmt.bytes(l.rx)} · ↑ ${fmt.bytes(l.tx)}`),
 				h('dt', 'Your VPN address'), h('dd', [].concat(s.addresses || []).join(', ')),
 				h('dt', 'Sends'), h('dd', allTraffic && p.route_allowed_ips === '1' ? 'All internet traffic' : 'Only the VPN\'s own network'))),
+				allTraffic && p.route_allowed_ips === '1' ? group(row({ icon: 'lock', label: 'Kill switch', sub: 'No internet for your devices while this VPN is down, IPv6 included', right: (() => {
+					const on = fwCfg && uci.sections(fwCfg, 'zone').some(z => z.home_ui_ks === n);
+					const t = App.toggle(on, async () => {
+						const v = t.checked;
+						if (v && !l.handshake) { t.checked = false; return App.toast('The VPN isn\'t connected. With the kill switch on, nothing would work.', { bad: true }); }
+						try { await Net.killSwitch(n, v); if (!await uci.apply(v ? 'Only through the VPN from now on…' : 'Turning the kill switch off…')) t.checked = !v; } catch (e) { t.checked = !v; App.toast(e.message, { bad: true }); }
+					}, 'Kill switch');
+					return t; })() })) : null,
 				!l.handshake ? hint('No handshake yet usually means a wrong key, a wrong server address or a blocked port.') : null);
 		}
 		body.append(h('div', { class: 'btn-row', style: { justifyContent: 'center', marginTop: '22px' } }, del));
@@ -1410,8 +1482,9 @@ function parseWgConf(text) {
 		if (!line) continue;
 		if (/^\[interface\]$/i.test(line)) { cur = out.iface; continue; }
 		if (/^\[peer\]$/i.test(line)) { cur = {}; out.peers.push(cur); continue; }
-		const m = line.match(/^([A-Za-z]+)\s*=\s*(.+)$/);
-		if (m && cur) cur[m[1].toLowerCase()] = m[2].trim();
+		const m = line.match(/^([A-Za-z]+\d?)\s*=\s*(.+)$/);
+		/* Address, DNS and AllowedIPs may be on several lines */
+		if (m && cur) { const k = m[1].toLowerCase(), v = m[2].trim(); cur[k] = cur[k] && /^(address|dns|allowedips)$/.test(k) ? cur[k] + ',' + v : v; }
 	}
 	return out;
 }
@@ -1434,18 +1507,41 @@ function openAddVpn(reload) {
 				if (!c.iface.privatekey || !c.iface.address || !p || !p.publickey || !p.endpoint) throw new Error('That doesn\'t look like a complete WireGuard config. It needs PrivateKey, Address, and a [Peer] with PublicKey and Endpoint.');
 				const netcfg = await uci.load('network');
 				const n = Net.freeName(netcfg, 'vpn');
-				const ep = p.endpoint.match(/^\[?([^\]]+?)\]?:(\d+)$/);
-				const vals = { proto: 'wireguard', private_key: c.iface.privatekey, addresses: c.iface.address.split(/\s*,\s*/) };
+				/* AmneziaWG: WireGuard in disguise. Its extra numbers must match the server's, or nothing connects */
+				const AWG = ['jc', 'jmin', 'jmax', 's1', 's2', 's3', 's4', 'h1', 'h2', 'h3', 'h4', 'i1', 'i2', 'i3', 'i4', 'i5'].filter(k => c.iface[k]);
+				if (AWG.length && !App.info.amneziawg) throw new Error('This is an AmneziaWG file. Your router doesn\'t have AmneziaWG, and plain WireGuard can\'t connect to that server. Install the amneziawg packages first (they aren\'t in OpenWrt\'s own list), or ask for a normal WireGuard file.');
+				const proto = AWG.length ? 'amneziawg' : 'wireguard';
+				if (all.checked && !await App.clashAsk('turn', 'wireguard', 'Add it anyway')) return;
+				const more = c.peers.filter(x => x.publickey);
+				const vals = { proto, private_key: c.iface.privatekey, addresses: c.iface.address.split(/\s*,\s*/) };
+				for (const k of AWG) vals['awg_' + k] = c.iface[k];
+				if (c.iface.listenport) vals.listen_port = c.iface.listenport;
 				if (c.iface.mtu) vals.mtu = c.iface.mtu;
 				if (all.checked) { await Net.roomForVpn(netcfg); vals.metric = Net.VPN_METRIC; }
 				if (c.iface.dns) vals.dns = c.iface.dns.split(/\s*,\s*/).filter(x => /^[0-9a-fA-F.:]+$/.test(x));
 				await uci.add('network', 'interface', vals, n);
-				const pv = { description: 'server', public_key: p.publickey, endpoint_host: ep ? ep[1] : p.endpoint, endpoint_port: ep ? ep[2] : '51820',
-					allowed_ips: p.allowedips ? p.allowedips.split(/\s*,\s*/) : ['0.0.0.0/0', '::/0'], route_allowed_ips: all.checked ? '1' : '0', persistent_keepalive: p.persistentkeepalive || '25' };
-				if (p.presharedkey) pv.preshared_key = p.presharedkey;
-				await uci.add('network', 'wireguard_' + n, pv);
+				for (const q of more) {
+					const ep = (q.endpoint || '').match(/^\[?([^\]]+?)\]?:(\d+)$/);
+					const pv = { description: q === p ? 'server' : 'server ' + (more.indexOf(q) + 1), public_key: q.publickey,
+						allowed_ips: q.allowedips ? q.allowedips.split(/\s*,\s*/).filter(Boolean) : q === p ? ['0.0.0.0/0', '::/0'] : [], route_allowed_ips: all.checked ? '1' : '0', persistent_keepalive: q.persistentkeepalive || '25' };
+					if (q.endpoint) Object.assign(pv, { endpoint_host: ep ? ep[1] : q.endpoint, endpoint_port: ep ? ep[2] : '51820' });
+					if (q.presharedkey) pv.preshared_key = q.presharedkey;
+					await uci.add('network', proto + '_' + n, pv);
+				}
 				await Net.addToZone('wan', n);
-				if (await uci.apply('Connecting…')) { close(); reload(); }
+				if (await uci.apply('Connecting…')) {
+					App.toast('Waiting for the VPN server…', { sticky: true });
+					const r = await App.call('home-ui', 'try', { kind: 'wg', text: n }).catch(() => null);
+					if (r && r.answers === false) {
+						const keep = await App.choose('The VPN server doesn\'t answer', hint(`“${n}” is saved, but its server hasn't answered. The file may be old, or used by another device already. Some networks block WireGuard.`), [['off', 'Remove it'], ['keep', 'Keep it', 'secondary']]);
+						if (keep === 'off') {
+							const left = await uci.load('network');
+							for (const s of uci.sections(left, proto + '_' + n)) await uci.remove('network', s['.name']);
+							await uci.remove('network', n); await uci.apply('Removing…');
+						}
+					} else App.toast('Connected');
+					close(); reload();
+				}
 			}));
 			body.replaceChildren(
 				h('div', { class: 'group' }, field('Paste the config', conf), field('Or pick the file', file)),
@@ -1461,16 +1557,25 @@ function openAddVpn(reload) {
 			const save = btn('Create VPN server', () => busy(save, async () => {
 				if (!/^\d+$/.test(port.value) || +port.value < 1 || +port.value > 65535) throw new Error('Enter a port between 1 and 65535');
 				if (!/^\d{1,3}(\.\d{1,3}){3}\/\d+$/.test(net.value.trim())) throw new Error('Enter the VPN network like 10.8.0.1/24');
+				const [vip, vb] = net.value.trim().split('/');
+				if (!Net.validIp(vip) || +vb < 8 || +vb > 30) throw new Error('Enter the VPN network like 10.8.0.1/24');
+				if (!/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(vip)) throw new Error('Use a private network: it starts with 10., 192.168. or 172.16.');
+				const ifs = await Data.interfaces(), netcfg = await uci.load('network');
+				/* a network that is in use already: phones would connect, and reach nothing */
+				for (const i of ifs) for (const a of i['ipv4-address'] || []) if (Net.overlap(net.value.trim(), `${a.address}/${a.mask}`)) throw new Error(`“${i.interface}” uses ${a.address}/${a.mask} already. Choose another network, for example 10.8.0.1/24 or 10.77.0.1/24.`);
+				for (const o of uci.sections(netcfg, 'interface')) if (o.listen_port === port.value) throw new Error(`The VPN “${o['.name']}” uses port ${port.value} already. Choose another one.`);
+				const fwNow = await uci.load('firewall');
+				for (const r of uci.sections(fwNow, 'redirect')) if (r.enabled !== '0' && (!r.src || r.src === 'wan') && [].concat(r.src_dport || []).join(' ').split(/\s+/).includes(port.value) && !/^tcp$/i.test([].concat(r.proto || []).join(' '))) throw new Error(`The open port “${r.name || port.value}” sends port ${port.value} to another device. Choose another one.`);
+				/* can the internet reach this router at all? */
+				const w = Data.uplink(ifs), pub = w && (w['ipv4-address'] || [])[0];
+				const hidden = pub && /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)/.test(pub.address);
+				if ((hidden || !pub) && !await App.confirm('Phones can\'t reach this router from outside', `${pub ? `Its internet address ${pub.address} is a private one: another router or your provider stands in between.` : 'It has no IPv4 address on the internet.'} Open UDP port ${port.value} on that other router towards this one, or use Tailscale, which works without open ports.`, 'Create it anyway')) return;
 				const k = await rpc('home-ui', 'wg_keys', {});
-				const netcfg = await uci.load('network');
 				const n = Net.freeName(netcfg, 'wghome');
 				await uci.add('network', 'interface', { proto: 'wireguard', private_key: k.private, listen_port: port.value, addresses: [net.value.trim()] }, n);
 				await Net.addToZone('lan', n);
 				await uci.add('firewall', 'rule', { name: `Allow WireGuard ${n}`, src: 'wan', dest_port: port.value, proto: 'udp', target: 'ACCEPT' });
-				const ifs = await Data.interfaces();
-				const w = ifs.find(i => i.interface === 'wan');
-				const pub = w && (w['ipv4-address'] || [])[0];
-				await uci.add('home-ui', 'wireguard', { endpoint: pub ? pub.address : '' }, n);
+				await uci.add('home-ui', 'wireguard', { endpoint: pub && !hidden ? pub.address : '' }, n);
 				if (await uci.apply('Creating VPN server…')) { close(); reload(); }
 			}));
 			body.replaceChildren(

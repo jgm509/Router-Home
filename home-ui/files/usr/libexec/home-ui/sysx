@@ -214,6 +214,10 @@ pkg)
 		*) [ $rc = 0 ] ;;
 		esac
 	}
+	# a copy of the settings as they are, before an app changes them (some change DNS as soon as they are installed)
+	WAS=""; J=${JOBS:-/usr/libexec/home-ui}; case "$a" in install|remove)
+		if [ -x "$J/nettest" ] && "$J/nettest" ok 60; then WAS=1
+			[ -n "$("$J/goodconf" changed 2>/dev/null)" ] && "$J/goodconf" save "before: $a $(echo "$*" | cut -c1-60)" >/dev/null 2>&1; fi ;; esac
 	case "$a" in install) x=Installing ;; upgrade) x=Updating ;; remove) x=Removing ;; *) x="" ;; esac
 	[ -n "$x" ] && say running "$x $*…" progress
 	last="$log.last"; run "$@" > "$last" 2>&1; rc=$?; cat "$last" >> "$log"
@@ -226,7 +230,10 @@ pkg)
 	rm -f /tmp/luci-indexcache* /tmp/luci-modulecache 2>/dev/null
 	if good "$@"; then note=""; [ $rc = 0 ] || note="$(pkg_why "$last")"
 		[ -n "$BORROW" ] && note="${note:+$note }The router can't look up website names for itself, so another DNS server was used for this. The Connection check shows why."
-		say done "$note" json
+		# did the internet survive it?
+		h=""; if [ -n "$WAS" ]; then x=""; for n in 1 2; do sleep "${WAIT:-4}"; "$J/nettest" >/dev/null 2>&1; read -r x p < "$RUN/net.state" 2>/dev/null; [ "$x" = online ] && break; done
+			[ "$x" = online ] || { h=network/check; note="The internet stopped right after this. The Connection check can go back to the settings from before.${note:+ $note}"; }; fi
+		say done "$note" json "$h"
 	else
 		# not installed: off apk's list too, or it comes along with the next app
 		[ "$a" = install ] && [ $APK ] && ! good "$@" && [ -s "$RUN/world.before" ] && cat "$RUN/world.before" > "$WORLD"

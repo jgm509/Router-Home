@@ -57,6 +57,8 @@ Changes that can't cut you off any more (1–17):
 - Alerts in the Android app, also away from home: the app asks once, makes a secret channel and key, and hands them to the router through SSH. Messages are encrypted. The app also tells you when a router goes silent.
 - Android app 1.4: saved commands and "copy output" in SSH, pasting several lines as one block, app lock with fingerprint, repair over SSH, a dot for each router, a home screen widget, and a test that tells whether it's the phone, the WiFi or the line.
 - Bedtime also stops connections that are already running, like a video or a game (contributed in pull request #2).
+- Updates: a new OpenWrt version is only offered, and only sends an alert, when OpenWrt's server has it for your router model. A model that is only in the snapshots says so.
+- Outages: an empty WAN socket is no longer named as the cause when the internet comes in over WiFi.
 - Drop-down lists and times open in the app's own sheet instead of the phone's popup, with a search for long lists. They look the same everywhere, and no name is cut off.
 - Buttons no longer touch the box above them, on any page.
 - More is one screen: eight groups by what you want to do (Fix a problem, Family, Internet, Privacy & safety, WiFi & networks, Usage, This router, Advanced), with search on top and the pages you used last. It was 24 entries over almost three screens. System settings and Interfaces are shorter too, and descriptions are a few words. Search also finds pages by words like "kids", "reset" or "port".
@@ -79,6 +81,40 @@ Changes that can't cut you off any more (1–17):
 - Two internet connections: a failed test no longer blocks all traffic, and Tailscale's routes stay.
 - "Reset settings, keep WiFi" keeps the DNS of a fixed address, picks another router address when the provider's box uses 192.168.1.x, and switches off every network app.
 - Home page: says when website names don't work, when a sign-in page is waiting, and why there is no connection (cable, provider's sign-in, modem).
+
+WiFi for every country, and the version you need:
+
+- WiFi: every country is in the list, with a search field. Nothing is chosen for you any more (before, saving a radio could set Canada).
+- WiFi: choose the WiFi version of each band: be (WiFi 7), ax (6), ac (5) or n (4), whatever the chip can do. Saving a radio no longer changes it by itself.
+- Block countries, and a WireGuard file for burrow, use the same country list.
+
+Apps that clash (46–67):
+
+- "Clashing apps" shows which apps do the same job, which one has it now, and lets you keep one. The internet is tested afterwards, and the change is taken back when it fails.
+- A warning before an app is installed or turned on that takes over another one's job, or that is too big for a small router.
+- AdGuard Home is set up from its page, tested on its own port first, and only then put in front of dnsmasq. Unbound, SmartDNS and Stubby can be put behind dnsmasq.
+- "Every device uses AdGuard Home" covers guest and smart-home networks too.
+- Things left behind by removed apps can be cleaned up. A WireGuard VPN whose server name wasn't found at the start connects again by itself.
+
+Safer changes (68–78):
+
+- "Get me online now" turns optional apps off, gets the connection going, and finds the app that breaks it.
+- DNS servers and VPN servers are asked something before (or right after) you save them.
+- A backup of another router model is recognised, and can be made to fit: names, passwords and rules come over, ports and radios stay.
+- Go back to working settings in parts (only WiFi, or all but WiFi), and keep a copy for good. A copy is made before an app is installed or removed.
+
+Smaller fixes and any router (79–93):
+
+- Dynamic DNS shows what really happened; Cloudflare, No-IP and afraid.org work.
+- WireGuard files with several servers or repeated lines, and AmneziaWG files, are read completely. The VPN server form refuses networks and ports that are in use.
+- Access points: pages that don't apply are hidden, and the Connection check knows about them.
+
+New (94–100):
+
+- Backup DNS, a kill switch for WireGuard VPNs, and using a Tailscale exit node, each with a way back by itself.
+- "Line quality": delay and loss to the modem, the provider and the internet over 24 hours.
+- "My setup": one picture of the network, and a health check once a month.
+- Android app: uses HTTPS when the router has it, and remembers the router's certificate like its SSH key.
 
 ## What's new in 3.2.8
 

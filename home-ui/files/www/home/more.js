@@ -11,6 +11,26 @@ const More = (() => {
 	};
 	const card = (title, ic, ...body) => App.h('div', { class: 'card' }, title ? App.h('div', { class: 'card-head ruled' }, App.icon(ic || 'box'), App.h('span', { class: 'grow' }, title)) : null, ...body);
 	const kv = pairs => App.h('dl', { class: 'kv tight' }, pairs.filter(Boolean).map(([k, v]) => [App.h('dt', k), App.h('dd', v)]));
+	/* what goes wrong without these */
+	const ESSENTIAL = {
+		firewall: 'Your home network is then open to the internet, and devices may lose their connection.',
+		dnsmasq: 'Devices then get no address and find no websites.', odhcpd: 'Devices then get no IPv6 addresses.',
+		dropbear: 'You can\'t sign in with SSH then, which is the way back in when this page breaks.',
+		sysntpd: 'The clock is wrong after the next start. Secure websites, encrypted DNS and VPNs then fail.',
+		cron: 'Schedules, alerts and block list updates stop.', 'home-ui-guard': 'Working settings are no longer remembered, and nothing goes back by itself.',
+		modemmanager: 'The mobile connection stops.', wpad: 'WiFi stops.', tailscale: 'If you reach the router through Tailscale, you are cut off now.'
+	};
+	const NEEDED = [
+		[/^dropbear$/, 'That is SSH: the way back in when this page breaks.'],
+		[/^(ppp|ppp-mod-pppoe|luci-proto-ppp)$/, 'Many providers need this for the internet line (PPPoE).'],
+		[/^(odhcp6c|odhcpd.*|dnsmasq.*)$/, 'Your devices get their addresses with this.'],
+		[/^(wpad.*|hostapd.*|wpa-supplicant.*|iw|iwinfo|wireless-regdb)$/, 'WiFi stops working without it.'],
+		[/^(firewall4?|nftables.*)$/, 'This is the firewall that protects your home.'],
+		[/^(kmod-|.*-firmware)/, 'This is a driver. A part of the router may stop working.'],
+		[/^(uhttpd.*|rpcd.*|libiwinfo.*|jshn|jsonfilter|ucode.*)$/, 'This page stops working without it.'],
+		[/^(uqmi|umbim|modemmanager|comgt.*)$/, 'The mobile connection needs it.'],
+		[/^(curl|ca-bundle|libustream.*)$/, 'Alerts, updates and secure downloads need it.']
+	];
 	const needPlugin = page => {
 		if (App.info.plugin) return false;
 		page.append(App.note('This page needs the Router Home service on the router. Update Router Home under More → This router → Updates.', 'warn'));
@@ -390,12 +410,16 @@ const More = (() => {
 			svcBox.replaceChildren(h('p', { class: 'hint', style: { margin: '0 4px 10px' } }, `${list.length} services · ${run} running`),
 				h('div', { class: 'cards' }, shown.map(s => {
 					const en = toggle(s.enabled, async e => {
-						const r = await sx('service', { name: s.name, trigger: e.target.checked ? 'enable' : 'disable' });
+						const on = e.target.checked, el = e.target;
+						if (!on && ESSENTIAL[s.name] && !await confirm(`${s.name} off at the next start?`, ESSENTIAL[s.name], 'Turn off', true)) { el.checked = true; return; }
+						if (on && !await App.clashAsk('turn', s.name, 'Turn on anyway')) { el.checked = false; return; }
+						const r = await sx('service', { name: s.name, trigger: on ? 'enable' : 'disable' });
 						if (r && r.error) { e.target.checked = !e.target.checked; return toast(r.error, { bad: true }); }
 						s.enabled = e.target.checked; toast(s.enabled ? `${s.name} starts at boot` : `${s.name} won't start at boot`);
 					}, 'Starts at boot');
 					const act = (a, label) => h('button', { class: 'icon-btn' + (a === 'stop' ? ' danger' : ''), type: 'button', 'aria-label': `${label} ${s.name}`, title: label, onclick: async () => {
-						if (a === 'stop' && /^(firewall|dnsmasq|dropbear|odhcpd)$/.test(s.name) && !await confirm(`Stop ${s.name}?`, 'Devices may lose the internet or name lookups until you start it again or restart the router.', 'Stop', true)) return;
+						if (a === 'stop' && ESSENTIAL[s.name] && !await confirm(`Stop ${s.name}?`, ESSENTIAL[s.name], 'Stop', true)) return;
+						if (a === 'start' && !await App.clashAsk('turn', s.name, 'Start anyway')) return;
 						const r = await sx('service', { name: s.name, trigger: a });
 						if (r && r.error) return toast(r.error, { bad: true });
 						toast(`${label}: ${s.name}`); setTimeout(loadSvc, 2500);
@@ -504,7 +528,8 @@ const More = (() => {
 				const shown = inst.filter(p => !q || p.name.includes(q.toLowerCase())).sort((a, b) => (b.user - a.user) || a.name.localeCompare(b.name));
 				body.replaceChildren(h('p', { class: 'hint', style: { margin: '0 4px 10px' } }, `${inst.length} installed · ${inst.filter(p => p.user).length} added by you or by an add-on · ${mgr === 'apk' ? 'apk' : 'opkg'}`),
 					h('div', { class: 'cards' }, shown.slice(0, 200).map(p => item(p, p.user && p.name !== 'home-ui' ? h('button', { class: 'btn small outline danger', type: 'button', onclick: async () => {
-						if (!await confirm(`Remove ${p.name}?`, 'Other apps that need it may stop working. Packages that came with the firmware come back after a reset anyway.', 'Remove', true)) return;
+						const need = NEEDED.find(x => x[0].test(p.name));
+						if (!await confirm(`Remove ${p.name}?`, need ? need[1] : 'Other apps that need it may stop working. Packages that came with the firmware come back after a reset anyway.', need ? 'Remove anyway' : 'Remove', true)) return;
 						job('remove', [p.name], `Removing ${p.name}…`);
 					} }, 'Remove') : null))),
 					shown.length > 200 ? App.hint(`Showing 200 of ${shown.length}. Search to narrow it down.`) : null);
@@ -524,7 +549,7 @@ const More = (() => {
 				if (!inst) { const x = await sx('pkg-list'); inst = (x && x.packages) || []; label(); }
 				const have = new Set(inst.map(p => p.name));
 				body.replaceChildren(res.length ? h('div', { class: 'cards' }, res.map(p => item(p, have.has(p.name) ? h('span', { class: 'pill' }, 'Installed') :
-					h('button', { class: 'btn small outline', type: 'button', onclick: () => job('install', [p.name], `Installing ${p.name}…`) }, 'Install'))))
+					h('button', { class: 'btn small outline', type: 'button', onclick: async () => { if (await App.clashAsk('new', p.name, 'Install anyway')) job('install', [p.name], `Installing ${p.name}…`); } }, 'Install'))))
 					: h('div', { class: 'card empty' }, 'Nothing found. If you never refreshed the package lists, tap ', icon('refresh'), ' at the top first.'));
 			} else {
 				search.placeholder = 'Search updates…';
@@ -555,7 +580,7 @@ const More = (() => {
 					s.close();
 					const ok = st.state === 'done', done = { update: 'Package lists refreshed', install: 'Installed', remove: 'Removed', upgrade: 'Updated' }[trigger];
 					/* it worked, but a script inside the package or an older problem was reported */
-					if (ok && st.message && st.message !== 'Done') App.sheet(done, h('div', h('p', { style: { margin: '4px 2px 12px' } }, `${names.join(', ')}: that worked. The router also reported this:`), h('pre', { class: 'out wrap' }, st.message)));
+					if (ok && st.message && st.message !== 'Done') App.sheet(done, h('div', h('p', { style: { margin: '4px 2px 12px' } }, `${names.join(', ')}: that worked. The router also reported this:`), h('pre', { class: 'out wrap' }, st.message), st.help ? h('div', { class: 'actions' }, btn('Connection check', () => { document.querySelectorAll('.sheet-head button').forEach(b => b.click()); location.hash = '#/' + st.help; })) : null));
 					else if (ok) toast(done);
 					else App.sheet('It didn\'t work', close => h('div',
 						h('p', { style: { margin: '4px 2px 12px' } }, (names.length ? names.join(', ') + ': ' : '') + st.message),
@@ -564,6 +589,12 @@ const More = (() => {
 							st.help === 'system/updates' ? btn('Open updates', () => { close(); location.hash = '#/system/updates'; })
 								: st.help === 'network/check' ? btn('Connection check', () => { close(); location.hash = '#/network/check'; })
 									: null)));
+					/* what was just installed may want a job another app has */
+					if (ok && trigger === 'install') App.call('home-ui', 'clash', { action: 'list' }).then(r => {
+						const c = (r && r.jobs || []).filter(j => j.state === 'clash');
+						if (c.length) App.sheet('Two apps do the same job now', close => h('div', h('p', { style: { margin: '4px 2px 12px' } }, c.map(j => `${j.what}: ${j.apps.map(a => a.name).join(' and ')}.`).join(' ')),
+							h('div', { class: 'actions' }, btn('Later', close, 'secondary'), btn('Choose one', () => { close(); location.hash = '#/network/clashes'; }))));
+					}).catch(() => { });
 					inst = null; upg = null; if (trigger === 'update') found = null;
 					draw();
 					return;

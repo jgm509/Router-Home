@@ -119,6 +119,7 @@ const Plus = (() => {
 			if (!days.length) throw new Error('Choose at least one day');
 			const ifs = nets.filter(n => n[2].checked).map(n => n[0]);
 			if (!ifs.length) throw new Error('Choose at least one WiFi network');
+			if (on.checked && s.enabled !== '1' && !await App.clashAsk('turn', 'rhsched', 'Use it anyway')) return;
 			const all = ifs.length === nets.length;
 			const v = { enabled: on.checked ? '1' : '0', off: off.value, on: back.value, days: days.length === 7 ? '*' : days.join(',') };
 			if (!all) v.iface = ifs;
@@ -310,6 +311,7 @@ const Plus = (() => {
 		const mh = hint(MH[mode]);
 		const w1 = select([['1', '1'], ['2', '2'], ['3', '3'], ['4', '4']], '1'), w2 = select([['1', '1'], ['2', '2'], ['3', '3'], ['4', '4']], '1');
 		const go = btn(st.enabled ? 'Save' : 'Turn on', () => busy(go, async () => {
+			if (!st.enabled && !await App.clashAsk('new', 'mwan3', 'Turn on anyway')) return;
 			await must('mwan-apply', { a: p.value, b: b.value, c: mode, d: w1.value, e: w2.value });
 			App.toast('Two connections are on. It takes a minute to test them.'); setTimeout(() => location.reload(), 4000);
 		}));
@@ -325,21 +327,23 @@ const Plus = (() => {
 
 	/* ======================= country blocking ======================= */
 	async function geo(page) {
-		const { h, row, group, toggle, input, field, btn, busy, hint, note } = App;
+		const { h, row, group, toggle, btn, busy, hint, note, sectionTitle } = App;
 		head(page, 'Block countries', 'Refuse connections from whole countries (for example to an open port or a game server).');
 		const st = await px('geo-status') || {};
-		const cc = input({ value: (st.countries || '').toUpperCase(), placeholder: 'CN RU KP', autocapitalize: 'characters' });
+		let list = [...new Set((st.countries || '').toUpperCase().split(/[\s,]+/).filter(c => /^[A-Z]{2}$/.test(c)))];
 		const both = toggle(!!st.both, null, 'Both ways');
-		const preview = h('p', { class: 'hint' });
-		const names = () => { try { const d = new Intl.DisplayNames(undefined, { type: 'region' }); preview.textContent = cc.value.toUpperCase().split(/[\s,]+/).filter(Boolean).map(c => /^[A-Z]{2}$/.test(c) ? d.of(c) : `“${c}”?`).join(', '); } catch (e) {} };
-		cc.oninput = names; names();
+		const box = h('div');
+		const draw = () => box.replaceChildren(group(...list.map(c => row({ label: App.flagOf(c) + App.countryName(c), right: h('button', { class: 'icon-btn danger', type: 'button', 'aria-label': 'Remove ' + App.countryName(c), onclick: () => { list = list.filter(x => x !== c); draw(); } }, App.icon('close')) })),
+			row({ icon: 'plus', label: 'Add a country', onClick: async () => { const c = await App.pickCountry('Which country do you want to block?'); if (c && !list.includes(c)) { list.push(c); draw(); } } })));
+		draw();
 		const go = btn(st.enabled ? 'Save' : 'Turn on', () => busy(go, async () => {
-			await must('geo-apply', { a: cc.value, b: both.checked ? '1' : '0' });
+			if (!list.length) throw new Error('Choose at least one country');
+			await must('geo-apply', { a: list.join(' '), b: both.checked ? '1' : '0' });
 			App.toast('Blocking starts once the address lists are downloaded (a minute).');
 		}));
 		const off = st.enabled ? btn('Turn off', () => busy(off, async () => { await must('geo-off'); App.toast('Off'); location.reload(); }), 'secondary') : null;
 		page.append(st.enabled ? note('Country blocking is on.' + (st.status ? ' ' + st.status : ''), 'ok') : null,
-			h('div', { class: 'group' }, field('Countries (two-letter codes)', cc)), preview,
+			sectionTitle('Blocked countries'), box,
 			group(row({ icon: 'shield', label: 'Also stop home devices reaching them', sub: 'Off: only connections from those countries are refused', right: both })),
 			hint('Uses banIP with the country address lists from ipdeny.com, refreshed every day. Blocking a country also blocks its VPN servers, game servers and websites if "both ways" is on.' + (st.installed ? '' : ' Installs banIP the first time (needs internet).')),
 			h('div', { class: 'actions' }, off, go));
@@ -445,9 +449,98 @@ const Plus = (() => {
 			hint('Both routers need the same band and channel (the join code carries them). Put the second router where the main router\'s WiFi is still good: halfway is better than at the edge. The join code also carries the main router\'s WiFi name and password, so keep it private.'));
 	}
 
+	/* ======================= line quality ======================= */
+	async function line(page) {
+		const { h, group, row, toggle, hint, note, sectionTitle, every, uci } = App;
+		head(page, 'Line quality', 'Every minute the router measures three places on the way to the internet. The first one with trouble is where it starts.');
+		const box = h('div', h('div', { class: 'skeleton' })), top = h('div');
+		page.append(top, box);
+		const SPOTS = [['Modem or upstream router', 'Trouble here is in your home: the cable, the WiFi to it, or that box.'], ['Your provider', 'Trouble that starts here is your provider\'s.'], ['The internet', 'Trouble only here is further away.']];
+		let hours = 3;
+		const seg = App.seg([[1, '1 hour'], [3, '3 hours'], [24, '24 hours']], hours, v => { hours = v; load(); });
+		async function load() {
+			const st = await px('line') || {};
+			const on = toggle(!!st.enabled, async () => {
+				const all = await hu(); if (!all.main) await uci.add('home-ui', 'home-ui', {}, 'main');
+				await uci.set('home-ui', 'main', { linequality: on.checked ? '1' : '0' }); await App.rpc('uci', 'commit', { config: 'home-ui' }); await must('apply');
+				App.toast(on.checked ? 'The first results come in a minute' : 'Off'); load();
+			}, 'Measure the line');
+			top.replaceChildren(group(row({ icon: 'chart', label: 'Measure the line', sub: 'About 2 MB a day. Kept for 24 hours, in memory only.', right: on })));
+			const all = (st.data || '').split('\n').map(l => l.split(' ')).filter(l => l.length === 7).map(l => ({ t: +l[0], v: [1, 3, 5].map(i => [l[i] === '-' ? null : +l[i], l[i + 1] === '-' ? null : +l[i + 1]]) }));
+			if (!all.length) { box.replaceChildren(st.enabled ? note('Measuring. Come back in a few minutes.') : ''); return; }
+			const end = all[all.length - 1].t, from = end - hours * 3600, pts = all.filter(p => p.t >= from);
+			const sum = SPOTS.map((s, i) => { const v = pts.map(p => p.v[i]).filter(x => x[1] !== null), ms = v.map(x => x[0]).filter(x => x !== null).sort((a, b) => a - b);
+				return v.length ? { loss: v.reduce((a, x) => a + x[1], 0) / v.length, mid: ms[ms.length >> 1], high: ms[Math.floor(ms.length * 0.95)] } : null; });
+			/* a place may ignore pings while everything behind it answers: that isn't trouble */
+			const trouble = i => sum[i] && sum[i].loss >= 1 && sum.slice(i + 1).every(x => !x || x.loss >= 1);
+			const first = [0, 1, 2].find(trouble);
+			box.replaceChildren(h('div', { style: { height: '14px' } }), seg, h('div', { style: { height: '14px' } }),
+				note(first === undefined ? 'No lost packets that matter in this time.' : `Packets get lost, and it starts at: ${SPOTS[first][0].toLowerCase()}. ${SPOTS[first][1]}`, first === undefined ? 'ok' : 'warn'),
+				...SPOTS.map((s, i) => [sectionTitle(s[0]), sum[i] ? h('div', { class: 'card' }, chart(pts, i, from, end),
+					h('div', { class: 'hint', style: { margin: '8px 0 0' } }, sum[i].mid === undefined ? 'It doesn\'t answer pings.' : `Usually ${sum[i].mid} ms, ${sum[i].high} ms at busy moments · ${sum[i].loss < 0.05 ? 'nothing lost' : sum[i].loss.toFixed(1) + '% lost'}`))
+					: hint(i === 1 ? 'Your provider\'s first machine doesn\'t answer, so it can\'t be measured.' : 'Nothing measured.')]));
+		}
+		/* delay as a line, lost packets as bars from the top */
+		function chart(pts, i, from, end) {
+			const NS = 'http://www.w3.org/2000/svg', W = 330, H = 84, mk = (n, a) => { const e = document.createElementNS(NS, n); for (const k in a) e.setAttribute(k, a[k]); return e; };
+			const ms = pts.map(p => p.v[i][0]).filter(x => x !== null).sort((a, b) => a - b), max = Math.max(10, (ms[Math.floor(ms.length * 0.98)] || 10) * 1.25);
+			const x = t => 26 + (t - from) / Math.max(60, end - from) * (W - 28), y = v => H - 16 - Math.min(v, max) / max * (H - 24);
+			const svg = mk('svg', { viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': 'Delay and loss over time', style: 'width:100%;height:auto;display:block' });
+			for (const v of [0, max / 2, max]) { svg.append(mk('line', { x1: 26, x2: W, y1: y(v), y2: y(v), stroke: 'var(--line, #8883)', 'stroke-width': 0.5 })); const t = mk('text', { x: 22, y: y(v) + 3, 'text-anchor': 'end', 'font-size': 8, fill: 'var(--muted, #888)' }); t.textContent = Math.round(v); svg.append(t); }
+			for (const t of [from, (from + end) / 2, end]) { const e = mk('text', { x: Math.min(W - 2, x(t)), y: H - 3, 'text-anchor': t === from ? 'start' : t === end ? 'end' : 'middle', 'font-size': 8, fill: 'var(--muted, #888)' }); e.textContent = new Date(t * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }); svg.append(e); }
+			let d = '', pen = false, last = 0;
+			for (const p of pts) {
+				const [m, loss] = p.v[i];
+				if (loss) svg.append(mk('rect', { x: x(p.t) - 0.8, y: 8, width: Math.max(1.6, (W - 28) / Math.max(60, pts.length)), height: Math.max(2, loss / 100 * (H - 24)), fill: 'var(--offline, #e5484d)', opacity: 0.75 }));
+				if (m === null || p.t - last > 200) pen = false;
+				if (m !== null) { d += `${pen ? 'L' : 'M'}${x(p.t).toFixed(1)} ${y(m).toFixed(1)}`; pen = true; last = p.t; }
+			}
+			svg.append(mk('path', { d, fill: 'none', stroke: 'var(--accent)', 'stroke-width': 1.4, 'stroke-linejoin': 'round' }));
+			return svg;
+		}
+		every(60000, load);
+	}
+
+	/* ======================= my setup, in one picture ======================= */
+	async function setup(page) {
+		const { h, icon, call, info, uci, fmt, toggle, row, group, hint } = App;
+		head(page, 'My setup', 'How your devices get to the internet, from top to bottom. Tap a box to open it.');
+		const box = h('div', { class: 'setup' }, h('div', { class: 'skeleton' }));
+		const cfg = await hu();
+		const mon = toggle((cfg.alerts || {}).monthly === '1', async () => { try { await save('alerts', 'alerts', { monthly: mon.checked ? '1' : '0' }); App.toast(mon.checked ? 'On the first of every month you get one message' : 'Off'); } catch (e) { mon.checked = !mon.checked; App.toast(e.message, { bad: true }); } }, 'Monthly check');
+		page.append(box, group(row({ icon: 'check', label: 'Health check every month', sub: 'One message on your phone: all is well, or what to look at (needs Alerts)', right: mon })));
+		const priv = a => /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)/.test(a || '');
+		const [ifs, net, on, cl, board, clients] = await Promise.all([Data.interfaces().catch(() => []), uci.load('network'), call('home-ui', 'online').catch(() => null), call('home-ui', 'clash', { action: 'list' }).catch(() => null), call('system', 'board'), Data.clients().catch(() => [])]);
+		const up = Data.uplink(ifs), addr = up && (up['ipv4-address'] || [])[0], gw = up && ((up.route || []).find(r => r.target === '0.0.0.0') || {}).nexthop;
+		const live = !!(on && (on.online || on.state === 'online'));
+		const card = (ic, t, s, state, to) => h(to ? 'a' : 'div', Object.assign({ class: 'setup-box ' + state }, to ? { href: '#/' + to } : {}), h('span', { class: 'bub' }, icon(ic)), h('span', { class: 'main' }, h('b', t), s ? h('span', { class: 'sub' }, s) : null), h('span', { class: 'dot ' + (state === 'on' ? 'on' : state === 'bad' ? 'off' : state === 'warn' ? 'warn' : '') }));
+		const wire = (state, text) => h('div', { class: 'setup-wire ' + state }, text ? h('span', text) : null);
+		const n4 = i => { const a = (i['ipv4-address'] || [])[0]; return a ? `${a.address}/${a.mask}` : ''; };
+		const jobs = (cl && cl.jobs) || [], dns = jobs.find(j => j.id === 'dns'), tun = jobs.find(j => j.id === 'tunnel');
+		const dnsText = info.adguard && dns && dns.win === 'adguardhome' ? 'AdGuard Home, then dnsmasq' : dns ? dns.apps.map(a => a.name).join(' and ') : 'dnsmasq';
+		const vpns = ifs.filter(i => i.up && ['wireguard', 'amneziawg', 'openvpn', 'openconnect'].includes(i.proto));
+		const locals = ifs.filter(i => i.interface === 'lan' || (net[i.interface] || {}).home_ui_net === '1');
+		const count = i => { const a = (i['ipv4-address'] || [])[0]; if (!a) return 0; return clients.filter(c => c.online && (c.ips || []).some(ip => Net.validIp(ip) && Net.overlap(`${a.address}/${a.mask}`, ip + '/32'))).length; };
+		const behind = addr && priv(addr.address) && !Data.isModemProto(up.proto);
+		const st = live ? 'on' : up ? 'bad' : 'bad';
+		box.replaceChildren(
+			card('globe', 'Internet', live ? 'Works' : 'Doesn\'t answer', st, 'network/check'),
+			wire(st, up && Data.isModemProto(up.proto) ? 'mobile network' : up && up.proto === 'pppoe' ? 'provider sign-in (PPPoE)' : null),
+			behind ? [card('box', 'Modem or upstream router', gw || '', up ? 'on' : 'bad', null), wire(up ? 'on' : 'bad', /^(wl|phy)/.test(up.l3_device || up.device || '') ? 'WiFi' : 'cable')] : null,
+			tun && tun.apps.length ? [card('vpn', tun.apps.map(a => a.name).join(' and '), tun.state === 'clash' ? 'Two of them want all your traffic' : 'All your traffic goes through it', tun.state === 'clash' ? 'warn' : 'on', tun.state === 'clash' ? 'network/clashes' : 'network/vpn'), wire('on')] : null,
+			h('div', { class: 'setup-router' },
+				card('box', (board && board.model) || 'This router', up ? `${Net.friendly(up, net[up.interface])}${addr ? ' · ' + addr.address : ''}` : 'No internet connection', up ? 'on' : 'bad', 'network'),
+				h('div', { class: 'setup-side' },
+					card('dns', 'Website names', dnsText, dns && dns.state === 'clash' ? 'warn' : 'on', dns && dns.state === 'clash' ? 'network/clashes' : 'network/dns'),
+					card('lock', 'Firewall', (jobs.find(j => j.id === 'filter') || { apps: [] }).apps.map(a => a.name).join(', ') || 'OpenWrt\'s own', 'on', 'network/firewall'),
+					vpns.length && !(tun && tun.apps.length) ? card('vpn', 'VPN', vpns.map(v => v.interface).join(', '), 'on', 'network/vpn') : null)),
+			wire('on'),
+			h('div', { class: 'setup-nets' }, ...locals.map(i => { const c = count(i); return card(i.interface === 'lan' ? 'home' : 'wifi', Net.friendly(i, net[i.interface]), `${c} device${c === 1 ? '' : 's'} · ${n4(i)}`, i.up ? 'on' : 'bad', i.interface === 'lan' ? 'devices' : 'network/lans'); })));
+	}
+
 	App.register('plus', {
 		render(page, args) {
-			const f = { alerts, wifisched, screentime, conns, bwhist, lanspeed, routers, wan2, geo, usb, mesh }[args[0]];
+			const f = { alerts, wifisched, screentime, conns, bwhist, lanspeed, routers, wan2, geo, usb, mesh, line, setup }[args[0]];
 			if (f) return f(page);
 			location.hash = '#/more';
 		}

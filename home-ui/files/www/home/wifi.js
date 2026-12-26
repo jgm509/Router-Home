@@ -30,6 +30,11 @@ const WifiShare = (() => {
 })();
 
 const WIDTHS = { '2g': [20, 40], '5g': [20, 40, 80, 160], '6g': [20, 40, 80, 160, 320] };
+/* WiFi generations. "be" etc. are the letters on the box; the router writes them as EHT80, HE80, VHT80, HT40. */
+const WIFI_GEN = [['EHT', 'WiFi 7', 'be'], ['HE', 'WiFi 6', 'ax'], ['VHT', 'WiFi 5', 'ac'], ['HT', 'WiFi 4', 'n']];
+const GEN_ON = { '2g': ['EHT', 'HE', 'HT'], '5g': ['EHT', 'HE', 'VHT', 'HT'], '6g': ['EHT', 'HE'] };
+const genOf = m => (String(m || '').match(/^(EHT|HE|VHT|HT)\d/) || [])[1] || '';
+const genName = (g, band) => { const x = WIFI_GEN.find(w => w[0] === g); return x ? `${g === 'HE' && band === '6g' ? 'WiFi 6E' : x[1]} (${x[2]})` : ''; };
 const DFS_5G = c => c >= 52 && c <= 144;
 const RECOMMENDED = {
 	'2g': { channel: 'auto', width: 20, why: 'Auto channel at 20 MHz. Wider channels on 2.4 GHz collide with neighbours and usually end up slower.' },
@@ -48,13 +53,15 @@ App.register('wifi', {
 		const { h, row, group, sectionTitle, hint, icon, every, btn, uci } = App;
 		const nets = h('div', h('div', { class: 'skeleton' }));
 		const radiosBox = h('div', h('div', { class: 'skeleton' }));
+		const countryBox = h('div');
 		page.append(
 			h('h1', { class: 'page-title' }, 'Wireless'),
 			sectionTitle('Networks', h('a', { class: 'link', href: '#', onclick: e => { e.preventDefault(); openAddNetwork(state, load); } }, 'Add network')),
 			nets,
 			sectionTitle('Radios'),
 			radiosBox,
-			hint('Each radio broadcasts on one band. Tap a radio to change its channel, width or power.')
+			hint('Each radio broadcasts on one band. Tap a radio to change its channel, width, WiFi version (be, ax, ac, n) or power.'),
+			countryBox
 		);
 
 		const state = {};
@@ -93,12 +100,21 @@ App.register('wifi', {
 				const c = cfg[r.name] || {};
 				const iw = r.iwinfo || {};
 				const width = iw.width || (c.htmode || '').replace(/\D/g, '');
+				const cc = c.country;
 				const sub = c.disabled === '1' ? 'Turned off' :
-					!r.up ? 'Starting… (or failed to start)' :
-					`Channel ${iw.channel || c.channel}${c.channel === 'auto' ? ' (auto)' : ''} · ${width || '?'} MHz${iw.txpower ? ` · ${iw.txpower} dBm` : ''}`;
+					!r.up ? (r.band === '6g' ? `Not on the air. Not every country allows 6 GHz${cc ? '' : ', and yours isn\'t chosen yet'}.` : 'Starting… (or failed to start)') :
+					`Channel ${iw.channel || c.channel}${c.channel === 'auto' ? ' (auto)' : ''} · ${width || '?'} MHz${genOf(c.htmode) ? ' · ' + genName(genOf(c.htmode), r.band) : ''}${iw.txpower ? ` · ${iw.txpower} dBm` : ''}`;
 				return row({ icon: 'antenna', iconColor: r.up ? 'var(--online)' : null, label: `${r.bandName} radio`, sub,
 					right: h('span', { class: 'dot ' + (c.disabled === '1' ? '' : r.up ? 'on' : 'warn') }), onClick: () => openRadio(r, state, load) });
 			})));
+			const used = [...new Set(radios.map(r => (cfg[r.name] || {}).country || ''))];
+			countryBox.replaceChildren(...!radios.length ? [] : [
+				sectionTitle(['Country', App.explain('WiFi country',
+					'Every country has its own rules for WiFi channels and power. The router needs to know where it stands: without a country it uses only what is allowed everywhere, so fewer channels, less power and usually no 6 GHz.',
+					{ rec: 'The country the router is really in.' })]),
+				used.includes('') ? App.note('No country is chosen yet. WiFi then uses fewer channels and less power.') : null,
+				group(row({ icon: 'globe', label: 'WiFi country', sub: 'For every radio', right: used.length > 1 ? 'Different' : used[0] ? App.countryName(used[0]) : 'Choose', onClick: () => chooseCountry(state, load) }))
+			].filter(Boolean));
 		}
 		every(30000, load);
 	}
@@ -228,37 +244,65 @@ function openAddNetwork(state, reload) {
 	});
 }
 
+/* one country for all radios. Channels that aren't allowed everywhere go back to automatic, or the radio may not start. */
+async function chooseCountry(state, reload) {
+	const { uci, confirm } = App;
+	const now = state.radios.map(r => (state.cfg[r.name] || {}).country).find(Boolean) || '';
+	const cc = await App.pickCountry('Which country is the router in?', now);
+	if (!cc) return;
+	const reset = [], on = [];
+	for (const r of state.radios) {
+		const c = state.cfg[r.name] || {}, ch = +c.channel;
+		if (c.country === cc) continue;
+		if (ch && !(r.band === '2g' && ch <= 11) && !(r.band === '5g' && ch >= 36 && ch <= 48)) reset.push(r);
+	}
+	for (const r of state.radios) if ((state.cfg[r.name] || {}).disabled !== '1' && r.band !== '6g') on.push(r.name);
+	if (state.radios.every(r => (state.cfg[r.name] || {}).country === cc)) return App.toast('Already set');
+	if (!await confirm(`Set WiFi to ${App.countryName(cc)}?`, `WiFi restarts and every device reconnects.${reset.length ? ` The ${reset.map(r => r.bandName).join(' and ')} channel becomes automatic, because the old one may not be allowed there.` : ''} If WiFi doesn't start, the old country comes back.`, 'Set country')) return;
+	for (const r of state.radios) await uci.set('wireless', r.name, Object.assign({ country: cc }, reset.includes(r) ? { channel: 'auto' } : {}));
+	if (await uci.apply('Saving… WiFi restarts, which takes up to 2 minutes. Your phone joins again by itself.', on.length ? { wait: 100, watch: 'radio', arg: on.join(',') } : { wait: 90 })) reload();
+}
+
 async function openRadio(r, state, reload) {
 	const { h, row, group, field, select, toggle, seg, btn, busy, uci, sheet, call, sectionTitle, hint, note } = App;
 	const c = state.cfg[r.name] || {};
 	const dev = (r.ifaces.find(i => i.ifname) || {}).ifname || r.name;
-	const [fl, tp] = await Promise.all([call('iwinfo', 'freqlist', { device: dev }), call('iwinfo', 'txpowerlist', { device: dev })]);
+	const [fl, tp, inf] = await Promise.all([call('iwinfo', 'freqlist', { device: dev }), call('iwinfo', 'txpowerlist', { device: dev }), call('iwinfo', 'info', { device: dev })]);
 	const bandNum = { '2g': 2, '5g': 5, '6g': 6 }[r.band];
 	const chans = ((fl && fl.results) || []).filter(f => !f.band || f.band === bandNum)
 		.filter(f => r.band !== '6g' || (f.channel - 1) % 4 === 0);
-	const htmodes = (r.iwinfo && r.iwinfo.htmodes) || [];
-	const cfgPrefix = (c.htmode || '').replace(/\d+$/, '');
-	const prefix = htmodes.some(m => m.startsWith('EHT')) ? 'EHT' : htmodes.some(m => m.startsWith('HE')) ? 'HE' : cfgPrefix || (r.band === '2g' ? 'HT' : 'VHT');
-	const supported = WIDTHS[r.band].filter(w => !htmodes.length || htmodes.some(m => m.endsWith(String(w))));
-	let width = parseInt((c.htmode || '').replace(/\D/g, ''), 10) || supported[supported.length - 1];
+	const htmodes = (inf && inf.htmodes) || (r.iwinfo && r.iwinfo.htmodes) || [];
+	const allowed = GEN_ON[r.band] || GEN_ON['5g'], cfgGen = genOf(c.htmode);
+	/* what the chip can do; when it doesn't say, the version in use and the older ones */
+	const gens = htmodes.length ? allowed.filter(g => g === cfgGen || htmodes.some(m => genOf(m) === g)) : allowed.slice(Math.max(0, allowed.indexOf(cfgGen)));
+	let gen = cfgGen || gens[0];
+	const widthsOf = g => { const all = WIDTHS[r.band].filter(w => g === 'HT' ? w <= 40 : g === 'EHT' || w <= 160);
+		const can = all.filter(w => htmodes.includes(g + w)); return can.length ? can : all; };
+	let supported = widthsOf(gen);
+	const width0 = parseInt((c.htmode || '').replace(/\D/g, ''), 10) || 0;
+	let width = width0 || supported[supported.length - 1], want = width;	/* want: comes back after trying an older version */
 
 	const enabled = toggle(c.disabled !== '1', null, 'Radio on');
 	const chanSel = select([['auto', 'Automatic']].concat(chans.map(f => [String(f.channel),
 		`${f.channel} (${f.mhz} MHz)${r.band === '5g' && DFS_5G(f.channel) ? ' · radar check, 1 min to start' : f.restricted ? ' · limited' : ''}`])), c.channel || 'auto');
-	const widthSeg = seg(WIDTHS[r.band].map(w => [w, String(w), !supported.includes(w)]), width, v => { width = v; });
+	const widthBox = h('div');
+	const drawWidth = () => { supported = widthsOf(gen); width = supported.includes(want) ? want : supported[supported.length - 1];
+		widthBox.replaceChildren(seg(WIDTHS[r.band].map(w => [w, String(w), !supported.includes(w)]), width, v => { width = want = v; })); };
+	drawWidth();
+	const genSel = select(gens.map((g, i) => [g, genName(g, r.band) + (i === 0 && gens.length > 1 ? ' · newest' : '')]), gen, { onchange: () => { gen = genSel.value; drawWidth(); genHint(); } });
+	const genNote = h('div');
+	const genHint = () => genNote.replaceChildren(gen === gens[0] ? '' : hint(gen === 'HT' ? 'Much slower. Only for very old devices that can\'t join otherwise.' : `Newer devices also use ${genName(gen, r.band)} then, so they get a bit slower. Helps when a device can't join or drops off.`));
+	genHint();
 	const powers = ((tp && tp.results) || []).map(p => p.dbm).filter((v, i, a) => a.indexOf(v) === i).sort((a, b) => b - a);
 	const pow = select([['', 'Maximum allowed']].concat(powers.filter(p => p > 0).map(p => [String(p), p + ' dBm'])), c.txpower || '');
-	const country = select([['CA', 'Canada'], ['US', 'United States'], ['GB', 'United Kingdom'], ['FR', 'France'], ['DE', 'Germany'], ['AU', 'Australia'], ['JP', 'Japan']]
-		.concat(c.country && !['CA', 'US', 'GB', 'FR', 'DE', 'AU', 'JP'].includes(c.country) ? [[c.country, c.country]] : []), c.country || 'CA');
 
 	const rec = RECOMMENDED[r.band];
 	sheet(`${r.bandName} radio`, close => {
 		const save = btn('Save', () => busy(save, async () => {
-			const vals = { disabled: enabled.checked ? '0' : '1', channel: chanSel.value, htmode: prefix + width, country: country.value };
+			const vals = { disabled: enabled.checked ? '0' : '1', channel: chanSel.value, htmode: gen === cfgGen && width === width0 ? c.htmode : gen + width };
 			if (pow.value) vals.txpower = pow.value;
 			await uci.set('wireless', r.name, vals);
 			if (!pow.value && c.txpower) await uci.unset('wireless', r.name, ['txpower']);
-			if (country.value !== c.country) for (const o of state.radios) if (o.name !== r.name) await uci.set('wireless', o.name, { country: country.value });
 			const radar = r.band === '5g' && enabled.checked ? radarWait(chanSel.value, width) : 0;
 			const auto = r.band === '5g' && enabled.checked && chanSel.value === 'auto';
 			if (await uci.apply('Saving… this radio restarts for a few seconds', { wait: radar ? radar + 120 : auto ? 95 : 60, watch: 'radio', arg: r.name })) { close(); reload(); }
@@ -270,21 +314,24 @@ async function openRadio(r, state, reload) {
 				'Channel width: wider is faster, but picks up more interference and reaches a bit less far. On 2.4 GHz, 20 MHz is best almost everywhere.',
 				'5 GHz channels marked “radar check” (DFS) are often the emptiest, but the router must listen for weather radar for a minute before using them, and moves away if it hears one.',
 				{ rec: '2.4 GHz: 20 MHz, channel 1, 6 or 11 (or Automatic). 5 GHz: 80 MHz, Automatic or 36/149. 6 GHz: 160 MHz or more, Automatic.' })]),
-			h('div', { class: 'group' }, field('Channel', chanSel), h('div', { class: 'field' }, h('span', 'Channel width (MHz)'), widthSeg)),
+			h('div', { class: 'group' }, field('Channel', chanSel), h('div', { class: 'field' }, h('span', 'Channel width (MHz)'), widthBox)),
 			hint('Wider channels are faster but more sensitive to interference.' + (r.band === '6g' ? ' Your phone or laptop decides the width it uses; 320 MHz only helps devices that support it.' : '')),
 			note(h('span', h('strong', 'Recommended: '), rec.why, ' ', h('a', { href: '#', onclick: e => {
 				e.preventDefault();
 				chanSel.value = chans.some(f => String(f.channel) === rec.channel) ? rec.channel : 'auto';
-				const w = supported.includes(rec.width) ? rec.width : supported[supported.length - 1];
-				width = w; widthSeg.value = w;
-				for (const b of widthSeg.children) b.setAttribute('aria-pressed', b.textContent === String(w) ? 'true' : 'false');
+				want = supported.includes(rec.width) ? rec.width : supported[supported.length - 1];
+				drawWidth();
 			} }, 'Use this'))),
-			sectionTitle(['Advanced', App.explain('Power and country',
-				'Transmit power: how loud the router talks. Lower power can help when you have several access points close together, so devices move to the nearest one. Otherwise, more is better.',
-				'Country: sets the legal channels and power for where you live. A wrong country can hide channels from your devices or break the law.',
-				{ rec: 'Maximum allowed power, and your real country.' })]),
-			h('div', { class: 'group' }, field('Transmit power', pow), field('Country', country)),
-			hint('The country decides which channels and power levels are legal. It applies to every radio.'),
+			sectionTitle(['WiFi version', App.explain('WiFi version',
+				'The generation this band speaks: WiFi 7 (be), WiFi 6 (ax), WiFi 5 (ac) or WiFi 4 (n). Every version also lets older devices join.',
+				'A few older devices, mostly cheap smart-home gadgets, don\'t understand the newest one and can\'t join. Going one or two steps back on that band helps them.',
+				{ rec: 'The newest, unless a device can\'t join.' })]),
+			h('div', { class: 'group' }, field('Version', genSel)), genNote,
+			sectionTitle(['Power', App.explain('Transmit power',
+				'How loud the router talks. Lower power can help when you have several access points close together, so devices move to the nearest one. Otherwise, more is better.',
+				{ rec: 'Maximum allowed power.' })]),
+			h('div', { class: 'group' }, field('Transmit power', pow)),
+			hint(h('span', 'Allowed channels and power depend on the ', h('a', { href: '#', onclick: e => { e.preventDefault(); close(); chooseCountry(state, reload); } }, 'WiFi country'), c.country ? `: ${App.countryName(c.country)}.` : '. None is chosen yet.')),
 			h('div', { class: 'actions' }, btn('Cancel', close, 'secondary'), save));
 	});
 }

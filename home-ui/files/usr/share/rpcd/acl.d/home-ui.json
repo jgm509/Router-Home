@@ -29,6 +29,7 @@
 					"pkg_status",
 					"guard_info",
 					"outages",
+					"clash",
 					"update_check",
 					"net_test",
 					"apply_state"
@@ -138,6 +139,9 @@
 					"pkg_install",
 					"diagnose",
 					"diag_fix",
+					"get_online",
+					"try",
+					"backup_fit",
 					"guard_set",
 					"guard_action",
 					"soft_reset",

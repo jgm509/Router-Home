@@ -123,6 +123,10 @@ line_down() {	# <interface>: why isn't this line up?
 	err="$(echo "$st" | js -e '@.errors[*].code' | tr '\n' ' ')"
 	case "$proto" in modemmanager|qmi|mbim|ncm|3g|wwan) ;; *)
 		if [ -n "$phy" ] && [ "$cr" = 0 ]; then
+			x="$(sed -n 1p "$RUN/uplink.last" 2>/dev/null)"
+			if [ -n "$x" ] && [ "$x" != "$i" ] && [ -n "$(uci -q get "network.$x")" ]; then
+				c 94 info "nocable_$i" "Nothing is plugged into “$i”" "That's not the reason: the internet came in through “$x”."; return
+			fi
 			c 10 bad "nolink_$i" "No cable on “$i”" "The port ($phy) has no link. Is the cable plugged in at both ends, and is the modem or upstream router on?"; return
 		fi ;;
 	esac
@@ -136,7 +140,9 @@ line_down() {	# <interface>: why isn't this line up?
 WIFS="$(wan_ifaces)"
 [ -n "$WIFS" ] || WIFS="$(for i in $(uci -q show network | sed -n "s/^network\.\([^.=]*\)=interface$/\1/p"); do case "$(uci -q get "network.$i.proto")" in dhcp|pppoe|pptp|l2tp|modemmanager|qmi|mbim|ncm|3g) echo "$i" ;; esac; done)"
 V6UP=""; ip -6 route show default 2>/dev/null | grep -q . && V6UP=1
-for i in $WIFS; do line_down "$i"; done
+# an access point: the way out goes through the home network, to the main router. No NAT, no line of its own
+AP=""; [ -n "$UDEV" ] && [ "$UDEV" = "$LAN" ] && AP=1
+[ -n "$AP" ] || for i in $WIFS; do line_down "$i"; done
 if [ -z "$UPS" ]; then
 	if [ -n "$V6UP" ]; then
 		c 12 bad no_ipv4 "Your line only has IPv6" "Your provider gives this router an IPv6 address and no IPv4. Many providers then carry IPv4 inside IPv6 (DS-Lite, MAP or 464XLAT). OpenWrt needs an add-on for that: “ds-lite”, “map” or “464xlat”. Ask your provider which one it uses." "" "" more/packages
@@ -163,6 +169,7 @@ t_name() {	# the way every program on the router does it: the servers in resolv.
 	t 6 nslookup -type=a -timeout=2 -retry=2 $n 1.1.1.1 > "$D/name.pub" 2>&1
 	echo bad > "$D/name"
 }
+t_clash() { "$JOBS/clash" after > "$D/clash.n" && mv "$D/clash.n" "$D/clash"; }
 t_home() { "$JOBS/homeside" check > "$D/home"; }
 t_date() { "$JOBS/nettest" date > "$D/date"; }
 t_v6() { local h; for h in 2606:4700:4700::1111 2001:4860:4860::8888; do ( ping -6 -c 2 -W 2 $h && : > "$D/v6" ) & done; wait; }
@@ -204,6 +211,7 @@ bg name t_name; bg home t_home; bg mtu t_mtu "${OUT:-$UDEV}"
 [ -n "$LIP" ] && have udhcpc && bg dhcpd t_dhcpd
 [ -n "$TS" ] && bg ts t_ts
 bg https t_https
+[ -x "$JOBS/clash" ] && bg clash t_clash
 ALL="$(echo $TESTS | wc -w)"; i=0
 while [ $i -lt 34 ]; do
 	n="$(ls "$D" | grep -c '^done\.')"; step "Testing…" "$n" "$ALL"
@@ -359,7 +367,8 @@ if [ -n "$UPS" ]; then
 fi
 
 # ---------- firewall and the home side ----------
-if [ -n "$UPS" ]; then
+[ -n "$AP" ] && c 92 ok ap "This router works as an access point" "The main router ($UGW) gives out the addresses and does the firewall."
+if [ -n "$UPS" ] && [ -z "$AP" ]; then
 	z="$(zone_of "$UIF")"
 	if [ -n "$KS" ]; then
 		[ -n "$VPNBAD" ] || c 90 info killswitch "Devices may only go out through a VPN ($KS)" "That is a kill switch. When the VPN stops, so does their internet."
@@ -461,7 +470,9 @@ IGN="$(uci -q get dhcp.lan.ignore)"
 OTHER="$(sed -n 's/.*lease of [0-9.]* obtained from \([0-9.]*\).*/\1/p' "$D/dhcpd" 2>/dev/null | head -n1)"
 if [ -n "$LIP" ]; then
 	did "Addresses for devices"
-	if [ -n "$OTHER" ] && [ "$OTHER" != "$LIP" ] && [ "$IGN" != 1 ]; then c 44 bad dhcp_two "Another router hands out addresses at home ($OTHER)" "Devices that listen to it get the wrong way out, so some have internet and some don't. Often it is a second router plugged in with its LAN port. Turn DHCP off there, or use its WAN port."
+	if [ -n "$AP" ] && [ "$IGN" != 1 ] && [ -n "$DMRUN" ]; then
+		if [ -n "$OTHER" ] && [ "$OTHER" != "$LIP" ]; then c 44 bad dhcp_ap "Two routers hand out addresses" "The main router does ($OTHER), and this access point too. Devices that get theirs here use this router as their way out." dhcp_off "Turn it off here"; fi
+	elif [ -n "$OTHER" ] && [ "$OTHER" != "$LIP" ] && [ "$IGN" != 1 ]; then c 44 bad dhcp_two "Another router hands out addresses at home ($OTHER)" "Devices that listen to it get the wrong way out, so some have internet and some don't. Often it is a second router plugged in with its LAN port. Turn DHCP off there, or use its WAN port."
 	elif [ "$IGN" = 1 ] && [ -z "$OTHER" ]; then c 44 warn dhcp_off "The home network hands out no addresses" "It is switched off here, and no other router does it. New devices can't join." dhcp_on "Turn it on"
 	elif [ "$IGN" != 1 ] && [ -n "$DMRUN" ]; then
 		lim="$(uci -q get dhcp.lan.limit)"; lim="${lim:-150}"; lf="$(uci -q get "dhcp.$dm.leasefile")"
@@ -474,7 +485,7 @@ fi
 
 # ---------- overlapping addresses ----------
 RNG="$(ip -4 -o addr show 2>/dev/null | awk '$2 != "lo" {print $2, $4}')"; did "Overlapping addresses"
-if [ -n "$LNET" ] && [ -n "$UADDR" ] && cidr_hit "$LNET" "$UADDR" && [ "${UADDR#*/}" != 32 ]; then
+if [ -z "$AP" ] && [ -n "$LNET" ] && [ -n "$UADDR" ] && cidr_hit "$LNET" "$UADDR" && [ "${UADDR#*/}" != 32 ]; then
 	c 15 bad overlap "Your home uses the same addresses as the upstream network" "Here $LNET, there $UADDR. The router can't tell them apart. Give your home network another address." lan_move "Move my home to free addresses" network
 fi
 echo "$RNG" | while read -r d1 a1; do echo "$RNG" | while read -r d2 a2; do
@@ -484,7 +495,7 @@ while read -r d1 a1 d2 a2; do
 	case " $d1 $d2 " in *" $LAN "*) case "$UDEVS" in *" $d1 "*|*" $d2 "*) continue ;; esac ;; esac
 	[ "$d1" = "$d2" ] || c 73 warn "overlap_$d1" "Two networks use the same addresses" "$(own "$d1" | grep . || echo "$d1") ($a1) and $(own "$d2" | grep . || echo "$d2") ($a2). Traffic for one can end up in the other." "" "" network/lans
 done < "$D/ovl"
-A="${UADDR%%/*}"
+A="${UADDR%%/*}"; [ -n "$AP" ] && A=""
 if cgnat "$A"; then c 96 info cgnat "Your provider shares your internet address" "Many homes use the same one (CGNAT). Browsing is fine. Port forwards and a VPN server at home can't be reached from outside; Tailscale can."
 elif [ -n "$A" ] && private "$A"; then c 96 info double_nat "There is another router in front of this one" "It gives this router the address $A. Browsing is fine. Port forwards must be set on both."; fi
 
@@ -524,6 +535,11 @@ ls /sys/fs/pstore 2>/dev/null | grep -q . && c 84 warn crash "The router crashed
 x="$( [ -x "$JOBS/outage" ] && "$JOBS/outage" boots)"; y="${x#* }"; x="${x%% *}"
 if [ "${x:-0}" -ge 2 ]; then c 84 warn boots "The router lost power or crashed $x times in the last 24 hours" "Nobody asked for those restarts. Suspect the power supply first, then heat."
 elif [ "${y:-0}" -ge 4 ]; then c 93 info boots "The router started $y times in the last 24 hours" "If those were your own restarts or updates, all is well. From now on Router Home notes which ones weren't."; fi
+
+if [ -s "$D/clash" ]; then
+	x="$(awk '{printf "%s%s", (NR > 1 ? "; " : ""), tolower(substr($0, 1, 1)) substr($0, 2)}' "$D/clash")"
+	c 80 warn clash "Two apps do the same job" "Both want to: $x. They get in each other's way. Choose which one to keep." "" "" network/clashes
+fi
 
 # ---------- what changed ----------
 if [ -x "$JOBS/goodconf" ] && [ $BAD = 1 ]; then

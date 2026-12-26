@@ -53,6 +53,7 @@ const Qos = (() => {
 					note('Shaping is not installed yet. It needs the sqm-scripts package.', 'warn'),
 					h('div', { class: 'actions' }, btn('Install shaping', async ev => {
 						await busy(ev.currentTarget, async () => {
+							if (!await App.clashAsk('new', 'sqm-scripts', 'Install')) return;
 							await Data.install('sqm-scripts');
 							await load();
 						});

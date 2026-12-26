@@ -3,7 +3,7 @@
 # new router address. The page can't confirm those in time, so the router would put the old settings back.
 # Here the router itself confirms, as soon as it sees that the change works.
 #   apply-watch wifi <seconds> <section,section>   a device joined one of these WiFi networks with the new details
-#   apply-watch radio <seconds> <radio>            the radio is on the air
+#   apply-watch radio <seconds> <radio,radio>      these radios are on the air
 #   apply-watch address <seconds> <a.b.c.d/bits> [old a.b.c.d/bits]   a device uses an address of the new network
 #   apply-watch state                              pending | kept | undone | none
 # The page's session id, which "uci confirm" needs, comes in a file only root can read (never as an argument).
@@ -47,8 +47,9 @@ joined() {
 	done
 	return 1
 }
-on_air() {
-	local w ifn
+on_air() { local r; for r in $(echo "$arg" | tr ',' ' '); do radio_on "$r" || return 1; done; }
+radio_on() {
+	local w ifn arg="$1"
 	w="$(ws)"
 	[ "$(uci -q get "wireless.$arg.disabled")" = 1 ] && { [ "$(echo "$w" | jsonfilter -e "@.$arg.up" 2>/dev/null)" != true ]; return; }
 	[ "$(echo "$w" | jsonfilter -e "@.$arg.up" 2>/dev/null)" = true ] && [ "$(echo "$w" | jsonfilter -e "@.$arg.pending" 2>/dev/null)" != true ] || return 1

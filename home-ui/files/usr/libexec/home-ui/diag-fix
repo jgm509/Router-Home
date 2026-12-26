@@ -7,7 +7,7 @@
 JOBS=${JOBS:-/usr/libexec/home-ui}
 PUBLIC_DNS="1.1.1.1 9.9.9.9 8.8.8.8"
 PT="$RUN/fix.undo"
-MSG=""; VERIFY=1; TIME=16; UNDO=""
+MSG=""; VERIFY=1; TIME=16; UNDO=""; HARD=""	# HARD: when it fails half-way, always go back
 log() { logger -t home-ui "connection check: $*"; }
 say() { printf '{"ok":%s,"helped":%s,"message":"%s"}\n' "$1" "${3:-$1}" "$(jesc "$2")"; rm -rf "$PT"; exit 0; }
 name_ok() { case "$1" in ''|*[!a-zA-Z0-9_.-]*) say false "bad name" ;; esac; }
@@ -59,6 +59,83 @@ fix_dns_default() {
 	log "provider's DNS is dead: using $g"
 }
 
+# keep one app for a job and turn the others off
+fix_keep() {
+	local j="${1%%:*}" id="${1#*:}" o l off=""
+	name_ok "$j"; name_ok "$id"; [ -n "$(app_name "$id")" ] || say false "unknown app"
+	for l in $(apps | awk -F'|' -v j="$j" -v me="$id" '$8 == "off" && $1 != me { n = split($6, a, " "); for (i = 1; i <= n; i++) if (a[i] == j) print $1 }'); do
+		job_on "$j" "$l" && turn_off "$l" && { off="$off, $(app_name "$l")"; UNDO="$UNDO"; }
+	done
+	[ -n "$off" ] || { VERIFY=0; MSG="Nothing else was on."; return 1; }
+	sleep 1; case "$j" in dns|dnsup|forcedns|ads|filter|portal|tunnel|line) svc firewall restart ;; esac
+	for l in $(app_by 1 "$id" | cut -d'|' -f4); do [ -x "$INITD/$l" ] && { svc "$l" enable; case "$l" in uhttpd|dropbear) svc "$l" start ;; *) svc "$l" restart ;; esac; }; done
+	case "$j" in dns|dnsup|ads) sleep 2; pidof dnsmasq >/dev/null 2>&1 || svc dnsmasq restart; sleep 2; dns_ask 127.0.0.1 || { fix_dns_default; MSG="Turned off: ${off#, }. $MSG"; return; } ;; esac
+	MSG="Turned off: ${off#, }."; log "kept $id for $j, off:$off"
+}
+# ---------- two DNS apps, one behind the other. Every step is tested; what doesn't work is taken back ----------
+dns_opt6() {	# dnsmasq on another port doesn't tell devices where DNS is
+	local s; for s in $(uci -q show dhcp | sed -n "s/^dhcp\.\([^.=]*\)=dhcp$/\1/p"); do
+		[ "$(uci -q get "dhcp.$s.ignore")" = 1 ] && continue
+		uci -q get "dhcp.$s.dhcp_option" | grep -qE '(^| )(6|option:dns-server),' && continue
+		case " $(wan_ifaces | tr '\n' ' ') " in *" $(uci -q get "dhcp.$s.interface") "*) continue ;; esac
+		l="$(ifstatus "$(uci -q get "dhcp.$s.interface")" 2>/dev/null | jsonfilter -e '@["ipv4-address"][0].address' 2>/dev/null)"
+		[ -n "$l" ] && uci add_list "dhcp.$s.dhcp_option=6,$l"; done
+}
+agh_yaml() { "$JOBS/agh" info 2>/dev/null | jsonfilter -e '@.config' 2>/dev/null; }
+agh_port() {	# <file> [new port]: the port AdGuard Home answers names on
+	if [ -n "$2" ]; then awk -v p="$2" '/^dns:/ {d = 1; print; next} /^[^ \t#]/ {d = 0} d && /^[ \t]+port:/ && !x {sub(/port:.*/, "port: " p); x = 1} {print}' "$1" > "$RUN/agh.y" && cat "$RUN/agh.y" > "$1"; rm -f "$RUN/agh.y"
+	else awk '/^dns:/ {d = 1; next} /^[^ \t#]/ {d = 0} d && /^[ \t]+port:/ {print $2; exit}' "$1"; fi
+}
+agh_svc() { local s; for s in adguardhome AdGuardHome; do [ -x "$INITD/$s" ] && svc "$s" "$1"; done; }
+wait_dns() { local n=0; while [ $n -lt "${3:-20}" ]; do dns_ask "$1" "$2" && return 0; sleep 2; n=$((n + 2)); done; return 1; }
+fix_agh_front() {
+	local y p; y="$(agh_yaml)"
+	[ -n "$y" ] || { VERIFY=0; MSG="AdGuard Home isn't set up yet. Do that on its page first."; return 1; }
+	cp -p "$y" "$RUN/agh.before"; UNDO="$UNDO agh_svc stop; cat $RUN/agh.before > '$y'; rm -f $RUN/agh.before;"
+	p="$(agh_port "$y")"; agh_svc enable
+	# try it on another port first, while dnsmasq still answers everybody
+	if [ "$p" = 53 ] || [ -z "$p" ]; then agh_svc stop; sleep 1; agh_port "$y" 5335; p=5335; fi
+	agh_svc restart
+	wait_dns 127.0.0.1 "$p" || { MSG="AdGuard Home doesn't find website names yet, so dnsmasq keeps answering. Check its servers on its page."; return 1; }
+	agh_svc stop; sleep 1; agh_port "$y" 53
+	uci set "dhcp.$dm.port=54"; uci -q delete "dhcp.$dm.noresolv"; for p in $(uci -q get "dhcp.$dm.server"); do case "$p" in /*) ;; *) uci del_list "dhcp.$dm.server=$p" ;; esac; done
+	dns_opt6; uci commit dhcp; svc dnsmasq restart; sleep 2; agh_svc start
+	wait_dns 127.0.0.1 53 || { agh_svc stop; MSG="AdGuard Home didn't answer on port 53."; return 1; }
+	MSG="AdGuard Home answers first now, and dnsmasq behind it knows your devices' names."; log "AdGuard Home in front, dnsmasq on port 54"
+}
+fix_behind() {	# <app>: dnsmasq in front, this one behind it
+	local a="$1" p s nm; nm="$(app_name "$a")"
+	case "$a" in
+	unbound) p=1053; s="$(uci -q show unbound | sed -n "s/^unbound\.\([^.=]*\)=unbound$/\1/p" | head -n1)"; [ -n "$s" ] || { VERIFY=0; MSG="Unbound has no settings file."; return 1; }
+		uci set "unbound.$s.listen_port=$p"; uci set "unbound.$s.dhcp_link=none"; uci commit unbound ;;
+	smartdns) p=6053; s="$(uci -q show smartdns | sed -n "s/^smartdns\.\([^.=]*\)=smartdns$/\1/p" | head -n1)"; [ -n "$s" ] || { VERIFY=0; MSG="SmartDNS has no settings file."; return 1; }
+		uci set "smartdns.$s.port=$p"; uci set "smartdns.$s.enabled=1"; uci set "smartdns.$s.auto_set_dnsmasq=0"; uci commit smartdns ;;
+	stubby) p=5453 ;;
+	*) say false "unknown app" ;; esac
+	UNDO="$UNDO svc $a stop;"
+	uci -q delete "dhcp.$dm.port"; uci commit dhcp; svc "$a" enable; svc "$a" stop; sleep 1; pidof dnsmasq >/dev/null 2>&1 || svc dnsmasq restart; svc "$a" restart
+	wait_dns 127.0.0.1 $p 30 || { MSG="$nm doesn't find website names on its own port, so dnsmasq keeps asking the servers it had."; return 1; }
+	for s in $(uci -q get "dhcp.$dm.server"); do case "$s" in /*) ;; *) uci del_list "dhcp.$dm.server=$s" ;; esac; done
+	uci add_list "dhcp.$dm.server=127.0.0.1#$p"; uci set "dhcp.$dm.noresolv=1"; uci commit dhcp; svc dnsmasq restart
+	wait_dns 127.0.0.1 53 || { MSG="Lookups through both didn't work."; return 1; }
+	MSG="dnsmasq answers your devices, and asks $nm behind it."; log "$nm on port $p behind dnsmasq"
+}
+fix_clean() {
+	local s p n=0 x; VERIFY=0
+	case "$1" in
+	dns) for s in $(uci -q get "dhcp.$dm.server"); do case "$s" in 127.0.0.1#*|::1#*) [ -n "$(port_owner "${s##*#}" udp)" ] || { uci del_list "dhcp.$dm.server=$s"; n=1; } ;; esac; done
+		x=""; for s in $(uci -q get "dhcp.$dm.server"); do case "$s" in /*) ;; *) x=1 ;; esac; done; [ -n "$x" ] || uci -q delete "dhcp.$dm.noresolv"
+		uci commit dhcp; svc dnsmasq restart ;;
+	redirect) for s in $(uci -q show firewall | sed -n "s/^firewall\.\([^.=]*\)=redirect$/\1/p"); do case " $(uci -q get "firewall.$s.src_dport") " in *" 53 "*) p="$(uci -q get "firewall.$s.dest_port")"; [ -n "$p" ] && [ "$p" != 53 ] && [ -z "$(port_owner "$p" udp)" ] && { uci -q delete "firewall.$s"; n=1; } ;; esac; done
+		uci commit firewall; svc firewall reload ;;
+	include) for s in $(uci -q show firewall | sed -n "s/^firewall\.\([^.=]*\)=include$/\1/p"); do x="$(uci -q get "firewall.$s.path")"; [ -n "$x" ] && [ ! -e "$x" ] && { uci -q delete "firewall.$s"; n=1; }; done; uci commit firewall; svc firewall reload ;;
+	cron) x="${CRON:-/etc/crontabs/root}"; while IFS= read -r s; do p="$(echo "$s" | awk '!/^#/ {print $6}')"; case "$p" in /*) [ -e "$p" ] || { n=1; continue; } ;; esac; printf '%s\n' "$s"; done < "$x" > "$RUN/cron.n"; cat "$RUN/cron.n" > "$x"; svc cron restart ;;
+	rules) ip rule | sed -n 's/^\([123]0[0-9][0-9]\):.*fwmark \(0x[0-9a-f]*00\/0x3f00\).*/\1 \2/p' | while read -r p x; do ip rule del pref "$p" 2>/dev/null; done; n=1 ;;
+	*) say false "unknown" ;; esac
+	[ $n = 1 ] || { MSG="There was nothing left to remove."; return 1; }
+	MSG="Removed."; log "leftovers removed: $1"
+}
+
 fix_vpn_off() {
 	local i d o app id nm n=0 off="" ups
 	for i in $(uci -q show burrow | sed -n "s/^burrow\.\([^.=]*\)=instance$/\1/p"); do
@@ -69,6 +146,9 @@ fix_vpn_off() {
 	done
 	# then whatever else still carries the traffic, until it leaves by an internet line
 	ups=" $(uplinks | cut -d'|' -f4 | tr '\n' ' ') "
+	# a VPN that isn't up at all can still hold its kill switch
+	for i in $(uci -q show firewall | sed -n "s/^firewall\..*\.home_ui_ks='\(.*\)'$/\1/p" | sort -u); do ks_open "$i"; off="$off, the kill switch of “$i”"
+		uci set "network.$i.auto=0"; uci commit network; ifdown "$i" >/dev/null 2>&1; done
 	while [ $n -lt 6 ]; do
 		n=$((n + 1)); d="$(out_dev)"
 		case "$ups" in *" $d "*) break ;; esac
@@ -79,7 +159,7 @@ fix_vpn_off() {
 		netbird) netbird down >/dev/null 2>&1; svc netbird stop; svc netbird disable; off="$off, NetBird" ;;
 		openvpn) svc openvpn stop; svc openvpn disable; off="$off, OpenVPN" ;;
 		'') [ -n "$d" ] || break; ip route del default dev "$d" 2>/dev/null || break; off="$off, the route through $d" ;;
-		*) uci set "network.$id.auto=0" 2>/dev/null && uci commit network; ifdown "$id" >/dev/null 2>&1; off="$off, $nm" ;;
+		*) ks_open "$id"; uci set "network.$id.auto=0" 2>/dev/null && uci commit network; ifdown "$id" >/dev/null 2>&1; off="$off, $nm" ;;
 		esac
 		sleep 2
 		# the line's own route was replaced by the VPN's: only a reconnect brings it back
@@ -201,12 +281,8 @@ do_fix() {
 		[ "$(ifstatus "$n" 2>/dev/null | jsonfilter -e '@.up' 2>/dev/null)" = true ] || { MSG="“$n” doesn't come up."; return 1; }
 		MSG="“$n” is connected again." ;;
 	app_off:*)
-		n="${1#app_off:}"; name_ok "$n"; o="$(app_name "$n")"; [ -n "$o" ] || say false "unknown app"; y=""
-		for s in $(app_by 1 "$n" | cut -d'|' -f4); do
-			[ -x "$INITD/$s" ] || continue
-			"$INITD/$s" enabled 2>/dev/null && UNDO="$UNDO svc $s enable;"; UNDO="$UNDO svc $s start;"; svc "$s" stop; svc "$s" disable; y=1
-		done
-		[ -n "$y" ] || { MSG="$o isn't installed."; return 1; }
+		n="${1#app_off:}"; name_ok "$n"; o="$(app_name "$n")"; [ -n "$o" ] || say false "unknown app"
+		turn_off "$n" || { MSG="$o isn't on."; return 1; }
 		sleep 1; svc firewall restart	# its rules go, OpenWrt's own come back
 		pidof dnsmasq >/dev/null 2>&1 || svc dnsmasq restart
 		case " $(app_by 1 "$n" | cut -d'|' -f6) " in *" dns "*|*" dnsup "*) sleep 2; dns_ask 127.0.0.1 || { fix_dns_default; MSG="$o is off. $MSG"; return; } ;; esac
@@ -287,6 +363,8 @@ do_fix() {
 		MSG="IPv6 is off. Devices notice within a few minutes, or when they join again. “Go back” under Last working settings turns it on again." ;;
 	dhcp_on)
 		VERIFY=0; uci -q delete dhcp.lan.ignore; uci commit dhcp; svc dnsmasq restart; svc odhcpd restart; MSG="The home network hands out addresses again." ;;
+	dhcp_off)
+		VERIFY=0; uci set dhcp.lan.ignore=1; for s in ra dhcpv6; do uci -q delete "dhcp.lan.$s"; done; uci commit dhcp; svc dnsmasq restart; svc odhcpd restart; MSG="Only the main router hands out addresses now. Devices take one from it when they join again." ;;
 	dhcp_more)
 		VERIFY=0; o="$(ifstatus lan 2>/dev/null | jsonfilter -e '@["ipv4-address"][0].mask' 2>/dev/null)"; o="${o:-24}"
 		if [ "$o" -le 24 ]; then uci set dhcp.lan.start=20; uci set dhcp.lan.limit=230; fi
@@ -303,6 +381,17 @@ do_fix() {
 		VERIFY=0; o="$(cat /proc/sys/net/netfilter/nf_conntrack_max)"; o=$((o * 2)); [ $o -gt 262144 ] && o=262144; is_small && [ $o -gt 32768 ] && o=32768
 		echo $o > /proc/sys/net/netfilter/nf_conntrack_max; echo "net.netfilter.nf_conntrack_max=$o" > /etc/sysctl.d/90-home-ui-connections.conf
 		MSG="There is room for $o connections now. See which device makes so many under More → Usage → Live connections." ;;
+	keep:*:*) HARD=1; fix_keep "${1#keep:}" ;;
+	dns_front:adguardhome) HARD=1; fix_agh_front ;;
+	dns_behind:*) HARD=1; fix_behind "${1#dns_behind:}" ;;
+	clean:*) fix_clean "${1#clean:}" ;;
+	offload_off) VERIFY=0; for s in flow_offloading flow_offloading_hw; do uci -q delete "firewall.@defaults[0].$s"; done; uci commit firewall; svc firewall reload; MSG="The fast path is off, so the speed shaper sees all traffic." ;;
+	pbr_mark)
+		if app_on mwan3; then uci set pbr.config.fw_mask=0f000000; uci set pbr.config.uplink_mark=01000000; else uci set pbr.config.fw_mask=0000ff00; uci set pbr.config.uplink_mark=00000100; fi
+		uci commit pbr; svc pbr restart; sleep 3; MSG="pbr uses its own marks now." ;;
+	web_door)
+		VERIFY=0; o="$(lan_ip)"; uci -q get uhttpd.main.listen_http | grep -q ':8088' || uci add_list "uhttpd.main.listen_http=$o:8088"
+		uci commit uhttpd; ( sleep 2; svc uhttpd reload ) >/dev/null 2>&1 & MSG="From now on, http://$o:8088 also opens this page." ;;
 	*) say false "unknown fix" ;;
 	esac
 }
@@ -314,6 +403,10 @@ do_fix "$1"; rc=$?
 [ "$VERIFY" = 1 ] || say "$([ $rc = 0 ] && echo true || echo false)" "$MSG"
 # test again: a connection can need a few seconds
 [ $rc = 0 ] || TIME=0
+if [ $rc != 0 ] && [ -n "$HARD" ]; then
+	"$JOBS/goodconf" from "$PT" >/dev/null 2>&1; [ -n "$UNDO" ] && eval "$UNDO" >/dev/null 2>&1
+	log "fix $1 stopped half-way, taken back"; say false "$MSG Everything is back as it was."
+fi
 n=0; while :; do after="$(score)"; [ "$after" = 4 ] || [ $n -ge $TIME ] && break; sleep 4; n=$((n + 4)); done
 if [ "$after" -gt "$before" ] || [ "$after" = 4 ]; then
 	[ "$after" = 4 ] && say true "$MSG The internet works." || say true "$MSG That helped, but it isn't complete yet: check again."

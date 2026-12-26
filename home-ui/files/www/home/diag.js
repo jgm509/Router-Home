@@ -73,7 +73,7 @@ const Diag = (() => {
 	async function render(page) {
 		const { h, group, btn, busy, explain, hint, note, toast, icon, rpc } = App;
 		const results = h('div');
-		const history = h('div');
+		const history = h('div'), onlineBox = h('div');
 		const guardBox = h('div');
 		const tried = new Map();	/* fixes that didn't help: the next likely cause comes first */
 		let last = null, outs = null;
@@ -82,7 +82,7 @@ const Diag = (() => {
 		rep.hidden = true;
 		page.append(backLink(), h('h1', { class: 'page-title' }, 'Connection check'),
 			hint('Finds out why the internet doesn\'t work, for the router and for your devices: the line, website names, VPNs, firewalls, and apps that get in the way.'),
-			results, h('div', { class: 'btn-row' }, again, rep), history, guardBox);
+			results, h('div', { class: 'btn-row' }, again, rep), onlineBox, history, guardBox);
 
 		async function check() {
 			const line = h('span', 'Looking at your connections…');
@@ -103,6 +103,25 @@ const Diag = (() => {
 				rep.hidden = false;
 			} catch (e) { results.replaceChildren(note(e.message, 'bad')); }
 			finally { again.disabled = false; }
+		}
+
+		/* turns optional apps off, gets the plain connection going, and finds the one that breaks it */
+		async function getOnline() {
+			if (!await App.confirm('Get me online now?', 'VPNs, ad blockers, extra DNS apps and other optional network apps are turned off for a moment. When the internet works, they come back one by one, and the one that breaks it stays off. This takes a few minutes.', 'Start')) return;
+			const line = h('p', { style: { margin: '4px 2px' } }, 'Starting…');
+			const s = App.sheet('Getting you online', h('div', h('div', { style: { display: 'flex', alignItems: 'center', gap: '10px' } }, h('span', { class: 'spinner' }), line), hint('This page can lose the router for a moment. It goes on by itself.')), { modal: true });
+			let r = await rpc('home-ui', 'get_online', { action: 'start' });
+			if (r && r.error && r.error !== 'busy') { s.close(); throw new Error(r.error); }
+			for (const end = Date.now() + 900000; Date.now() < end;) {
+				await App.sleep(2000);
+				r = await App.call('home-ui', 'get_online', { action: 'status' }).catch(() => null);
+				if (r && r.message !== undefined) break;
+				if (r && r.step) line.textContent = r.step + (r.of ? ` (${r.done} of ${r.of})` : '');
+			}
+			s.close();
+			App.sheet(r && r.ok ? 'You\'re online' : 'It didn\'t help', close => h('div', h('p', { style: { margin: '4px 2px 12px' } }, (r && r.message) || 'The router didn\'t say how it went. Check again.'),
+				r && r.off ? hint('Turn it on again under Services & schedules when you have changed its settings.') : null, h('div', { class: 'actions' }, btn('OK', close))));
+			check(); loadGuard(); loadHistory();
 		}
 
 		function row(c, first) {
@@ -160,6 +179,7 @@ const Diag = (() => {
 			const head = bad ? (r.net === 'online' ? `The internet works, but ${bad} thing${bad > 1 ? 's need' : ' needs'} fixing.` : bad === 1 ? 'Found the problem.' : `Found ${bad} problems. Start with the first one.`)
 				: r.net !== 'online' ? 'The internet doesn\'t work, and the check found no reason on this router. Restart the modem, then check again.'
 				: warn ? `The internet works. ${warn} thing${warn > 1 ? 's' : ''} to look at.` : 'Everything works.';
+			onlineBox.replaceChildren(...(r.net === 'online' && !bad ? [] : [group(App.row({ icon: 'refresh', label: 'Get me online now', sub: 'Turns optional apps off, and finds the one that breaks it', onClick: () => busy(null, getOnline) }))]));
 			const good = checks.filter(c => c.level === 'ok'), rest = checks.filter(c => c.level !== 'ok');
 			results.replaceChildren(...[
 				h('div', { class: 'note' + (bad || r.net !== 'online' ? ' bad' : warn ? ' warn' : '') }, head),
@@ -199,17 +219,20 @@ const Diag = (() => {
 			const tAuto = App.toggle(g.auto_recover, async e => { await rpc('home-ui', 'guard_set', { auto_recover: e.target.checked }); }, 'Go back by itself');
 			const wait = App.select([[5, '5 minutes'], [10, '10 minutes'], [15, '15 minutes'], [30, '30 minutes'], [60, '1 hour']], g.wait || 10,
 				{ onchange: async e => { await rpc('home-ui', 'guard_set', { wait: +e.target.value }); toast('Saved'); } });
-			const points = (g.points || []).map((p, i) => App.row({ icon: 'clock', label: when(p.id), sub: (i === 0 ? 'Latest' : 'Older') + (p.uplink ? ` · internet through ${p.uplink}` : ''),
+			const points = (g.points || []).map((p, i) => App.row({ icon: p.pinned ? 'lock' : 'clock', label: when(p.id), sub: [p.pinned ? 'Kept for good' : i === 0 ? 'Latest' : null, /^before: /.test(p.why || '') ? 'before you ' + p.why.slice(8).replace(/^install/, 'installed').replace(/^remove/, 'removed') : null, p.uplink ? `internet through ${p.uplink}` : null].filter(Boolean).join(' · '),
 				right: (() => { const b = btn('Go back', () => busy(b, async () => {
-					if (!await App.confirm(`Go back to ${when(p.id)}?`, 'Settings that changed since then are put back. The router reloads its network for a few seconds; you may have to reconnect. You can undo this afterwards.', 'Go back')) return;
-					await rpc('home-ui', 'guard_action', { action: 'restore', id: p.id });
+					const part = await App.choose(`Go back to ${when(p.id)}?`, hint('Settings that changed since then are put back. Apps you installed since keep theirs. The router reloads its network for a few seconds. You can undo this afterwards.'),
+						[['all', 'Everything'], ['nowifi', 'Everything except WiFi', 'secondary'], ['wifi', 'Only WiFi', 'secondary'], [p.pinned ? 'unpin' : 'pin', p.pinned ? 'Don\'t keep it for good' : 'Keep this copy for good', 'secondary']]);
+					if (!part) return;
+					if (part === 'pin' || part === 'unpin') { await rpc('home-ui', 'guard_action', { action: part, id: p.id }); toast(part === 'pin' ? 'This copy is never thrown away' : 'OK'); return loadGuard(); }
+					await rpc('home-ui', 'guard_action', { action: 'restore', id: p.id, part });
 					toast('Going back… reconnect if the page stops answering', { sticky: true });
 					await App.sleep(12000); location.reload();
 				}), 'small secondary'); return b; })() }));
 			const changed = (g.changed || '').trim();
 			guardBox.replaceChildren(
 				h('h2', { class: 'section-title' }, h('span', 'Last working settings', explain('Last working settings',
-					'Every couple of minutes, Router Home checks that the internet works. When it does and your settings changed (from here, LuCI or a command), it saves a copy. The last 3 are kept.',
+					'Every couple of minutes, Router Home checks that the internet works. When it does and your settings changed (from here, LuCI or a command), it saves a copy. The last 3 are kept, one a day for a week, one a week for a month, and the ones you keep for good.',
 					'If a change breaks the internet, you can go back to a working copy here with one tap, even if you don\'t know which change did it.',
 					'“Go back by itself” does that for you: when the internet stays down for the time you pick after a settings change, the last working settings are put back. It only happens once, and never when nothing changed (for example when your provider has an outage).',
 					{ rec: 'Leave both on. Before trying risky commands, check that the latest copy is from a time when everything worked.' }))),
@@ -221,7 +244,7 @@ const Diag = (() => {
 					App.row({ icon: 'shield', label: 'Remember working settings', sub: 'Saves a copy when the internet works', right: tEn }),
 					g.enabled ? App.row({ icon: 'refresh', label: 'Go back by itself', sub: 'When a change breaks the internet', right: tAuto }) : null,
 					g.enabled && g.auto_recover ? App.field('After the internet is down for', wait) : null),
-				points.length ? group(...points) : (g.enabled ? hint('No copy yet. One is saved within a few minutes while the internet works.') : null),
+				points.length ? [group(...points.slice(0, 4)), points.length > 4 ? h('details', { class: 'group', style: { padding: '10px 14px' } }, h('summary', `Older copies (${points.length - 4})`), ...points.slice(4)) : null] : (g.enabled ? hint('No copy yet. One is saved within a few minutes while the internet works.') : null),
 				changed && points.length ? [
 					hint(`Changed since the latest copy: ${changed}.`),
 					h('details', { class: 'group', style: { padding: '10px 14px' } }, h('summary', 'Show the changes'), h('pre', { class: 'log' }, g.diff || '(none)'))] : null,
@@ -250,5 +273,44 @@ const Diag = (() => {
 			App.h('a', { class: 'link', href: '#/network/check' }, 'Details')), 'warn');
 	}
 
-	return { render, run, recoveredBanner };
+	/* ---------- apps that do the same job ---------- */
+	async function clashes(page) {
+		const { h, group, row, btn, busy, hint, note, toast, sectionTitle, confirm } = App;
+		const box = h('div', { style: { marginTop: '14px' } }, h('div', { class: 'skeleton' }), h('div', { class: 'skeleton' }));
+		page.append(backLink(), h('h1', { class: 'page-title' }, 'Clashing apps'),
+			hint('Some apps do the same job, and OpenWrt doesn\'t warn when two of them are on. Here you see who does what, and choose which one to keep.'), box);
+		const done = r => toast(r.message || 'Done', r.ok === false || r.helped === false ? { bad: true } : undefined);
+		const fixBtn = (label, id, ask, cls) => { const b = btn(label, () => busy(b, async () => { if (ask && !await confirm(...ask)) return; toast('Working… the internet is tested afterwards', { sticky: true }); done(await runFix(id)); await load(); }), 'small' + (cls ? ' ' + cls : '')); return b; };
+		async function load() {
+			const r = await App.call('home-ui', 'clash', { action: 'list' });
+			if (!r || !r.jobs) return box.replaceChildren(note('The router didn\'t answer. Try again.', 'bad'));
+			const bad = r.jobs.filter(j => j.state === 'clash'), rest = r.jobs.filter(j => j.state !== 'clash'), notes = r.notes || [], left = r.left || [];
+			const chain = j => {	/* AdGuard Home (port 53) → dnsmasq (port 54) */
+				if (j.id !== 'dns') return j.apps.map(a => a.name).join(', ');
+				return j.apps.slice().sort((a, b) => (b.id === j.win) - (a.id === j.win)).map(a => a.name + (a.ports ? ` (port ${a.ports.split(' ')[0]})` : '')).join(' → ');
+			};
+			const card = j => h('div', { class: 'group' },
+				h('div', { class: 'row' }, h('span', { class: 'main' }, h('div', { class: 'label' }, j.what, ' ', h('span', { class: 'tag bad' }, 'Clash')), h('div', { class: 'sub' }, j.why))),
+				...j.apps.map(a => {
+					const others = j.apps.filter(x => x.id !== a.id && x.off).map(x => x.name).join(' and ');
+					const acts = [a.fix ? fixBtn(a.label, a.fix, [`${a.label}?`, 'Each step is tested. If website names stop working, everything goes back to how it is now.', 'Set it up']) : null,
+						others ? fixBtn('Keep this one', `keep:${j.id}:${a.id}`, [`Keep ${a.name}?`, `This turns off ${others}. They stay installed. If the internet stops working, it is taken back.`, 'Keep it'], 'secondary') : null].filter(Boolean);
+					return h('div', { class: 'row' }, h('span', { class: 'main' },
+						h('div', { class: 'label' }, a.name, ' ', a.id === j.win ? h('span', { class: 'tag ok' }, 'Has the job now') : !a.runs ? h('span', { class: 'tag' }, 'Couldn\'t start') : null),
+						acts.length ? h('div', { style: { marginTop: '8px', display: 'flex', gap: '8px', flexWrap: 'wrap' } }, ...acts) : null));
+				}));
+			const todo = n => h('div', { class: 'row' }, h('span', { class: 'main' }, h('div', { class: 'label' }, n.title), h('div', { class: 'sub' }, n.text),
+				n.fix ? h('div', { style: { marginTop: '8px' } }, fixBtn(n.label, n.fix)) : null));
+			box.replaceChildren(...[
+				bad.length ? null : note('No apps get in each other\'s way.', 'ok'),
+				...bad.map(card),
+				notes.length ? [sectionTitle('Worth knowing'), group(...notes.map(todo))] : null,
+				left.length ? [sectionTitle('Left behind by removed apps'), group(...left.map(todo))] : null,
+				rest.length ? [sectionTitle('Who does what'), group(...rest.map(j => row({ icon: j.state === 'all' ? 'shield' : 'check', label: j.what, sub: chain(j) + (j.state === 'all' && j.apps.length > 1 ? '. A block in any one of them counts.' : '') })))] : null
+			].flat().filter(Boolean));
+		}
+		await load();
+	}
+
+	return { render, run, runFix, clashes, recoveredBanner };
 })();

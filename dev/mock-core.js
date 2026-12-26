@@ -301,7 +301,7 @@ function ubus(object, method, a) {
 	case 'home-ui.sqm_status': return [0, { installed: true, enabled: '1', interface: 'wan', download: 475000, upload: 50000, script: 'layer_cake.qos', qdisc: 'cake', running: true, boosts: [{ mac: 'a4:c3:f0:11:22:33', label: 'Phone', until: Math.floor(Date.now() / 1000) + 3600 }] }];
 	case 'home-ui.sqm_set': return [0, { ok: true }];
 	case 'home-ui.sqm_boost': return [0, { ok: true, until: a.on ? Math.floor(Date.now() / 1000) + (+a.minutes || 0) * 60 : 0 }];
-	case 'home-ui.ddns_status': return [0, { installed: true, wan_ip: '1.2.3.4', services: [{ name: 'cfg60', service: 'duckdns.org', domain: 'home.duckdns.org', enabled: '1', last_update: '2026-11-26 12:00', update_status: 'success', ip: '1.2.3.4', log: '2026-11-26 12:00:01 : #> 200 OK\n2026-11-26 12:00:01 : #> home.duckdns.org updated' }] }];
+	case 'home-ui.ddns_status': return [0, { installed: true, wan_ip: '1.2.3.4', services: [{ name: 'cfg60', service: 'duckdns.org', domain: 'home.duckdns.org', enabled: true, ago: 5400, running: true, extra: '', error: '', ip: '1.2.3.4', log: '2026-11-26 12:00:01 : #> 200 OK\n2026-11-26 12:00:01 : #> home.duckdns.org updated' }] }];
 	case 'home-ui.update_check': return [0, { newer: true, latest: '3.3.0', current: '3.2.5' }];
 	case 'home-ui.led_info':
 		if (ENV.LIGHT === 'generic') return [0, { kind: 'generic', enabled: !!PV.light, brightness: null, description: 'Green: online · red: no internet', leds: 'green:status, red:status', colors: [{ id: 'ok', label: 'Online', css: '#2fbf71' }, { id: 'bad', label: 'No internet', css: '#ff4d55' }] }];
@@ -395,6 +395,17 @@ function ubus(object, method, a) {
 				{ level: 'warn', id: 'vpn_pv', title: 'The VPN “home” is on but not connected', text: 'Its server (203.0.113.9:51820) last answered 14 minutes ago.', fix: 'vpn_off', fix_label: 'Turn off the VPN', link: 'network/vpn' },
 				none ? null : { level: 'info', id: 'changed', title: 'Settings changed since the internet last worked (2026-10-19 08:10:12)', text: 'Changed: dhcp network', fix: 'goback', fix_label: 'Go back to working settings' }].filter(Boolean)) }];
 	}
+	case 'home-ui.clash': {
+		if (a.action !== 'list') return [0, /adguard/i.test(a.text) ? { name: 'AdGuard Home', ask: [{ job: 'dns', what: 'Answer website names', others: 'dnsmasq', why: 'The second one can\'t start. If dnsmasq is the one that loses, devices get no address either.' }] }
+			: /pbr/.test(a.text) ? { name: 'pbr', ask: [{ job: 'line', what: 'Choose the internet line', others: 'mwan3', why: 'The first rules win. The settings of the other one are ignored.' }] } : { name: '', ask: [] }];
+		if (!NET.clash) return [0, { jobs: [{ id: 'ads', what: 'Block ads and sites', state: 'fine', why: '', win: '', apps: [{ id: 'adguardhome', name: 'AdGuard Home', runs: true, off: true, ports: '', fix: '', label: '' }] },
+			{ id: 'dns', what: 'Answer website names', state: 'fine', why: '', win: 'adguardhome', apps: [{ id: 'dnsmasq', name: 'dnsmasq', runs: true, off: false, ports: '54', fix: '', label: '' }, { id: 'adguardhome', name: 'AdGuard Home', runs: true, off: true, ports: '53', fix: '', label: '' }] }], notes: [], left: [] }];
+		return [0, { jobs: [{ id: 'dns', what: 'Answer website names', state: 'clash', why: 'The second one can\'t start. If dnsmasq is the one that loses, devices get no address either.', win: 'dnsmasq', apps: [{ id: 'dnsmasq', name: 'dnsmasq', runs: true, off: false, ports: '53', fix: '', label: '' }, { id: 'unbound', name: 'Unbound', runs: false, off: true, ports: '', fix: 'dns_behind:unbound', label: 'dnsmasq first, Unbound behind it' }] },
+			{ id: 'line', what: 'Choose the internet line', state: 'clash', why: 'The first rules win. The settings of the other one are ignored.', win: 'mwan3', apps: [{ id: 'mwan3', name: 'mwan3', runs: true, off: true, ports: '', fix: '', label: '' }, { id: 'pbr', name: 'pbr', runs: true, off: true, ports: '', fix: '', label: '' }] },
+			{ id: 'filter', what: 'Block traffic', state: 'all', why: '', win: '', apps: [{ id: 'firewall', name: 'OpenWrt\'s firewall', runs: true, off: false, ports: '', fix: '', label: '' }, { id: 'banip', name: 'banIP', runs: true, off: true, ports: '', fix: '', label: '' }] }],
+			notes: [{ id: 'watchcat', title: 'watchcat restarts the router when a ping fails', text: 'One test address that is silent for some hours is enough, even when the internet works.', fix: 'app_off:watchcat', label: 'Turn off watchcat' }],
+			left: [{ id: 'dead_dns', title: 'DNS points to a program that isn\'t there', text: 'dnsmasq asks port 5053 on this router, where nothing answers.', fix: 'clean:dns', label: 'Remove it' }] }];
+	}
 	case 'home-ui.diag_fix': {
 		if (a.id !== 'status') { PV.fixRun = { id: a.id, at: Date.now() }; return [0, { started: true }]; }
 		const r = PV.fixRun; if (!r) return [0, { state: 'idle' }]; if (Date.now() - r.at < 1200) return [0, { state: 'running' }];
@@ -444,8 +455,12 @@ function ubus(object, method, a) {
 	case 'home-ui.pkg_install': PV.pkg = Date.now(); return [0, { started: true }];
 	case 'home-ui.pkg_status': if (PV.pkg && Date.now() - PV.pkg > 3000) { uci.upnpd = { config: { '.type': 'upnpd', enabled: '0', secure_mode: '1', internal_iface: 'lan' } }; return [0, { state: 'done', message: 'Installed' }]; } return [0, PV.pkg ? { state: 'running', message: 'Installing…' } : { state: 'idle' }];
 	case 'home-ui.info': return [0, { version: '1.3.0', board: BOARD, hostname: uci.system.cfg20.hostname, led: BOARD.includes('cbe') ? 'cbe' : 'sbe', modem: BOARD.includes('cbe'), lpac: true, adguard: true, tailscale: true, wireguard: true, modemmanager: true, doh: false, luci: true, protonvpn: true, protonvpn_login: true }];
-	case 'home-ui.tailscale_status': return [0, { status: { BackendState: 'Running', Self: { HostName: 'home-router', TailscaleIPs: ['100.101.102.103'] } }, prefs: { AdvertiseRoutes: TS.routes }, login_url: '' }];
+	case 'home-ui.tailscale_status': return [0, { status: { BackendState: 'Running', Self: { HostName: 'home-router', TailscaleIPs: ['100.101.102.103'] }, Peer: { a: { ID: 'n1', HostName: 'cottage', TailscaleIPs: ['100.99.1.2'], ExitNodeOption: true, Online: true }, b: { ID: 'n2', HostName: 'old-pc', TailscaleIPs: ['100.99.1.3'], ExitNodeOption: true, Online: false } } }, prefs: { AdvertiseRoutes: TS.routes, ExitNodeID: TS.exit || '' }, login_url: '' }];
+	case 'home-ui.try': return [0, a.kind === 'dns' ? (/1\.2\.3\.4/.test(a.text) ? { ok: '', bad: a.text } : { ok: a.text, bad: '' }) : { answers: !NET.wgdead }];
+	case 'home-ui.backup_fit': return [0, a.action === 'check' ? (NET.fit ? { same: false, from: 'spectrum,sax1v1k', here: 'askey,sbe1v1k', wifi: 'radio0 radio1', ports: 'eth0 lan4' } : { same: true }) : { ok: true, off: 'iptv', wifi: '' }];
+	case 'home-ui.get_online': { if (a.action === 'start') { PV.on = Date.now(); return [0, { started: true }]; } const m = Date.now() - (PV.on || 0); if (!PV.on) return [0, { state: 'idle' }]; return [0, m < 4000 ? { state: 'running', step: 'It works. Turning on mwan3 again…', done: 1, of: 3 } : { ok: true, message: 'You\'re online. This breaks the internet and stays off: CrowdSec.', off: 'CrowdSec', back: 'mwan3, banIP' }]; }
 	case 'home-ui.tailscale':
+		if (a.action === 'use_exit') { TS.exit = a.routes ? 'n1' : ''; return [0, a.routes === '100.99.1.3' ? { error: 'The internet does not work through that device, so your own line is used again.' } : { ok: true }]; }
 		if (a.action === 'set') { TS.routes = (a.routes ? a.routes.split(',') : []).concat(a.exit_node ? ['0.0.0.0/0'] : []); return [0, { ok: true }]; }
 		if (a.action === 'up') return [0, { ok: true, login_url: '' }];
 		return [0, { ok: true }];
@@ -490,6 +505,7 @@ function ubus(object, method, a) {
 		const r = +((a.device.match(/wl(\d)/) || [])[1]);
 		return [0, { results: Object.entries(clients).filter(([, c]) => !c.wired && c.radio === r).map(([m, c]) => ({ mac: m.toUpperCase(), signal: c.signal, connected_time: 3600, inactive: 10, rx: { rate: c.rate, mhz: c.mhz, eht: true, nss: 2 }, tx: { rate: c.txrate, mhz: c.mhz } })) }];
 	}
+	case 'iwinfo.info': { const w = wirelessStatus(); const r = w['radio' + ((a.device.match(/wl(\d)/) || a.device.match(/radio(\d)/) || [])[1])]; return [0, Object.assign({}, r && r.interfaces[0] && r.interfaces[0].iwinfo, NET.oldwifi ? { htmodes: ['HT20', 'HT40', 'VHT20', 'VHT40', 'VHT80'] } : {})]; }
 	case 'iwinfo.freqlist': return [0, freqlist(a.device)];
 	case 'iwinfo.txpowerlist': return [0, { results: [0, 5, 10, 15, 20, 23].map(d => ({ dbm: d, mw: Math.round(10 ** (d / 10)) })) }];
 	case 'network.device.status': { bytes.rx += 2e6 + Math.random() * 18e6; bytes.tx += 3e5 + Math.random() * 3e6; return [0, { statistics: { rx_bytes: bytes.rx, tx_bytes: bytes.tx } }]; }
@@ -513,6 +529,7 @@ const NOW = () => Math.floor(Date.now() / 1000);
 const PLUS = { mesh: false };
 function hist(base) { const t = NOW() - NOW() % 3600, p = []; let rx = 0, tx = 0; for (let i = 168; i >= 0; i--) { const h = (t / 3600 - i) % 24; const k = h >= 18 && h <= 23 ? 3 : h >= 1 && h <= 6 ? 0.1 : 1; rx += base * k * (0.5 + Math.random()); tx += base * 0.1 * k; p.push([t - i * 3600, rx, tx]); } return p; }
 function plus(a) {
+	if (a.action === 'line') { const n = Math.floor(Date.now() / 1000), l = []; for (let i = 600; i > 0; i--) { const j = Math.random(), bad = i > 60 && i < 95; l.push([n - i * 60, (1 + j).toFixed(1), 0, bad ? (60 + j * 90).toFixed(1) : (8 + j * 3).toFixed(1), bad ? (j > 0.5 ? 20 : 0) : 0, bad ? (70 + j * 90).toFixed(1) : (14 + j * 4).toFixed(1), bad ? (j > 0.4 ? 20 : 0) : 0].join(' ')); } return { enabled: true, gw: '192.168.2.1', hop: '96.10.1.1', data: NET.noline ? '' : l.join('\n') }; }
 	if (a.action === 'phones') return { phones: PV.phones || (PV.phones = [{ id: '8891fb3c', name: 'Google Pixel 9' }]) };
 	if (a.action === 'phone-remove') { PV.phones = (PV.phones || []).filter(p => p.id !== a.a); return { ok: true }; }
 	if (a.action === 'phone-test') return { ok: true };
@@ -549,6 +566,7 @@ function plus(a) {
 	}
 }
 function asu(a) {
+	if (a.action === 'check' && NET.asu === 'snaponly') return { current: 'SNAPSHOT', revision: 'r37940-52d877e4d8', snapshot: true, latest: '25.12.7', not_yet: '25.12.7', snapshot_ok: true, snapshot_revision: 'r39757-cf35f8e669', profile: 'askey_sbe1v1k', packages: 189, server: 'https://sysupgrade.openwrt.org' };
 	if (a.action === 'check') return { current: 'SNAPSHOT r38259-7b46f9593e', revision: 'r38259-7b46f9593e', snapshot: true, latest: '25.12.2', newer_branch: '25.12.2', latest_same_branch: 'SNAPSHOT', target: 'qualcommax/ipq807x', profile: 'askey_cbe1v1k', packages: 41, server: 'sysupgrade.openwrt.org', versions: ['25.12.2', '25.12.1', '24.10.5'] };
 	if (a.action === 'build') { PV.asu = Date.now(); return { ok: true }; }
 	if (a.action === 'status') return PV.asu && Date.now() - PV.asu < 8000 ? { state: 'running', step: 'The update server is building the firmware with your apps…' } : { state: 'error', error: 'This is a demo: no firmware is built.' };
